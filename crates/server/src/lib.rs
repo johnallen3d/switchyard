@@ -127,6 +127,12 @@ fn serve() -> Result<(), String> {
     let local = switchyard_core::rex::local_label();
     let shared = Arc::new(Shared::new());
     shared.lock().info.local.clone_from(&local);
+    {
+        let shared = shared.clone();
+        server::set_alert_sink(move |text| {
+            shared.update(|s| s.set_alert(text, std::time::Instant::now()));
+        });
+    }
     let (closed, triggers) = mpsc::channel();
     let (hosts, hosts_changed) = mpsc::channel();
     let (wake, wakes) = mpsc::channel();

@@ -106,6 +106,13 @@ fn dispatch(cmd: &str, body: &Value, endpoint: &Endpoint) -> Result<Value, Strin
             let _ = endpoint.asks.refresh.send("refresh");
             Ok(json!({ "ok": true }))
         }
+        "alert" => {
+            let text = str_field(body, "text")?;
+            endpoint
+                .shared
+                .update(|s| s.set_alert(text, Instant::now()));
+            Ok(json!({ "ok": true }))
+        }
         "tasks" => {
             let list = if body["live"].as_bool().unwrap_or(false) {
                 tasks::live_tasks()?
@@ -344,7 +351,7 @@ mod tests {
             mcp_enabled: false,
         };
         thread::spawn(move || {
-            for _ in 0..4 {
+            for _ in 0..5 {
                 if !accept_once(&listener, &endpoint) {
                     break;
                 }
@@ -380,6 +387,14 @@ mod tests {
             refresh_rx.recv_timeout(Duration::from_secs(1)),
             Ok("refresh")
         );
+
+        let alert = server::rpc_at(
+            &url,
+            &json!({ "cmd": "alert", "text": "claude autoname failed: 503" }),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(alert["ok"], true);
 
         let err =
             server::rpc_at(&url, &json!({ "cmd": "nope" }), Duration::from_secs(2)).unwrap_err();

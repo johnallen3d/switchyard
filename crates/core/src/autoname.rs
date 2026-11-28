@@ -4,12 +4,13 @@
 //! comes from the on-device Foundation Model through Apple's `fm` CLI
 //! (preinstalled from macOS 27; its license must have been accepted once with
 //! `sudo fm license`). When `fm` is unavailable or fails — including on a
-//! Linux control plane — `name_work` falls back to an ephemeral, toolless
-//! `claude -p --model haiku` call with structured JSON output. When neither
-//! model gives a usable grounded name, a work item's title, or else the
-//! prompt's first words, becomes the name as it is (slugged). The picker
-//! has already closed by then, so a launch never fails for want of a name
-//! unless the text has nothing to name it from.
+//! Linux control plane — `name_work` tries an ephemeral, toolless, hook-free,
+//! no-retry `claude -p --model haiku` call with structured JSON output, and
+//! falls back to an ephemeral, toolless `pi -p` call using Pi's configured
+//! default model if `claude` fails or gives no grounded name. When no model
+//! gives a usable grounded name, a work item's title, or else the prompt's
+//! first words, becomes the name as it is (slugged). Harness errors are
+//! returned as warnings so the UI can toast them without blocking the launch.
 //!
 //! The model makes up a name when the text gives it nothing to go on (a
 //! bare link and a slash command become `fix/crash-fix`, echoing its
@@ -32,16 +33,26 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::links::{Tracker, bounded_output, gh_title, parse_ref};
+use crate::links::{BoundedRun, Tracker, bounded_output, bounded_run, gh_title, parse_ref};
 use crate::naming::{name_char, name_problem};
+use crate::rex::diagnose;
 
 /// How long one `fm` call may take; a warm call can take 4 seconds, and a
 /// cold one longer.
 const FM_TIMEOUT: Duration = Duration::from_secs(15);
-/// How long one `claude -p` naming call may take.
-const CLAUDE_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long one `claude -p` naming call may take before falling back to
+/// `pi -p` or `prompt_name` / `title_name`, keeping synchronous launches snappy.
+const CLAUDE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the backup `pi -p` naming call may take before falling back to
+/// `prompt_name` / `title_name`.
+const PI_TIMEOUT: Duration = Duration::from_secs(8);
 /// Fast model alias for `claude -p` fallback naming.
 const CLAUDE_MODEL: &str = "haiku";
+/// Inline `--settings` override that disables user and plugin hooks while
+/// still reading user `env`/auth from `--setting-sources user`.
+const CLAUDE_DISABLE_HOOKS: &str = r#"{"disableAllHooks":true}"#;
+/// Maximum length of a logged or toasted autoname error summary.
+const MAX_DIAG_CHARS: usize = 200;
 /// How long a work item's title lookup may take.
 const TITLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Prompt characters the model sees; its context is a few thousand tokens.
@@ -82,6 +93,14 @@ restructuring code, chore for maintenance. The slug names the specific thing bei
 rejects valid passwords\" -> fix / login-rejects-valid-passwords; \"let users export reports \
 as CSV\" -> feature / csv-report-export.";
 
+const PI_INSTRUCTIONS: &str = "Name a software task as a git branch. Reply with ONLY a single \
+JSON object and nothing else: {\"prefix\":\"...\",\"slug\":\"...\"}. Prefix must be one of: \
+feature, fix, chore, docs, refactor (fix for bugs/crashes, feature for new behaviour, docs for \
+documentation, refactor for restructuring, chore for maintenance). Slug is 2 to 5 lowercase \
+kebab-case words naming the specific thing being changed, never a generic word alone. Examples: \
+\"the login page rejects valid passwords\" -> {\"prefix\":\"fix\",\"slug\":\"login-rejects-valid-passwords\"}; \
+\"let users export reports as CSV\" -> {\"prefix\":\"feature\",\"slug\":\"csv-report-export\"}.";
+
 /// The structured output `fm respond --schema` must produce, as
 /// `fm schema object --name WorkName --string prefix … --string slug …`
 /// writes it.
@@ -115,13 +134,31 @@ const CLAUDE_SCHEMA: &str = r#"{
 /// neither gives one.
 #[must_use]
 pub fn name_work(title: Option<&str>, prompt: &str) -> Option<String> {
-    title
-        .and_then(|title| suggest(title).or_else(|| title_name(title)))
-        .or_else(|| {
-            Some(prompt.trim())
-                .filter(|p| nameable(p))
-                .and_then(|p| suggest(p).or_else(|| prompt_name(p)))
-        })
+    name_work_with_warnings(title, prompt).0
+}
+
+/// Like [`name_work`], also returning any user-facing warnings when a naming
+/// harness failed (for example, an expired auth token on `claude -p` even when
+/// `pi -p` or slug fallback still produced a name).
+#[must_use]
+pub fn name_work_with_warnings(title: Option<&str>, prompt: &str) -> (Option<String>, Vec<String>) {
+    let mut warnings = Vec::new();
+    if let Some(title) = title {
+        let (suggested, w) = suggest_with_warnings(title);
+        warnings.extend(w);
+        if let Some(named) = suggested.or_else(|| title_name(title)) {
+            return (Some(named), warnings);
+        }
+    }
+    let prompt = prompt.trim();
+    if nameable(prompt) {
+        let (suggested, w) = suggest_with_warnings(prompt);
+        warnings.extend(w);
+        if let Some(named) = suggested.or_else(|| prompt_name(prompt)) {
+            return (Some(named), warnings);
+        }
+    }
+    (None, warnings)
 }
 
 /// The on-device model's name for work described by `prompt`, for the picker
@@ -324,10 +361,56 @@ fn card_account(link: &Value) -> Option<String> {
 }
 
 /// Ask an available model to name work described by `text`: macOS's on-device
-/// `fm` first, then `claude -p --model haiku` when `fm` is unavailable or
-/// gives no usable answer.
-fn suggest(text: &str) -> Option<String> {
-    suggest_fm(text).or_else(|| suggest_claude(text))
+/// `fm` first, then `claude -p --model haiku`, then `pi -p` as a backup
+/// harness when `claude` fails or gives no usable grounded name.
+fn suggest_with_warnings(text: &str) -> (Option<String>, Vec<String>) {
+    if let Some(name) = suggest_fm(text) {
+        return (Some(name), Vec::new());
+    }
+    let claude_err = match suggest_claude(text) {
+        Ok(Some(name)) => return (Some(name), Vec::new()),
+        Ok(None) => None,
+        Err(e) => {
+            diagnose(&format!("autoname claude failed: {e}"));
+            Some(e)
+        }
+    };
+    let pi_outcome = suggest_pi(text);
+    if let Err(ref e) = pi_outcome {
+        diagnose(&format!("autoname pi failed: {e}"));
+    }
+    combine_fallback(claude_err, pi_outcome)
+}
+
+/// Combine an optional `claude -p` error with the backup `pi -p` outcome into
+/// a final suggestion and any user-facing warnings.
+fn combine_fallback(
+    claude_err: Option<String>,
+    pi_outcome: Result<Option<String>, String>,
+) -> (Option<String>, Vec<String>) {
+    match pi_outcome {
+        Ok(Some(name)) => (
+            Some(name),
+            claude_err
+                .map(|e| format!("claude autoname failed (used pi): {e}"))
+                .into_iter()
+                .collect(),
+        ),
+        Ok(None) => (
+            None,
+            claude_err
+                .map(|e| format!("claude autoname failed: {e}"))
+                .into_iter()
+                .collect(),
+        ),
+        Err(pi_err) => {
+            let msg = match claude_err {
+                Some(ce) => format!("autoname failed — claude: {ce}; pi: {pi_err}"),
+                None => format!("pi autoname failed: {pi_err}"),
+            };
+            (None, vec![msg])
+        }
+    }
 }
 
 /// Ask macOS's on-device Foundation Model (`fm`) to name work described by
@@ -360,35 +443,151 @@ fn suggest_fm(text: &str) -> Option<String> {
     parse(&out?).filter(|name| grounded(name, &text))
 }
 
+/// Build the ephemeral, toolless, hook-free, no-retry `claude -p` naming
+/// command.
+fn claude_command() -> Command {
+    let mut cmd = Command::new("claude");
+    // Disable Anthropic SDK retries so 503/429 responses fail fast instead of
+    // stalling launch through exponential backoff until CLAUDE_TIMEOUT.
+    cmd.env_remove("CLAUDECODE")
+        .env("CLAUDE_CODE_MAX_RETRIES", "0")
+        .args([
+            "-p",
+            "--model",
+            CLAUDE_MODEL,
+            "--effort",
+            "low",
+            "--no-session-persistence",
+            "--tools",
+            "",
+            "--disable-slash-commands",
+            "--strict-mcp-config",
+            "--setting-sources",
+            "user",
+            "--settings",
+            CLAUDE_DISABLE_HOOKS,
+            "--system-prompt",
+            INSTRUCTIONS,
+            "--output-format",
+            "json",
+            "--json-schema",
+            CLAUDE_SCHEMA,
+        ]);
+    cmd
+}
+
 /// Ask `claude -p --model haiku` (ephemeral, toolless, structured JSON) to
 /// name work described by `text`, for Linux control planes or when `fm`
 /// didn't answer.
-fn suggest_claude(text: &str) -> Option<String> {
+fn suggest_claude(text: &str) -> Result<Option<String>, String> {
     let text: String = text.chars().take(MAX_INPUT_CHARS).collect();
-    let mut cmd = Command::new("claude");
-    cmd.env_remove("CLAUDECODE").args([
-        "-p",
-        "--model",
-        CLAUDE_MODEL,
-        "--effort",
-        "low",
-        "--no-session-persistence",
-        "--tools",
-        "",
-        "--disable-slash-commands",
-        "--strict-mcp-config",
-        "--setting-sources",
-        "user",
-        "--system-prompt",
-        INSTRUCTIONS,
-        "--output-format",
-        "json",
-        "--json-schema",
-        CLAUDE_SCHEMA,
-    ]);
+    let mut cmd = claude_command();
     // The text goes in on stdin, so one starting with `-` stays text.
-    let out = bounded_output(&mut cmd, Some(&text), CLAUDE_TIMEOUT)?;
-    parse_claude(&out).filter(|name| grounded(name, &text))
+    match bounded_run(&mut cmd, Some(&text), CLAUDE_TIMEOUT) {
+        BoundedRun::Ok(out) => {
+            if let Some(msg) = claude_error(&out) {
+                return Err(msg);
+            }
+            Ok(parse_claude(&out).filter(|name| grounded(name, &text)))
+        }
+        BoundedRun::Failed {
+            code,
+            stdout,
+            stderr,
+        } => Err(cli_failure_reason(code, &stdout, &stderr)),
+        BoundedRun::TimedOut => Err(format!("timed out after {}s", CLAUDE_TIMEOUT.as_secs())),
+        BoundedRun::SpawnError(e) => Err(e.to_string()),
+    }
+}
+
+/// Build the ephemeral, toolless, extension-free `pi -p` backup naming
+/// command, using Pi's configured default provider and model.
+fn pi_command(text: &str) -> Command {
+    let mut cmd = Command::new("pi");
+    // Prefix with `"Task:\n"` after `--` so input starting with `-` or `@`
+    // is never parsed by `pi` as a flag or file reference.
+    cmd.args([
+        "-p",
+        "--no-session",
+        "--no-tools",
+        "--no-extensions",
+        "--no-mcp",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-context-files",
+        "--thinking",
+        "off",
+        "--system-prompt",
+        PI_INSTRUCTIONS,
+        "--",
+    ])
+    .arg(format!("Task:\n{text}"));
+    cmd
+}
+
+/// Ask `pi -p` (ephemeral, toolless) to name work described by `text` when
+/// `claude -p` failed or gave no grounded name.
+fn suggest_pi(text: &str) -> Result<Option<String>, String> {
+    let text: String = text.chars().take(MAX_INPUT_CHARS).collect();
+    let mut cmd = pi_command(&text);
+    match bounded_run(&mut cmd, None, PI_TIMEOUT) {
+        BoundedRun::Ok(out) => Ok(parse_pi(&out).filter(|name| grounded(name, &text))),
+        BoundedRun::Failed {
+            code,
+            stdout,
+            stderr,
+        } => Err(cli_failure_reason(code, &stdout, &stderr)),
+        BoundedRun::TimedOut => Err(format!("timed out after {}s", PI_TIMEOUT.as_secs())),
+        BoundedRun::SpawnError(e) => Err(e.to_string()),
+    }
+}
+
+/// Extract a short single-line error message from `claude --output-format json`
+/// output when `is_error` is true.
+fn claude_error(stdout: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(stdout.trim()).ok()?;
+    if v["is_error"].as_bool() != Some(true) {
+        return None;
+    }
+    let msg = v["result"].as_str()?.trim();
+    if msg.is_empty() {
+        return None;
+    }
+    Some(single_line_cap(msg, MAX_DIAG_CHARS))
+}
+
+/// Summarize a non-zero naming CLI exit: prefer a structured `claude` JSON
+/// `result` error, else the first non-empty stderr line, else the first
+/// non-empty stdout line, else the exit code.
+fn cli_failure_reason(code: Option<i32>, stdout: &str, stderr: &str) -> String {
+    if let Some(msg) = claude_error(stdout) {
+        return msg;
+    }
+    if let Some(line) = stderr.lines().map(str::trim).find(|l| !l.is_empty()) {
+        return single_line_cap(line, MAX_DIAG_CHARS);
+    }
+    if let Some(line) = stdout.lines().map(str::trim).find(|l| !l.is_empty()) {
+        return single_line_cap(line, MAX_DIAG_CHARS);
+    }
+    match code {
+        Some(c) => format!("exit {c}"),
+        None => "killed by signal".into(),
+    }
+}
+
+/// Collapse whitespace to a single line and cap at `max` characters.
+fn single_line_cap(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    for word in text.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+        if out.chars().count() >= max {
+            return out.chars().take(max).collect();
+        }
+    }
+    out
 }
 
 /// A work item's title as a feature name, for when the model can't name it.
@@ -413,6 +612,17 @@ fn parse_claude(answer: &str) -> Option<String> {
         return parse_value(&v["structured_output"]);
     }
     v["result"].as_str().and_then(parse)
+}
+
+/// The work name in `pi -p`'s reply: bare JSON, or a JSON object inside a
+/// markdown code fence or surrounding prose.
+fn parse_pi(answer: &str) -> Option<String> {
+    if let Some(name) = parse(answer) {
+        return Some(name);
+    }
+    let start = answer.find('{')?;
+    let end = answer.rfind('}')?;
+    (end > start).then(|| parse(&answer[start..=end])).flatten()
 }
 
 /// The work name in `fm`'s JSON answer, cleaned up: a known prefix
@@ -696,5 +906,147 @@ mod tests {
         )
         .unwrap();
         assert_eq!(card_account(&link).as_deref(), Some("6284043"));
+    }
+
+    #[test]
+    fn claude_command_disables_retries_and_hooks() {
+        let cmd = claude_command();
+        assert_eq!(cmd.get_program(), "claude");
+        let envs: Vec<_> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy(), v.map(|s| s.to_string_lossy())))
+            .collect();
+        assert!(
+            envs.iter()
+                .any(|(k, v)| k == "CLAUDE_CODE_MAX_RETRIES" && v.as_deref() == Some("0"))
+        );
+        assert!(envs.iter().any(|(k, v)| k == "CLAUDECODE" && v.is_none()));
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--settings" && w[1] == CLAUDE_DISABLE_HOOKS)
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--model" && w[1] == CLAUDE_MODEL)
+        );
+        assert!(args.iter().any(|a| a == "--no-session-persistence"));
+        assert!(CLAUDE_TIMEOUT <= Duration::from_secs(5));
+    }
+
+    #[test]
+    fn claude_error_and_failure_reason_summarize_errors() {
+        let err_json = r#"{"is_error": true, "api_error_status": 503, "result": "API Error: 503\nauth_unavailable: no auth available"}"#;
+        assert_eq!(
+            claude_error(err_json).as_deref(),
+            Some("API Error: 503 auth_unavailable: no auth available")
+        );
+        assert_eq!(
+            cli_failure_reason(Some(1), err_json, "ignored stderr"),
+            "API Error: 503 auth_unavailable: no auth available"
+        );
+        assert_eq!(claude_error(r#"{"is_error": false, "result": "ok"}"#), None);
+        assert_eq!(
+            cli_failure_reason(Some(1), "not json", "\n  boom on stderr  \nsecond line"),
+            "boom on stderr"
+        );
+        assert_eq!(
+            cli_failure_reason(Some(1), "\nstdout error\n", ""),
+            "stdout error"
+        );
+        assert_eq!(cli_failure_reason(Some(42), "", ""), "exit 42");
+        assert_eq!(cli_failure_reason(None, "", ""), "killed by signal");
+        let long = format!(
+            "{{\"is_error\": true, \"result\": \"{}\"}}",
+            "x".repeat(300)
+        );
+        assert_eq!(claude_error(&long).unwrap().chars().count(), MAX_DIAG_CHARS);
+    }
+
+    #[test]
+    fn pi_command_is_ephemeral_and_prefixes_input() {
+        let cmd = pi_command("-n @secret.txt fix delay");
+        assert_eq!(cmd.get_program(), "pi");
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        for flag in [
+            "-p",
+            "--no-session",
+            "--no-tools",
+            "--no-extensions",
+            "--no-mcp",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-context-files",
+            "--",
+        ] {
+            assert!(args.iter().any(|a| a == flag), "missing {flag} in {args:?}");
+        }
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("Task:\n-n @secret.txt fix delay")
+        );
+        assert!(
+            !args.iter().any(|a| a == "--model" || a == "--provider"),
+            "should use pi's configured default model/provider: {args:?}"
+        );
+    }
+
+    #[test]
+    fn parse_pi_handles_bare_and_fenced_json() {
+        assert_eq!(
+            parse_pi(r#"{"prefix":"fix","slug":"session-launch-delay"}"#).as_deref(),
+            Some("fix/session-launch-delay")
+        );
+        assert_eq!(
+            parse_pi("```json\n{\"prefix\": \"feature\", \"slug\": \"dark-mode\"}\n```").as_deref(),
+            Some("dark-mode")
+        );
+        assert_eq!(
+            parse_pi("Here is the name: {\"prefix\":\"docs\",\"slug\":\"install-guide\"} done.")
+                .as_deref(),
+            Some("docs/install-guide")
+        );
+        assert_eq!(parse_pi("no json here"), None);
+    }
+
+    #[test]
+    fn combine_fallback_reports_harness_errors_as_warnings() {
+        // claude failed, pi succeeded -> keep pi's name AND warn about claude.
+        let (name, warns) = combine_fallback(
+            Some("API Error: 503".into()),
+            Ok(Some("fix/session-delay".into())),
+        );
+        assert_eq!(name.as_deref(), Some("fix/session-delay"));
+        assert_eq!(warns, ["claude autoname failed (used pi): API Error: 503"]);
+
+        // claude ungrounded (no error), pi succeeded -> no warning.
+        let (name, warns) = combine_fallback(None, Ok(Some("fix/session-delay".into())));
+        assert_eq!(name.as_deref(), Some("fix/session-delay"));
+        assert_eq!(warns, [] as [String; 0]);
+
+        // claude failed, pi ungrounded -> warn about claude.
+        let (name, warns) = combine_fallback(Some("API Error: 503".into()), Ok(None));
+        assert_eq!(name, None);
+        assert_eq!(warns, ["claude autoname failed: API Error: 503"]);
+
+        // both failed -> single combined warning.
+        let (name, warns) =
+            combine_fallback(Some("503 auth".into()), Err("timed out after 8s".into()));
+        assert_eq!(name, None);
+        assert_eq!(
+            warns,
+            ["autoname failed — claude: 503 auth; pi: timed out after 8s"]
+        );
+
+        // claude ungrounded, pi failed -> warn about pi.
+        let (name, warns) = combine_fallback(None, Err("exit 1".into()));
+        assert_eq!(name, None);
+        assert_eq!(warns, ["pi autoname failed: exit 1"]);
     }
 }

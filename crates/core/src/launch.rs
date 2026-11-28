@@ -1,7 +1,7 @@
 //! `switchyard task launch`: open a work's tab on its host and record the task.
 //! Runs on the config host (the Mac), which can reach every Rex host.
 
-use crate::autoname::{item_title, name_work};
+use crate::autoname::{item_title, name_work_with_warnings};
 use crate::hosts::{AUTO, Project, catalog, choose_host};
 use crate::images::carry_from;
 use crate::links::{FIZZY_BOARD_SH, Tracker, parse_ref, refs_in_text, tracker_or_fizzy};
@@ -652,7 +652,11 @@ fn task_name(
     if !name.is_empty() {
         return Ok(name.to_string());
     }
-    let named = name_work(title, typed).ok_or(
+    let (named, warnings) = name_work_with_warnings(title, typed);
+    for warning in warnings {
+        crate::server::alert(&warning);
+    }
+    let named = named.ok_or(
         "couldn't name the work: neither its work item's title nor its prompt says enough \
          to name it from; name it yourself",
     )?;

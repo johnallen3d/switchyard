@@ -1096,6 +1096,9 @@ struct App {
     /// shown as a floating toast notification in the top-right corner so it
     /// never blocks the footer's keybind hints.
     note: Option<Toast>,
+    /// Sequence id of the last server-broadcast alert shown as a toast, so
+    /// repeated snapshots don't re-pop the same alert.
+    seen_alert: Option<u64>,
     /// The picker's data, as pastes (see `standalone::Feed`).
     feed: Option<standalone::Feed>,
     /// A standalone archive running on its own thread, so the picker stays
@@ -1221,6 +1224,7 @@ impl App {
             failed: Vec::new(),
             tasks_load: Tasks::Waiting,
             note: None,
+            seen_alert: None,
             feed: None,
             archiving: None,
             gone: None,
@@ -1325,6 +1329,19 @@ impl App {
                 self.fed_pick = None;
                 protocol::clear_title();
                 self.note = Some(Toast::error(body.trim()));
+            }
+            // Server-broadcast alerts (e.g. autoname harness failures).
+            "alert" if !self.quick => {
+                if let Some((id, text)) = body.trim().split_once('\t')
+                    && let Ok(id) = id.parse::<u64>()
+                    && self.seen_alert.is_none_or(|seen| id > seen)
+                {
+                    self.seen_alert = Some(id);
+                    let text = text.trim();
+                    if !text.is_empty() {
+                        self.note = Some(Toast::error(text));
+                    }
+                }
             }
             _ => {}
         }
@@ -6751,20 +6768,28 @@ impl App {
             }
         });
         for (url, name, r) in done {
-            self.note = Some(match r {
+            match r {
                 Some(Ok((host, session, window))) => {
                     self.launched = Some(((session, window), Instant::now()));
-                    Toast::info(format!("started {name} on {host}"))
+                    // Don't immediately hide a fresh error alert (e.g. an
+                    // autoname harness failure) with the routine "started" toast.
+                    let keep_error = self
+                        .note
+                        .as_ref()
+                        .is_some_and(|n| n.is_error() && !n.expired(Instant::now()));
+                    if !keep_error {
+                        self.note = Some(Toast::info(format!("started {name} on {host}")));
+                    }
                 }
                 Some(Err(e)) => {
                     self.work.starting.remove(&url);
-                    Toast::error(format!("{name}: {e}"))
+                    self.note = Some(Toast::error(format!("{name}: {e}")));
                 }
                 None => {
                     self.work.starting.remove(&url);
-                    Toast::error(format!("{name}: the launch went away"))
+                    self.note = Some(Toast::error(format!("{name}: the launch went away")));
                 }
-            });
+            }
             self.focus_launched();
             self.refetch();
         }
@@ -9943,5 +9968,35 @@ mod tests {
         ));
         app.expire_note();
         assert!(app.note.is_none());
+    }
+
+    #[test]
+    fn alert_pastes_show_error_toast_once_per_id_and_skip_quick_mode() {
+        let mut app = inbox();
+        app.paste(&format!(
+            "{}alert\n1\tclaude autoname failed (used pi): 503",
+            protocol::DATA
+        ));
+        let note = app.note.as_ref().expect("alert sets error toast");
+        assert!(note.is_error());
+        assert_eq!(note.text, "claude autoname failed (used pi): 503");
+
+        // Dismissing and receiving the same snapshot again doesn't re-pop it.
+        app.note = None;
+        app.paste(&format!(
+            "{}alert\n1\tclaude autoname failed (used pi): 503",
+            protocol::DATA
+        ));
+        assert!(app.note.is_none());
+
+        // A newer alert id shows again.
+        app.paste(&format!("{}alert\n2\tsecond failure", protocol::DATA));
+        assert_eq!(app.note.as_ref().unwrap().text, "second failure");
+
+        // Quick jump float ignores server alerts.
+        let mut quick = inbox();
+        quick.quick = true;
+        quick.paste(&format!("{}alert\n3\tignored", protocol::DATA));
+        assert!(quick.note.is_none());
     }
 }

@@ -197,22 +197,36 @@ pub(crate) fn gh_title(profile: &str, kind: &str, repo: &str, number: &str) -> O
     )
 }
 
-/// Run `cmd` with `input` (or nothing) on stdin and stderr dropped, giving
-/// up after `timeout`. Its stdout, or None when it can't run, fails, or
-/// takes too long.
-pub(crate) fn bounded_output(
-    cmd: &mut Command,
-    input: Option<&str>,
-    timeout: Duration,
-) -> Option<String> {
+/// Outcome of running a command with a wall-clock timeout (see `bounded_run`).
+pub(crate) enum BoundedRun {
+    /// Command exited cleanly, with its stdout.
+    Ok(String),
+    /// Command exited non-zero, with its exit code, stdout, and stderr.
+    Failed {
+        code: Option<i32>,
+        stdout: String,
+        stderr: String,
+    },
+    /// Command exceeded its timeout and was killed.
+    TimedOut,
+    /// Command could not be spawned.
+    SpawnError(std::io::Error),
+}
+
+/// Run `cmd` with `input` (or nothing) on stdin, capturing stdout and stderr,
+/// giving up after `timeout`.
+pub(crate) fn bounded_run(cmd: &mut Command, input: Option<&str>, timeout: Duration) -> BoundedRun {
     cmd.stdin(if input.is_some() {
         Stdio::piped()
     } else {
         Stdio::null()
     })
     .stdout(Stdio::piped())
-    .stderr(Stdio::null());
-    let mut child = cmd.spawn().ok()?;
+    .stderr(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => return BoundedRun::SpawnError(e),
+    };
     if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
         let text = text.to_string();
         // Write from a thread so a child that never reads can't block us
@@ -222,11 +236,19 @@ pub(crate) fn bounded_output(
             let _ = stdin.write_all(text.as_bytes());
         });
     }
-    let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stdout.read_to_string(&mut s);
-        s
+    let stdout_reader = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = pipe.read_to_string(&mut s);
+            s
+        })
+    });
+    let stderr_reader = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = pipe.read_to_string(&mut s);
+            s
+        })
     });
     let start = Instant::now();
     let status = loop {
@@ -236,12 +258,39 @@ pub(crate) fn bounded_output(
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                return BoundedRun::TimedOut;
             }
         }
     };
-    let out = reader.join().ok()?;
-    status.success().then_some(out)
+    let stdout = stdout_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if status.success() {
+        BoundedRun::Ok(stdout)
+    } else {
+        BoundedRun::Failed {
+            code: status.code(),
+            stdout,
+            stderr,
+        }
+    }
+}
+
+/// Run `cmd` with `input` (or nothing) on stdin and stderr dropped, giving
+/// up after `timeout`. Its stdout, or None when it can't run, fails, or
+/// takes too long.
+pub(crate) fn bounded_output(
+    cmd: &mut Command,
+    input: Option<&str>,
+    timeout: Duration,
+) -> Option<String> {
+    match bounded_run(cmd, input, timeout) {
+        BoundedRun::Ok(out) => Some(out),
+        _ => None,
+    }
 }
 
 /// A PR lookup: which repo and branch, under which profile.
@@ -1182,5 +1231,43 @@ mod tests {
         ]});
         assert_eq!(primary(&task).unwrap()["url"], "i");
         assert!(primary(&json!({})).is_none());
+    }
+
+    #[test]
+    fn bounded_run_reports_ok_failed_timeout_and_spawn_error() {
+        let mut ok_cmd = Command::new("sh");
+        ok_cmd.args(["-c", "cat"]);
+        match bounded_run(&mut ok_cmd, Some("hello"), Duration::from_secs(2)) {
+            BoundedRun::Ok(out) => assert_eq!(out, "hello"),
+            _ => panic!("expected Ok"),
+        }
+
+        let mut fail_cmd = Command::new("sh");
+        fail_cmd.args(["-c", "printf 'out'; printf 'err' >&2; exit 7"]);
+        match bounded_run(&mut fail_cmd, None, Duration::from_secs(2)) {
+            BoundedRun::Failed {
+                code,
+                stdout,
+                stderr,
+            } => {
+                assert_eq!(code, Some(7));
+                assert_eq!(stdout, "out");
+                assert_eq!(stderr, "err");
+            }
+            _ => panic!("expected Failed"),
+        }
+
+        let mut slow_cmd = Command::new("sh");
+        slow_cmd.args(["-c", "sleep 5"]);
+        assert!(matches!(
+            bounded_run(&mut slow_cmd, None, Duration::from_millis(100)),
+            BoundedRun::TimedOut
+        ));
+
+        let mut missing_cmd = Command::new("/nonexistent-switchyard-test-binary");
+        assert!(matches!(
+            bounded_run(&mut missing_cmd, None, Duration::from_secs(1)),
+            BoundedRun::SpawnError(_)
+        ));
     }
 }

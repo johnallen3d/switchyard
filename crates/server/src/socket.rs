@@ -97,6 +97,11 @@ fn client(stream: UnixStream, shared: &Shared, asks: &Asks) -> io::Result<()> {
                 let _ = asks.refresh.send("refresh");
                 writeln!(out, "{}", json!({ "ok": true }))?;
             }
+            Some("alert") => {
+                let text = arg("text");
+                shared.update(|s| s.set_alert(&text, Instant::now()));
+                writeln!(out, "{}", json!({ "ok": true }))?;
+            }
             Some("snapshot") => {
                 let snap = shared.lock().snapshot(Instant::now());
                 writeln!(out, "{snap}")?;

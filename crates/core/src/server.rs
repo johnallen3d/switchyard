@@ -19,6 +19,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -31,10 +32,22 @@ use crate::rex::{local_label, runtime_dir};
 /// remote `control_plane.url`, even if misconfigured.
 static LOCAL_SERVER_MODE: AtomicBool = AtomicBool::new(false);
 
+type AlertSink = Box<dyn Fn(&str) + Send + Sync>;
+
+/// Set by `switchyard-server` so in-process alerts (e.g. autoname warnings
+/// during an HTTP RPC launch) publish straight to `State` without a loopback
+/// socket hop.
+static ALERT_SINK: OnceLock<AlertSink> = OnceLock::new();
+
 /// Mark this process as the local `switchyard-server`, disabling remote
 /// control-plane forwarding.
 pub fn set_local_server_mode() {
     LOCAL_SERVER_MODE.store(true, Ordering::Relaxed);
+}
+
+/// Register the in-process alert handler (called by `switchyard-server`).
+pub fn set_alert_sink<F: Fn(&str) + Send + Sync + 'static>(sink: F) {
+    let _ = ALERT_SINK.set(Box::new(sink));
 }
 
 /// The remote control-plane base URL for this process, or `None` when running
@@ -402,6 +415,27 @@ pub fn refresh() {
         return;
     }
     if let Ok(mut reader) = send("refresh") {
+        let _ = read_reply(&mut reader);
+    }
+}
+
+/// Surface a short warning/error toast in connected Switchyard UIs through
+/// `switchyard-server`. Quietly does nothing when no server is running.
+pub fn alert(text: &str) {
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    if let Some(sink) = ALERT_SINK.get() {
+        sink(text);
+        return;
+    }
+    let req = json!({ "cmd": "alert", "text": text });
+    if let Some(url) = remote_url() {
+        let _ = rpc_at(&url, &req, FAST_HTTP_TIMEOUT);
+        return;
+    }
+    if let Ok(mut reader) = request(&req) {
         let _ = read_reply(&mut reader);
     }
 }
@@ -903,6 +937,15 @@ pub fn pastes_for(snap: &Value, viewer_local: &str) -> Vec<(&'static str, String
             }
         }
     }
+    if let (Some(id), Some(text)) = (
+        snap["alert"]["id"].as_u64(),
+        snap["alert"]["text"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        out.push(("alert", format!("{id}\t{text}")));
+    }
     out
 }
 
@@ -1059,5 +1102,20 @@ mod tests {
         );
         assert!(parse_http_url("https://omarchy:7391").is_err());
         assert!(parse_http_url("http://").is_err());
+    }
+
+    #[test]
+    fn pastes_include_non_empty_alerts() {
+        let snap = json!({
+            "hosts": [],
+            "tasks": null,
+            "alert": { "id": 7, "text": "claude autoname failed (used pi): 503" },
+        });
+        assert_eq!(
+            pastes(&snap),
+            vec![("alert", "7\tclaude autoname failed (used pi): 503".into())]
+        );
+        let none = json!({ "hosts": [], "tasks": null, "alert": null });
+        assert_eq!(pastes(&none), [] as [(&str, String); 0]);
     }
 }

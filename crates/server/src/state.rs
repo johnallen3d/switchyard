@@ -35,6 +35,10 @@ use switchyard_core::tasks::{TabStatus, apply_live, parse_window_status};
 use crate::notices;
 use crate::wakes::{self, Wake};
 
+/// How long a server-broadcast alert stays in snapshots so newly opened or
+/// reconnecting pickers still see it.
+const ALERT_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// A duration in whole milliseconds for a client, saturating (never reached).
 fn millis(d: std::time::Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
@@ -165,6 +169,12 @@ struct Tasks {
     error: Option<String>,
 }
 
+struct Alert {
+    id: u64,
+    text: String,
+    at: Instant,
+}
+
 #[derive(Default)]
 pub struct State {
     hosts: Vec<Host>,
@@ -175,6 +185,8 @@ pub struct State {
     /// The last status seen of each open task with a parent, by window
     /// (see `notices`).
     seen: HashMap<String, String>,
+    alert_seq: u64,
+    alert: Option<Alert>,
     seq: u64,
     subscribers: Vec<Sender<String>>,
 }
@@ -326,6 +338,22 @@ impl State {
         }
     }
 
+    /// Record a user-facing alert for connected pickers to show as an error
+    /// toast, kept in snapshots for `ALERT_TTL`.
+    pub fn set_alert(&mut self, text: &str, now: Instant) -> bool {
+        let text = text.trim();
+        if text.is_empty() {
+            return false;
+        }
+        self.alert_seq += 1;
+        self.alert = Some(Alert {
+            id: self.alert_seq,
+            text: text.to_string(),
+            at: now,
+        });
+        true
+    }
+
     /// The snapshot as clients get it.
     pub fn snapshot(&self, now: Instant) -> Value {
         let age = |at: Option<Instant>| at.map(|at| millis(now.saturating_duration_since(at)));
@@ -349,6 +377,11 @@ impl State {
             apply_waiting(&mut list);
             list
         });
+        let alert = self
+            .alert
+            .as_ref()
+            .filter(|a| now.saturating_duration_since(a.at) < ALERT_TTL)
+            .map(|a| json!({ "id": a.id, "text": a.text }));
         json!({
             "seq": self.seq,
             "server_host": self.info.local,
@@ -357,6 +390,7 @@ impl State {
             "tasks_checked": self.tasks.checked,
             "tasks_age_ms": age(self.tasks.read_at),
             "tasks_error": self.tasks.error,
+            "alert": alert,
         })
     }
 
@@ -786,5 +820,25 @@ mod tests {
         let got: Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
         assert_eq!(got["seq"], 1);
         assert_eq!(s.subscribers.len(), 1);
+    }
+
+    #[test]
+    fn alerts_increment_id_and_expire_after_ttl() {
+        let mut s = state();
+        let t0 = Instant::now();
+        assert!(!s.set_alert("   ", t0));
+        assert!(s.snapshot(t0)["alert"].is_null());
+
+        assert!(s.set_alert("claude autoname failed: 503", t0));
+        let snap = s.snapshot(t0 + std::time::Duration::from_secs(5));
+        assert_eq!(snap["alert"]["id"], 1);
+        assert_eq!(snap["alert"]["text"], "claude autoname failed: 503");
+
+        assert!(s.snapshot(t0 + ALERT_TTL)["alert"].is_null());
+
+        assert!(s.set_alert("second", t0 + ALERT_TTL));
+        let snap = s.snapshot(t0 + ALERT_TTL);
+        assert_eq!(snap["alert"]["id"], 2);
+        assert_eq!(snap["alert"]["text"], "second");
     }
 }
