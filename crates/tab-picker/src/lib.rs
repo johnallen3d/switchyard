@@ -6443,7 +6443,7 @@ impl App {
         // The reply box's Enter sends the message; other keys edit it. A
         // failed send keeps the box, so the message isn't lost.
         if self.reply.is_some() {
-            return self.send_reply(k, term);
+            return self.send_reply(k);
         }
         // The snooze prompt's Enter saves the snooze; other keys edit it.
         if self.snooze.is_some() {
@@ -7023,7 +7023,15 @@ impl App {
 
     /// The reply box's Enter: send the message; other keys (false) edit
     /// it. A failed send keeps the box, so the message isn't lost.
-    fn send_reply(&mut self, k: KeyEvent, term: &mut DefaultTerminal) -> bool {
+    fn send_reply(&mut self, k: KeyEvent) -> bool {
+        self.send_reply_with(k, standalone::message)
+    }
+
+    fn send_reply_with(
+        &mut self,
+        k: KeyEvent,
+        send: impl FnOnce(&standalone::Pick, &str) -> Result<String, String>,
+    ) -> bool {
         let Some(r) = &self.reply else { return false };
         let newline = k
             .modifiers
@@ -7043,13 +7051,12 @@ impl App {
             return true;
         };
         let label = r.label.clone();
-        self.busy(term, format!("sending to {label}…"));
-        self.finish_send_reply(&label, standalone::message(&pick, &text));
+        self.finish_send_reply(&label, send(&pick, &text));
         true
     }
 
-    /// Settle a standalone reply send: close the box and clear the progress
-    /// toast on success, or keep the box and show the error on failure.
+    /// Settle a standalone reply send: close the box and clear any toast on
+    /// success, or keep the box and show the error on failure.
     fn finish_send_reply(&mut self, label: &str, result: Result<String, String>) {
         self.note = match result {
             Ok(_) => {
@@ -8572,19 +8579,23 @@ mod tests {
         app.key(plain(KeyCode::Enter));
         assert!(app.reply.is_none());
         assert!(app.note.is_none());
-        // Standalone send clears its progress toast on success and shows an
-        // error while keeping the reply box on failure.
+        // Standalone send shows no progress or success toast, keeps the reply
+        // box with an error toast on failure, and clears that error on retry.
         app.key(plain(KeyCode::Tab));
         app.key(KeyEvent::from(KeyCode::Char('y')));
-        app.note = Some(Toast::progress("sending to /woke…"));
-        app.finish_send_reply("/woke", Err("disconnected".into()));
+        assert!(app.send_reply_with(plain(KeyCode::Enter), |_, text| {
+            assert_eq!(text, "y");
+            Err("disconnected".into())
+        }));
         assert_eq!(app.reply.as_ref().unwrap().prompt.text(), "y");
         assert_eq!(
             app.note.as_ref().map(|n| (n.text.as_str(), n.is_error())),
             Some(("/woke: disconnected", true))
         );
-        app.note = Some(Toast::progress("sending to /woke…"));
-        app.finish_send_reply("/woke", Ok("sent to /woke".into()));
+        assert!(app.send_reply_with(plain(KeyCode::Enter), |_, text| {
+            assert_eq!(text, "y");
+            Ok("sent to /woke".into())
+        }));
         assert!(app.reply.is_none());
         assert!(app.note.is_none());
         // Tab leaves an empty box, but not one with a message.
