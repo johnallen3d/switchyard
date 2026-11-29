@@ -5,9 +5,9 @@
 //! (preinstalled from macOS 27; its license must have been accepted once with
 //! `sudo fm license`). When `fm` is unavailable or fails — including on a
 //! Linux control plane — `name_work` tries an ephemeral, toolless, hook-free,
-//! no-retry `claude -p --model haiku` call with structured JSON output, and
-//! falls back to an ephemeral, toolless `pi -p` call using Pi's configured
-//! default model if `claude` fails or gives no grounded name. When no model
+//! no-retry, no-thinking `claude -p --model haiku` call requesting a single
+//! JSON object, and falls back to an ephemeral, toolless `pi -p` call using
+//! Pi's configured default model if `claude` fails or gives no grounded name. When no model
 //! gives a usable grounded name, a work item's title, or else the prompt's
 //! first words, becomes the name as it is (slugged). Harness errors are
 //! returned as warnings so the UI can toast them without blocking the launch.
@@ -48,9 +48,9 @@ const CLAUDE_TIMEOUT: Duration = Duration::from_secs(5);
 const PI_TIMEOUT: Duration = Duration::from_secs(8);
 /// Fast model alias for `claude -p` fallback naming.
 const CLAUDE_MODEL: &str = "haiku";
-/// Inline `--settings` override that disables user and plugin hooks while
-/// still reading user `env`/auth from `--setting-sources user`.
-const CLAUDE_DISABLE_HOOKS: &str = r#"{"disableAllHooks":true}"#;
+/// Inline `--settings` override that disables user/plugin hooks and extended
+/// thinking while still reading user `env`/auth from `--setting-sources user`.
+const CLAUDE_NAMING_SETTINGS: &str = r#"{"disableAllHooks":true,"alwaysThinkingEnabled":false}"#;
 /// Maximum length of a logged or toasted autoname error summary.
 const MAX_DIAG_CHARS: usize = 200;
 /// How long a work item's title lookup may take.
@@ -93,7 +93,7 @@ restructuring code, chore for maintenance. The slug names the specific thing bei
 rejects valid passwords\" -> fix / login-rejects-valid-passwords; \"let users export reports \
 as CSV\" -> feature / csv-report-export.";
 
-const PI_INSTRUCTIONS: &str = "Name a software task as a git branch. Reply with ONLY a single \
+const JSON_INSTRUCTIONS: &str = "Name a software task as a git branch. Reply with ONLY a single \
 JSON object and nothing else: {\"prefix\":\"...\",\"slug\":\"...\"}. Prefix must be one of: \
 feature, fix, chore, docs, refactor (fix for bugs/crashes, feature for new behaviour, docs for \
 documentation, refactor for restructuring, chore for maintenance). Slug is 2 to 5 lowercase \
@@ -112,18 +112,6 @@ const FM_SCHEMA: &str = r#"{
   "x-order": ["prefix", "slug"],
   "properties": {
     "prefix": {"type": "string", "description": "one of: feature, fix, chore, docs, refactor"},
-    "slug": {"type": "string", "description": "2 to 5 lowercase kebab-case words naming the specific change"}
-  }
-}"#;
-
-/// Standard JSON Schema for `claude -p --json-schema` (without `fm`'s
-/// `x-order` extension).
-const CLAUDE_SCHEMA: &str = r#"{
-  "type": "object",
-  "additionalProperties": false,
-  "required": ["prefix", "slug"],
-  "properties": {
-    "prefix": {"type": "string", "enum": ["feature", "fix", "chore", "docs", "refactor"]},
     "slug": {"type": "string", "description": "2 to 5 lowercase kebab-case words naming the specific change"}
   }
 }"#;
@@ -443,20 +431,24 @@ fn suggest_fm(text: &str) -> Option<String> {
     parse(&out?).filter(|name| grounded(name, &text))
 }
 
-/// Build the ephemeral, toolless, hook-free, no-retry `claude -p` naming
-/// command.
+/// Build the ephemeral, toolless, hook-free, no-retry, no-thinking `claude -p`
+/// naming command.
 fn claude_command() -> Command {
     let mut cmd = Command::new("claude");
-    // Disable Anthropic SDK retries so 503/429 responses fail fast instead of
-    // stalling launch through exponential backoff until CLAUDE_TIMEOUT.
+    // Disable SDK retries (fail fast on 503/429), adaptive/extended thinking
+    // (otherwise haiku burns hundreds of thinking tokens), and nonessential
+    // startup traffic (telemetry / `/api/hello` probes). Avoid `--json-schema`,
+    // which runs a 2-turn synthetic `StructuredOutput` tool loop (~7-8s) and
+    // reliably trips `CLAUDE_TIMEOUT`.
     cmd.env_remove("CLAUDECODE")
         .env("CLAUDE_CODE_MAX_RETRIES", "0")
+        .env("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "1")
+        .env("MAX_THINKING_TOKENS", "0")
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
         .args([
             "-p",
             "--model",
             CLAUDE_MODEL,
-            "--effort",
-            "low",
             "--no-session-persistence",
             "--tools",
             "",
@@ -465,18 +457,16 @@ fn claude_command() -> Command {
             "--setting-sources",
             "user",
             "--settings",
-            CLAUDE_DISABLE_HOOKS,
+            CLAUDE_NAMING_SETTINGS,
             "--system-prompt",
-            INSTRUCTIONS,
+            JSON_INSTRUCTIONS,
             "--output-format",
             "json",
-            "--json-schema",
-            CLAUDE_SCHEMA,
         ]);
     cmd
 }
 
-/// Ask `claude -p --model haiku` (ephemeral, toolless, structured JSON) to
+/// Ask `claude -p --model haiku` (ephemeral, toolless, single-turn JSON) to
 /// name work described by `text`, for Linux control planes or when `fm`
 /// didn't answer.
 fn suggest_claude(text: &str) -> Result<Option<String>, String> {
@@ -518,7 +508,7 @@ fn pi_command(text: &str) -> Command {
         "--thinking",
         "off",
         "--system-prompt",
-        PI_INSTRUCTIONS,
+        JSON_INSTRUCTIONS,
         "--",
     ])
     .arg(format!("Task:\n{text}"));
@@ -602,7 +592,7 @@ fn prompt_name(prompt: &str) -> Option<String> {
     title_name(&prose(prompt))
 }
 
-/// The work name in `claude --output-format json --json-schema`'s envelope.
+/// The work name in `claude --output-format json`'s envelope.
 fn parse_claude(answer: &str) -> Option<String> {
     let v: Value = serde_json::from_str(answer.trim()).ok()?;
     if v["is_error"].as_bool() == Some(true) {
@@ -611,7 +601,7 @@ fn parse_claude(answer: &str) -> Option<String> {
     if v["structured_output"].is_object() {
         return parse_value(&v["structured_output"]);
     }
-    v["result"].as_str().and_then(parse)
+    v["result"].as_str().and_then(parse_pi)
 }
 
 /// The work name in `pi -p`'s reply: bare JSON, or a JSON object inside a
@@ -776,13 +766,21 @@ mod tests {
             .as_deref(),
             Some("fix/archive-crash")
         );
-        // Falls back to `result` when `structured_output` is absent.
+        // Falls back to `result` when `structured_output` is absent, including
+        // fenced JSON.
         assert_eq!(
             parse_claude(
                 r#"{"is_error": false, "result": "{\"prefix\": \"chore\", \"slug\": \"bump-deps\"}"}"#
             )
             .as_deref(),
             Some("chore/bump-deps")
+        );
+        assert_eq!(
+            parse_claude(
+                r#"{"is_error": false, "result": "```json\n{\"prefix\": \"fix\", \"slug\": \"autoname-timeout\"}\n```"}"#
+            )
+            .as_deref(),
+            Some("fix/autoname-timeout")
         );
         // Errors are rejected even if other fields are present.
         assert_eq!(
@@ -909,31 +907,46 @@ mod tests {
     }
 
     #[test]
-    fn claude_command_disables_retries_and_hooks() {
+    fn claude_command_disables_retries_hooks_thinking_and_schema_loop() {
         let cmd = claude_command();
         assert_eq!(cmd.get_program(), "claude");
         let envs: Vec<_> = cmd
             .get_envs()
             .map(|(k, v)| (k.to_string_lossy(), v.map(|s| s.to_string_lossy())))
             .collect();
-        assert!(
-            envs.iter()
-                .any(|(k, v)| k == "CLAUDE_CODE_MAX_RETRIES" && v.as_deref() == Some("0"))
-        );
-        assert!(envs.iter().any(|(k, v)| k == "CLAUDECODE" && v.is_none()));
+        for (key, val) in [
+            ("CLAUDE_CODE_MAX_RETRIES", Some("0")),
+            ("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", Some("1")),
+            ("MAX_THINKING_TOKENS", Some("0")),
+            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", Some("1")),
+            ("CLAUDECODE", None),
+        ] {
+            assert!(
+                envs.iter().any(|(k, v)| k == key && v.as_deref() == val),
+                "expected env {key}={val:?} in {envs:?}"
+            );
+        }
         let args: Vec<_> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert!(
             args.windows(2)
-                .any(|w| w[0] == "--settings" && w[1] == CLAUDE_DISABLE_HOOKS)
+                .any(|w| w[0] == "--settings" && w[1] == CLAUDE_NAMING_SETTINGS)
         );
         assert!(
             args.windows(2)
                 .any(|w| w[0] == "--model" && w[1] == CLAUDE_MODEL)
         );
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--system-prompt" && w[1] == JSON_INSTRUCTIONS)
+        );
         assert!(args.iter().any(|a| a == "--no-session-persistence"));
+        assert!(
+            !args.iter().any(|a| a == "--json-schema"),
+            "--json-schema triggers a 2-turn tool loop that exceeds CLAUDE_TIMEOUT: {args:?}"
+        );
         assert!(CLAUDE_TIMEOUT <= Duration::from_secs(5));
     }
 
