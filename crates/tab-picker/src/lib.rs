@@ -1564,6 +1564,14 @@ impl App {
     }
 
     fn selected_key(&self) -> Option<Key> {
+        if self.view == View::Search {
+            return self.search.selected_task_index(&self.tasks).map(|k| {
+                (
+                    self.tasks[k].session_id.clone(),
+                    self.tasks[k].window_id.clone(),
+                )
+            });
+        }
         self.selected_item().and_then(|i| self.key_of(i))
     }
 
@@ -1612,6 +1620,12 @@ impl App {
     }
 
     fn selected_task(&self) -> Option<&Task> {
+        if self.view == View::Search {
+            return self
+                .search
+                .selected_task_index(&self.tasks)
+                .map(|k| &self.tasks[k]);
+        }
         self.selected_item().and_then(|i| self.task_of(i))
     }
 
@@ -2464,6 +2478,7 @@ impl App {
             let project = self
                 .selected_item()
                 .map(|i| self.project_of(i).0)
+                .or_else(|| self.selected_task().map(|t| t.project.clone()))
                 .filter(|p| !p.is_empty());
             self.work.open(project.as_deref());
         }
@@ -2500,7 +2515,8 @@ impl App {
     }
 
     /// Toggle into the Search view (focusing its query box) or back to the
-    /// view open before it.
+    /// view open before it. From Archive with an active filter query, carries
+    /// that query into Search and runs it immediately.
     fn toggle_search(&mut self) {
         if self.view == View::Search {
             let back = if self.before_search == View::Search {
@@ -2510,8 +2526,22 @@ impl App {
             };
             self.set_view(back);
         } else {
+            let carry = (self.view == View::Archive)
+                .then(|| self.query.trim().to_string())
+                .filter(|q| !q.is_empty());
             self.set_view(View::Search);
-            self.search.typing = true;
+            if let Some(q) = carry {
+                self.search.query = q;
+                if self.feed.is_some() {
+                    let stores = self.search_stores();
+                    self.search.start(stores);
+                    self.search.typing = false;
+                } else {
+                    self.search.typing = true;
+                }
+            } else {
+                self.search.typing = true;
+            }
         }
     }
 
@@ -2520,6 +2550,13 @@ impl App {
     /// What Enter would do with the highlighted row, as standalone.rs's
     /// `parse_pick` reads it.
     fn pick(&self) -> String {
+        if self.view == View::Search {
+            let Some(t) = self.selected_task() else {
+                return String::new();
+            };
+            let action = if t.ended.is_some() { "resume" } else { "task" };
+            return format!("{action}:{}/{}/{}", hex(&t.host), t.session_id, t.window_id);
+        }
         let Some(item) = self.selected_item() else {
             return String::new();
         };
@@ -2598,9 +2635,9 @@ impl App {
     }
 
     /// Open the switch-harness float (ctrl-e) for the highlighted task, in
-    /// Inbox or Archive; a toast says why when it can't be switched.
+    /// Inbox, Archive or Search; a toast says why when it can't be switched.
     fn open_harness(&mut self) {
-        if !matches!(self.view, View::Inbox | View::Archive) {
+        if !matches!(self.view, View::Inbox | View::Archive | View::Search) {
             return;
         }
         let Some(t) = self.selected_task() else {
@@ -2664,10 +2701,10 @@ impl App {
         }
     }
 
-    /// Open the move-host float (ctrl-h) for the highlighted task, in Inbox or
-    /// Archive; a toast says why when it can't be moved.
+    /// Open the move-host float (ctrl-h) for the highlighted task, in Inbox,
+    /// Archive or Search; a toast says why when it can't be moved.
     fn open_move_host(&mut self) {
-        if !matches!(self.view, View::Inbox | View::Archive) {
+        if !matches!(self.view, View::Inbox | View::Archive | View::Search) {
             return;
         }
         let Some(t) = self.selected_task() else {
@@ -5107,7 +5144,7 @@ impl App {
                 },
             }
         } else {
-            vec![
+            let mut lines = vec![
                 icon(ICON_SEARCH, p.hl_high),
                 Line::from(""),
                 Line::from(vec![
@@ -5119,7 +5156,11 @@ impl App {
                 } else {
                     draw::key_hint(p, "⌃U", " clears the search")
                 },
-            ]
+            ];
+            if self.view == View::Archive {
+                lines.push(draw::key_hint(p, "⌃Q", " searches inside transcripts"));
+            }
+            lines
         };
         draw::centered(f, area, lines);
     }
@@ -9914,6 +9955,115 @@ mod tests {
         assert!(app.view == View::Search);
         app.key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
         assert!(app.view == View::Archive);
+    }
+
+    #[test]
+    fn search_supports_task_action_floats_and_archive_carries_query_to_search() {
+        use switchyard_core::atuin::{SearchHit, SearchResult, Store};
+
+        let mut app = inbox();
+        app.paste(&format!(
+            "{}rows\ns1\tswitchyard\t-\tmac\n\tw-live\tlive-task\t0\tdone\t~/dev/switchyard\n",
+            protocol::DATA
+        ));
+        app.paste(&format!(
+            "{}tasks\n[\
+            {{\"host\":\"mac\",\"session_id\":\"s1\",\"window_id\":\"w-live\",\"project\":\"switchyard\",\"name\":\"live-task\",\"profile\":\"personal\",\"harness\":\"claude\",\"agent_session\":\"sess-live\",\"created_at\":10,\"ended_at\":null,\"links\":[{{\"kind\":\"card\",\"system\":\"fizzy\",\"ref\":\"1606\",\"title\":\"Reduce friction\",\"url\":\"https://app.fizzy.do/6284043/cards/1606\",\"state\":\"open\"}}]}},\
+            {{\"host\":\"mac\",\"session_id\":\"s1\",\"window_id\":\"w-old\",\"project\":\"amfaro\",\"name\":\"old-work\",\"profile\":\"work\",\"harness\":\"pi\",\"agent_session\":\"sess-work\",\"created_at\":5,\"ended_at\":20,\"ended_reason\":\"archived\"}}\
+            ]",
+            protocol::DATA
+        ));
+
+        // Empty Archive filter shows the transcript-search hint and ctrl-q carries the query.
+        app.set_view(View::Archive);
+        app.query = "needle".into();
+        app.refilter();
+        assert_eq!(app.rows, [] as [Item; 0]);
+        let mut terminal = Terminal::new(TestBackend::new(110, 24)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let buf = terminal.backend().buffer();
+        let screen: String = (0..24)
+            .map(|y| (0..110).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            screen.contains("⌃Q") && screen.contains("searches inside transcripts"),
+            "{screen}"
+        );
+
+        app.key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
+        assert!(app.view == View::Search);
+        assert_eq!(app.search.query, "needle");
+
+        // Load simulated hits: mapped live personal task, mapped ended work task, untracked thread.
+        app.search.typing = false;
+        app.search.has_searched = true;
+        app.search.last_query = "needle".into();
+        let hit = |store, sid: &str, title: &str| SearchHit {
+            store,
+            harness: "claude".into(),
+            session_id: sid.into(),
+            atuin_id: "a1".into(),
+            cwd: "/Users/john/dev/switchyard".into(),
+            git_branch: "main".into(),
+            model: "claude-opus-5-5".into(),
+            started_at: 10,
+            updated_at: 20,
+            message_count: 5,
+            title: title.into(),
+            title_matches: Vec::new(),
+            snippet: "found needle".into(),
+            snippet_matches: Vec::new(),
+            first_prompt: "find needle".into(),
+            last_reply: "done".into(),
+            message_index: Some(1),
+            score: 5.0,
+        };
+        app.search.apply_result(SearchResult {
+            hits: vec![
+                hit(Store::Personal, "sess-live", "Live task"),
+                hit(Store::Work, "sess-work", "Work archived"),
+                hit(Store::Personal, "sess-none", "Untracked"),
+            ],
+            errors: Vec::new(),
+        });
+
+        // pick() resolves the mapped live task in Search.
+        assert_eq!(app.pick(), format!("task:{}/s1/w-live", hex("mac")));
+
+        // ctrl-b opens the work-items float directly on the mapped task in Search.
+        app.key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        assert!(app.items.is_some());
+        app.key(KeyEvent::from(KeyCode::Esc));
+        assert!(app.items.is_none());
+
+        // ctrl-e opens the switch-harness float directly on the mapped task in Search.
+        app.key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert!(app.harness.is_some());
+        app.key(KeyEvent::from(KeyCode::Esc));
+        assert!(app.harness.is_none());
+
+        // Move to ended work task: pick() is `resume:...`, ctrl-e opens, ctrl-h explains work refusal.
+        app.key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert_eq!(app.pick(), format!("resume:{}/s1/w-old", hex("mac")));
+        app.key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert!(app.harness.is_some());
+        app.key(KeyEvent::from(KeyCode::Esc));
+        app.key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL));
+        assert!(app.move_host.is_none());
+        assert!(
+            app.note
+                .as_ref()
+                .is_some_and(|n| n.is_error() && n.text.contains("atuin-work"))
+        );
+
+        // Move to untracked thread: pick() is empty and ctrl-b toasts an error.
+        app.key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert_eq!(app.pick(), "");
+        app.note = None;
+        app.key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        assert!(app.items.is_none());
+        assert!(app.note.as_ref().is_some_and(Toast::is_error));
     }
 
     #[test]

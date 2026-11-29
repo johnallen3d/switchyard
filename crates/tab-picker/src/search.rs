@@ -127,6 +127,12 @@ pub fn help_section() -> crate::help::Section {
             ("⇥ ⌃F", "cycle harness filter (all, claude, pi)"),
             ("⌃O", "cycle store filter (all, personal, work)"),
             ("⌃R", "run the search again"),
+            ("⌃B", "work items: open, read, comment, close, mark ready"),
+            (
+                "⌃E",
+                "continue mapped task in another harness (claude ↔ pi)",
+            ),
+            ("⌃H", "move mapped task to another compatible host"),
             ("⌃Y", "copy store, harness, session ID and folder"),
             ("↑↓ j k ⌃P ⌃N", "move through results"),
             ("⌃D ⌃U PgDn PgUp", "page through results"),
@@ -197,6 +203,13 @@ impl Search {
             typing,
             ..Search::default()
         }
+    }
+
+    /// Index into `tasks` for the currently highlighted search hit, if mapped.
+    #[must_use]
+    pub fn selected_task_index(&self, tasks: &[Task]) -> Option<usize> {
+        let hit = self.hits.get(self.selected)?;
+        match_task(hit, tasks)
     }
 
     /// Whether a background Atuin search is currently running.
@@ -282,8 +295,10 @@ impl Search {
     pub fn key(&mut self, k: KeyEvent, tasks: &[Task], page: usize) -> Outcome {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
 
-        // Global keys shared across typing and browsing.
-        if matches!(k.code, KeyCode::Char('q' | 'a' | 'o') if ctrl) || k.code == KeyCode::F(1) {
+        // Global keys and mapped-task action floats shared across typing and browsing.
+        if matches!(k.code, KeyCode::Char('q' | 'a' | 'o' | 'b' | 'e' | 'h') if ctrl)
+            || k.code == KeyCode::F(1)
+        {
             return Outcome::Pass;
         }
         if matches!(k.code, KeyCode::Tab | KeyCode::BackTab)
@@ -1487,9 +1502,20 @@ mod tests {
         assert_eq!(s.key(key(KeyCode::Tab), &tasks, 10), Outcome::RunSearch);
         assert_eq!(s.harness, HarnessFilter::All);
 
+        // ctrl-b, ctrl-e, ctrl-h pass through so the picker opens task action floats.
+        assert_eq!(s.key(ctrl('b'), &tasks, 10), Outcome::Pass);
+        assert_eq!(s.key(ctrl('e'), &tasks, 10), Outcome::Pass);
+        assert_eq!(s.key(ctrl('h'), &tasks, 10), Outcome::Pass);
+        assert_eq!(s.selected_task_index(&tasks), None);
+        s.select(0);
+        assert_eq!(s.selected_task_index(&tasks), Some(0));
+
         // `/` returns focus to query box.
         assert_eq!(s.key(key(KeyCode::Char('/')), &tasks, 10), Outcome::Stay);
         assert!(s.typing);
+        assert_eq!(s.key(ctrl('b'), &tasks, 10), Outcome::Pass);
+        assert_eq!(s.key(ctrl('e'), &tasks, 10), Outcome::Pass);
+        assert_eq!(s.key(ctrl('h'), &tasks, 10), Outcome::Pass);
     }
 
     #[test]
