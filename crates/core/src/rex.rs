@@ -250,9 +250,42 @@ pub fn runtime_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
-/// Append a line to the state log the Lua action also uses
-/// (`$XDG_STATE_HOME/rex/spawn.log`); the action drops `task launch`'s stderr
-/// on success.
+/// Format Unix `secs` as a local RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS±HH:MM`),
+/// falling back to epoch seconds if conversion fails.
+fn format_local_rfc3339(secs: u64) -> String {
+    let Ok(raw) = libc::time_t::try_from(secs) else {
+        return secs.to_string();
+    };
+    // SAFETY: localtime_r writes only to `tm` and returns null on failure.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let res = unsafe { libc::localtime_r(&raw const raw, &raw mut tm) };
+    if res.is_null() {
+        return secs.to_string();
+    }
+    let off = tm.tm_gmtoff;
+    let sign = if off < 0 { '-' } else { '+' };
+    let abs_off = off.unsigned_abs();
+    let off_h = abs_off / 3600;
+    let off_m = (abs_off % 3600) / 60;
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{sign}{:02}:{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec,
+        off_h,
+        off_m,
+    )
+}
+
+fn format_log_line(secs: u64, line: &str) -> String {
+    format!("{} switchyard: {line}", format_local_rfc3339(secs))
+}
+
+/// Append a timestamped line to the state log (`$XDG_STATE_HOME/rex/spawn.log`);
+/// the action drops `task launch`'s stderr on success.
 pub fn log(line: &str) {
     let state =
         std::env::var("XDG_STATE_HOME").map_or_else(|_| home().join(".local/state"), PathBuf::from);
@@ -263,7 +296,7 @@ pub fn log(line: &str) {
         .append(true)
         .open(dir.join("spawn.log"))
     {
-        let _ = writeln!(f, "switchyard: {line}");
+        let _ = writeln!(f, "{}", format_log_line(now(), line));
     }
 }
 
@@ -532,5 +565,17 @@ mod tests {
         assert_eq!(prepend_path(a, Some(&already)), None);
 
         assert_eq!(prepend_path(a, None), Some(a.as_os_str().to_os_string()));
+    }
+
+    #[test]
+    fn format_log_line_prefixes_rfc3339_timestamp() {
+        let line = format_log_line(1_796_050_000, "archived switchyard/demo");
+        let (stamp, rest) = line.split_once(" switchyard: ").unwrap();
+        assert_eq!(rest, "archived switchyard/demo");
+        assert_eq!(
+            crate::tasks::rfc3339_secs(stamp),
+            Some(1_796_050_000),
+            "bad timestamp: {stamp}"
+        );
     }
 }

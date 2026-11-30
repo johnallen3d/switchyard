@@ -64,6 +64,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::deploy_layers::{self, ActiveLayerCheck};
 use crate::hosts::catalog;
 use crate::images::carry_from;
 use crate::launch::launch;
@@ -1481,9 +1482,9 @@ fn run_action(action: &str, host: &str, session: &str, window: &str) -> Result<S
         {
             if !ended {
                 let _ = rex(host, &["window", "close", "-s", session, window]);
-                tasks[i]["ended_at"] = now().into();
             }
             kill_if_empty(host, session);
+            tasks[i]["ended_at"] = now().into();
             tasks[i]["ended_reason"] = "archived".into();
             save_record(&tasks[i])?;
             Ok(format!(
@@ -1541,16 +1542,16 @@ fn end_keeping_worktree_with(
             task["agent_session"] = id.into();
         }
         close_tab();
-        task["ended_at"] = now().into();
     }
     cleanup_session();
+    task["ended_at"] = now().into();
     task["ended_reason"] = "archived".into();
     save(task)
 }
 
 /// Archive `task`, whose worktree is its own (not the primary checkout):
-/// refuse uncommitted changes unless `force`, close its tab, remove the
-/// worktree, and end the task.
+/// refuse uncommitted changes or an active `system-config` deployment layer
+/// unless `force`, close its tab, remove the worktree, and end the task.
 fn archive_worktree(
     task: &mut serde_json::Value,
     force: bool,
@@ -1560,7 +1561,8 @@ fn archive_worktree(
 ) -> Result<String, String> {
     let ended = !task["ended_at"].is_null();
     let field = |k: &str| task[k].as_str().unwrap_or("").to_string();
-    let (label, worktree, repo, branch) = (
+    let (project, label, worktree, repo, branch) = (
+        field("project"),
         format!("{}/{}", field("project"), field("name")),
         field("worktree"),
         field("repo"),
@@ -1584,11 +1586,19 @@ fn archive_worktree(
         .collect();
     let branch_merged = text.lines().any(|l| l == "@merged");
     let stray = text.lines().any(|l| l == "@stray");
+    let layer_check = if exists {
+        deploy_layers::check(host, &project, &repo, &worktree, &branch)
+    } else {
+        ActiveLayerCheck::None
+    };
+    let layer_warning = archive_layer_guard(&label, host, &worktree, force, &status, &layer_check)?;
     // Safe to archive: the work is merged (its PR, or the branch
-    // itself) or all its cards closed, and nothing is left uncommitted.
+    // itself) or all its cards closed, nothing is left uncommitted, and no
+    // active deployment layer pins it.
     let merged = exists
         && out.status.success()
         && status.is_empty()
+        && matches!(layer_check, ActiveLayerCheck::None)
         && (branch_merged || crate::links::pr_merged(task) || crate::cards::cards_closed(task));
     if exists && !force && !status.is_empty() {
         return Err(uncommitted_refusal(&label, &status));
@@ -1627,9 +1637,7 @@ fn archive_worktree(
         (String::new(), false)
     };
     kill_if_empty(host, session);
-    if !ended {
-        task["ended_at"] = now().into();
-    }
+    task["ended_at"] = now().into();
     task["ended_reason"] = if merged {
         "merged"
     } else if force {
@@ -1640,12 +1648,64 @@ fn archive_worktree(
     .into();
     save_record(task)?;
     if failed {
-        return Err(format!("{label}: tab closed{note}"));
+        return Err(format!("{label}: tab closed{note}{layer_warning}"));
     }
     Ok(format!(
-        "archived {label}{}{note}",
+        "archived {label}{}{note}{layer_warning}",
         if merged { " (merged)" } else { "" }
     ))
+}
+
+/// Guard archive against live `system-config` deployment layers: refuse normal
+/// archive (`!force`) when a matching layer is live or `active.json` cannot be
+/// verified, and return a prominent warning suffix (`"; WARNING: ..."`) when
+/// `force-archive` proceeds past one.
+fn archive_layer_guard(
+    label: &str,
+    host: &str,
+    worktree: &str,
+    force: bool,
+    status: &[&str],
+    check: &ActiveLayerCheck,
+) -> Result<String, String> {
+    match check {
+        ActiveLayerCheck::None => Ok(String::new()),
+        ActiveLayerCheck::Matched(_) => {
+            let layers = check.detail_list(worktree);
+            if force {
+                Ok(format!(
+                    "; WARNING: {host}'s active.json still pins live deployment layer {layers}"
+                ))
+            } else {
+                let dirty_note = if status.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " and has uncommitted changes in {}",
+                        uncommitted_summary(status)
+                    )
+                };
+                Err(format!(
+                    "Archive refused: {label} owns an active system-config deployment layer \
+                     ({layers}) on {host}{dirty_note}. Roll back or land the layer before \
+                     archiving, or press ⌃X, Enter, Enter in the tab picker (⌘K) to remove it anyway."
+                ))
+            }
+        }
+        ActiveLayerCheck::Unreadable(why) => {
+            if force {
+                Ok(format!(
+                    "; WARNING: could not verify {host}'s system-config active.json ({why})"
+                ))
+            } else {
+                Err(format!(
+                    "Archive refused: {label}: could not verify {host}'s system-config \
+                     active.json ({why}). Fix or inspect active.json before archiving, or \
+                     press ⌃X, Enter, Enter in the tab picker (⌘K) to remove it anyway."
+                ))
+            }
+        }
+    }
 }
 
 /// How long an agent must have been idle on landed work before
@@ -1680,6 +1740,7 @@ pub fn auto_archivable(t: &serde_json::Value, now: u64) -> bool {
         && !t["pinned"].as_bool().unwrap_or(false)
         && own_worktree
         && t["dirty_count"].as_u64() == Some(0)
+        && s("active_layer").is_empty()
         && landed
         && moved
         && quiet
@@ -1785,18 +1846,23 @@ enum Target {
     Folder(String),
 }
 
+/// First few uncommitted file paths from `git status --porcelain` lines.
+fn uncommitted_summary(status: &[&str]) -> String {
+    let files: Vec<&str> = status.iter().map(|l| l.get(3..).unwrap_or(l)).collect();
+    let shown = files.iter().take(3).copied().collect::<Vec<_>>().join(", ");
+    if files.len() > 3 {
+        format!("{shown} and {} more", files.len() - 3)
+    } else {
+        shown
+    }
+}
+
 /// Why an archive of `label` is refused, naming the first few files of its
 /// uncommitted `status` lines (`git status --porcelain`).
 fn uncommitted_refusal(label: &str, status: &[&str]) -> String {
-    let files: Vec<&str> = status.iter().map(|l| l.get(3..).unwrap_or(l)).collect();
-    let shown = files.iter().take(3).copied().collect::<Vec<_>>().join(", ");
-    let more = if files.len() > 3 {
-        format!(" and {} more", files.len() - 3)
-    } else {
-        String::new()
-    };
+    let summary = uncommitted_summary(status);
     format!(
-        "Archive refused: {label} has uncommitted changes in {shown}{more}. \
+        "Archive refused: {label} has uncommitted changes in {summary}. \
          Press ⌃X, Enter, Enter in the tab picker (⌘K) to throw them away."
     )
 }
@@ -2125,6 +2191,7 @@ mod tests {
             with("branch_merged", "new".into()),
             with("dirty_count", 1.into()),
             with("dirty_count", serde_json::Value::Null),
+            with("active_layer", "feature/x".into()),
             with("worktree", "/r".into()),
             with("pinned", true.into()),
             with("ended_at", 1.into()),
@@ -2177,6 +2244,7 @@ mod tests {
             with("branch_merged", "".into()),
             with("dirty_count", 1.into()),
             with("dirty_count", serde_json::Value::Null),
+            with("active_layer", "feature/x".into()),
             with("branch", "".into()),
             with("worktree", "/r".into()),
             with("worktree", "/r/".into()),
@@ -2348,5 +2416,111 @@ Question 2/2: Pick many
             vec!["line one line two[31m!".to_string()]
         );
         assert_eq!(sanitize_write_in("  \n\t  "), Vec::<String>::new());
+    }
+
+    #[test]
+    fn archive_layer_guard_refuses_normal_and_warns_on_force() {
+        use crate::deploy_layers::ActiveLayer;
+
+        let matched = ActiveLayerCheck::Matched(vec![ActiveLayer {
+            owner: "feature/home-assistant-skill".into(),
+            origin: "/home/johna/dev/src/system-config/.worktrees/home-assistant-skill".into(),
+        }]);
+        let wt = "/home/johna/dev/src/system-config/.worktrees/home-assistant-skill";
+
+        // Clear check passes cleanly.
+        assert_eq!(
+            archive_layer_guard(
+                "system-config/x",
+                "omarchy",
+                wt,
+                false,
+                &[],
+                &ActiveLayerCheck::None
+            ),
+            Ok(String::new())
+        );
+
+        // Normal archive refused, naming layer and host.
+        let err = archive_layer_guard(
+            "system-config/home-assistant-skill",
+            "omarchy",
+            wt,
+            false,
+            &[],
+            &matched,
+        )
+        .unwrap_err();
+        assert!(err.contains("Archive refused:"), "{err}");
+        assert!(err.contains("feature/home-assistant-skill"), "{err}");
+        assert!(err.contains("omarchy"), "{err}");
+
+        // Normal archive with both active layer and uncommitted files names both.
+        let both = archive_layer_guard(
+            "system-config/home-assistant-skill",
+            "omarchy",
+            wt,
+            false,
+            &[" M flake.nix"],
+            &matched,
+        )
+        .unwrap_err();
+        assert!(both.contains("feature/home-assistant-skill"), "{both}");
+        assert!(both.contains("flake.nix"), "{both}");
+
+        // Force-archive proceeds with prominent warning.
+        let warn = archive_layer_guard(
+            "system-config/home-assistant-skill",
+            "omarchy",
+            wt,
+            true,
+            &[" M flake.nix"],
+            &matched,
+        )
+        .unwrap();
+        assert!(warn.contains("WARNING:"), "{warn}");
+        assert!(warn.contains("feature/home-assistant-skill"), "{warn}");
+        assert!(warn.contains("omarchy"), "{warn}");
+
+        // Malformed active.json refuses normal archive and warns on force-archive.
+        let bad = ActiveLayerCheck::Unreadable("malformed JSON".into());
+        let bad_err =
+            archive_layer_guard("system-config/x", "omarchy", wt, false, &[], &bad).unwrap_err();
+        assert!(bad_err.contains("Archive refused:"), "{bad_err}");
+        assert!(bad_err.contains("malformed JSON"), "{bad_err}");
+        let bad_warn =
+            archive_layer_guard("system-config/x", "omarchy", wt, true, &[], &bad).unwrap();
+        assert!(bad_warn.contains("WARNING:"), "{bad_warn}");
+        assert!(bad_warn.contains("malformed JSON"), "{bad_warn}");
+    }
+
+    #[test]
+    fn archiving_already_ended_task_updates_ended_at() {
+        let old_stamp = 1_000_u64;
+        let mut task = serde_json::json!({
+            "host": "omarchy",
+            "session_id": "",
+            "window_id": "orphan:omarchy:/r/.worktrees/x",
+            "project": "system-config",
+            "name": "x",
+            "ended_at": old_stamp,
+            "ended_reason": "orphaned",
+        });
+        let mut closed = false;
+        end_keeping_worktree_with(
+            &mut task,
+            |_| panic!("already-ended task should not look up session"),
+            || closed = true,
+            || {},
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(!closed, "already-ended task should not close tab");
+        assert_eq!(task["ended_reason"], "archived");
+        assert!(
+            task["ended_at"].as_u64().unwrap() > old_stamp,
+            "ended_at should reflect actual archive time, got {}",
+            task["ended_at"]
+        );
     }
 }

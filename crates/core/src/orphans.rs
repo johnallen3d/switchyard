@@ -238,6 +238,7 @@ pub fn auto_removable(t: &serde_json::Value) -> bool {
         && own_worktree
         && !s("branch").is_empty()
         && t["dirty_count"].as_u64() == Some(0)
+        && s("active_layer").is_empty()
         && landed
 }
 

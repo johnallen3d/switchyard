@@ -1372,6 +1372,7 @@ mod tests {
             agent_session: agent_session.into(),
             dirty: 0,
             dirty_files: Vec::new(),
+            active_layer: String::new(),
             state: "done".into(),
             msg: String::new(),
             since,

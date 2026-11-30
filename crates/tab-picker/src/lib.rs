@@ -404,6 +404,7 @@ struct Flat<'a> {
     left: bool,
     work: bool,
     dirty: u64,
+    active_layer: &'a str,
     since: u64,
     /// Linked work items, PRs first, and the branch's merge state.
     links: &'a [Link],
@@ -1973,6 +1974,7 @@ impl App {
                         left: false,
                         work: t.work(),
                         dirty: t.dirty,
+                        active_layer: &t.active_layer,
                         since: t.since,
                         links: &t.links,
                         merged: &t.merged,
@@ -1994,6 +1996,7 @@ impl App {
                         left: false,
                         work: work_dir(&tab.dir),
                         dirty: 0,
+                        active_layer: "",
                         since: 0,
                         links: &[],
                         merged: "",
@@ -2014,6 +2017,7 @@ impl App {
                 left: false,
                 work: false,
                 dirty: 0,
+                active_layer: "",
                 since: 0,
                 links: &[],
                 merged: "",
@@ -2033,6 +2037,7 @@ impl App {
                     left: t.left,
                     work: t.work(),
                     dirty: t.dirty,
+                    active_layer: &t.active_layer,
                     since: t.since,
                     links: &t.links,
                     merged: &t.merged,
@@ -2567,9 +2572,9 @@ impl App {
             return String::new();
         };
         let task = self.task_of(item);
-        let dirty = task.is_some_and(|t| t.dirty > 0);
+        let warn = task.is_some_and(Task::archive_warning);
         let action = match self.armed {
-            Armed::Archive if dirty => "ask",
+            Armed::Archive if warn => "ask",
             Armed::Archive => "archive",
             Armed::Force => "force-archive",
             Armed::Interrupt => "interrupt",
@@ -3395,9 +3400,10 @@ impl App {
     }
 
     /// ctrl-x: arm the selected task's archive, or move an armed archive of
-    /// a dirty worktree on to forcing it; a note says why when it can't.
+    /// a dirty or active-layer worktree on to forcing it; a note says why when
+    /// it can't.
     fn arm_archive(&mut self) {
-        let dirty = self.selected_task().is_some_and(|t| t.dirty > 0);
+        let warn = self.selected_task().is_some_and(Task::archive_warning);
         if !self.armable() {
             let why = if self.selected_task().is_some() {
                 "its worktree is already gone: nothing to archive"
@@ -3408,7 +3414,7 @@ impl App {
         }
         self.armed = match self.armed {
             _ if !self.armable() => Armed::No,
-            Armed::Archive | Armed::Force if dirty => Armed::Force,
+            Armed::Archive | Armed::Force if warn => Armed::Force,
             armed if armed.archives() => armed,
             _ => Armed::Archive,
         };
@@ -5223,9 +5229,19 @@ impl App {
         spans
     }
 
-    /// A flat row's work items and dirty count, the right side's lead.
+    /// A flat row's work items, active layer badge and dirty count, the right
+    /// side's lead.
     fn lead_spans(&self, t: &Flat, bg: Color, width: u16) -> Vec<Span<'static>> {
         let mut lead = self.badge_spans(t, bg, badge_budget(width));
+        if !t.active_layer.is_empty() {
+            lead.push(Span::styled(
+                "⚠ layer  ",
+                Style::new()
+                    .fg(self.p.love)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
         if t.dirty > 0 {
             lead.push(Span::styled(
                 format!("✎{}  ", t.dirty),
@@ -5391,10 +5407,13 @@ impl App {
     }
 
     /// Whether a sidebar row has a second line: a project, a status
-    /// message, or uncommitted files.
+    /// message, an active deployment layer, or uncommitted files.
     fn side_detail(&self, item: Item) -> bool {
         let t = self.flat(item);
-        !t.msg.is_empty() || t.dirty > 0 || !self.project_of(item).0.is_empty()
+        !t.msg.is_empty()
+            || t.dirty > 0
+            || !t.active_layer.is_empty()
+            || !self.project_of(item).0.is_empty()
     }
 
     /// Inbox's list as the sidebar: each tab or task on two lines (see
@@ -5553,12 +5572,21 @@ impl App {
         let guide = self.tree.get(&item);
         let active = self.active_guide();
         let branch_w = guide.map_or(0, Guide::width);
-        let dirty = if t.dirty > 0 {
-            format!("✎{} ", t.dirty)
-        } else {
-            String::new()
-        };
-        let mut room = (line.width as usize).saturating_sub(3 + branch_w + str_width(&dirty) + 1);
+        let mut right_badges = Vec::new();
+        if !t.active_layer.is_empty() {
+            right_badges.push(Span::styled(
+                "⚠ layer ",
+                Style::new().fg(p.love).bg(bg).add_modifier(Modifier::BOLD),
+            ));
+        }
+        if t.dirty > 0 {
+            right_badges.push(Span::styled(
+                format!("✎{} ", t.dirty),
+                Style::new().fg(p.gold).bg(bg),
+            ));
+        }
+        let right_w: usize = right_badges.iter().map(|s| str_width(&s.content)).sum();
+        let mut room = (line.width as usize).saturating_sub(3 + branch_w + right_w + 1);
         let mut left = vec![edge];
         if let Some(g) = guide {
             left.extend(g.stem_spans(active, guide_dim, guide_lit));
@@ -5608,10 +5636,9 @@ impl App {
             );
         }
         f.render_widget(Line::from(left), line);
-        f.render_widget(
-            Line::from(Span::styled(dirty, Style::new().fg(p.gold).bg(bg))).right_aligned(),
-            line,
-        );
+        if !right_badges.is_empty() {
+            f.render_widget(Line::from(right_badges).right_aligned(), line);
+        }
     }
 
     /// A flat row. A tab with no agent shows its folder on the right rather
@@ -6123,17 +6150,35 @@ impl App {
             }
             list
         };
+        let has_layer = !t.active_layer.is_empty();
         match self.armed {
-            Armed::Archive if t.dirty > 0 => {
+            Armed::Archive if t.archive_warning() => {
                 spans.push(Span::styled("⏎", key));
                 spans.push(Span::styled(
                     format!(" archive {}", t.label()),
                     Style::new().fg(p.love),
                 ));
-                spans.push(Span::styled(
-                    format!(" (uncommitted: {})", files()),
-                    Style::new().fg(p.gold),
-                ));
+                if has_layer {
+                    let sep = if t.dirty > 0 {
+                        format!(
+                            " (LIVE LAYER on {}: {}; uncommitted: {})",
+                            t.host,
+                            t.active_layer,
+                            files()
+                        )
+                    } else {
+                        format!(" (LIVE LAYER on {}: {})", t.host, t.active_layer)
+                    };
+                    spans.push(Span::styled(
+                        sep,
+                        Style::new().fg(p.love).add_modifier(Modifier::BOLD),
+                    ));
+                } else {
+                    spans.push(Span::styled(
+                        format!(" (uncommitted: {})", files()),
+                        Style::new().fg(p.gold),
+                    ));
+                }
                 spans.push(Span::styled(
                     " · other keys cancel",
                     Style::new().fg(p.muted),
@@ -6145,9 +6190,26 @@ impl App {
                     Style::new().fg(p.love).add_modifier(Modifier::BOLD),
                 ));
                 spans.push(Span::styled("⏎", key));
+                let what = match (has_layer, t.dirty > 0) {
+                    (true, true) => format!(
+                        " throws away {} AND deletes LIVE layer {} on {}",
+                        files(),
+                        t.active_layer,
+                        t.host
+                    ),
+                    (true, false) => format!(
+                        " deletes worktree of LIVE layer {} on {}",
+                        t.active_layer, t.host
+                    ),
+                    (false, _) => format!(" throws away {}", files()),
+                };
                 spans.push(Span::styled(
-                    format!(" throws away {}", files()),
-                    Style::new().fg(p.love),
+                    what,
+                    Style::new().fg(p.love).add_modifier(if has_layer {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
                 ));
                 spans.push(Span::styled(
                     " · other keys cancel",
@@ -10158,5 +10220,79 @@ mod tests {
         quick.quick = true;
         quick.paste(&format!("{}alert\n3\tignored", protocol::DATA));
         assert!(quick.note.is_none());
+    }
+
+    #[test]
+    fn active_deployment_layer_escalates_archive_and_warns_prominently() {
+        let mut app = inbox();
+        app.paste(&format!(
+            r#"{}tasks
+[{{"host":"omarchy","session_id":"","window_id":"orphan:omarchy:/r/.worktrees/ha",
+   "project":"system-config","name":"home-assistant-skill","branch":"feature/home-assistant-skill",
+   "worktree":"/r/.worktrees/ha","repo":"/r","ended_at":10,"ended_reason":"orphaned",
+   "worktree_left":true,"dirty_count":0,"branch_merged":"merged",
+   "active_layer":"feature/home-assistant-skill"}}]"#,
+            protocol::DATA
+        ));
+        assert!(!app.tasks[0].safe(), "active layer task is never safe");
+        // Highlight the orphan row directly (ctrl-j wrapping skips the Orphans bottom group).
+        app.selected = app.rows.iter().position(|&i| i == Item::Task(0));
+        assert!(
+            app.selected_task().is_some(),
+            "orphan row should be listed in Inbox: {:?}",
+            app.rows
+        );
+        // Verify the row renders the prominent active-layer badge.
+        let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let buf = terminal.backend().buffer();
+        let screen: String = (0..20)
+            .map(|y| (0..120).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen.contains("⚠ layer"), "{screen}");
+
+        // First ctrl-x arms Archive, which asks instead of archiving directly.
+        app.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert!(app.armed == Armed::Archive);
+        assert!(app.pick().starts_with("ask:"), "{}", app.pick());
+        let first_footer: String = app
+            .armed_task_spans(&app.tasks[0])
+            .into_iter()
+            .map(|s| s.content.into_owned())
+            .collect();
+        assert!(
+            first_footer.contains("LIVE LAYER on omarchy: feature/home-assistant-skill"),
+            "{first_footer}"
+        );
+
+        // Second ctrl-x escalates to Armed::Force with prominent warning.
+        app.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert!(app.armed == Armed::Force);
+        assert!(app.pick().starts_with("force-archive:"), "{}", app.pick());
+        let force_footer: String = app
+            .armed_task_spans(&app.tasks[0])
+            .into_iter()
+            .map(|s| s.content.into_owned())
+            .collect();
+        assert!(
+            force_footer.contains("Are you sure?")
+                && force_footer.contains("LIVE layer feature/home-assistant-skill on omarchy"),
+            "{force_footer}"
+        );
+
+        // With both dirty files and an active layer, force warning names both.
+        app.tasks[0].dirty = 1;
+        app.tasks[0].dirty_files = vec!["flake.nix".into()];
+        let both_footer: String = app
+            .armed_task_spans(&app.tasks[0])
+            .into_iter()
+            .map(|s| s.content.into_owned())
+            .collect();
+        assert!(
+            both_footer.contains("flake.nix")
+                && both_footer.contains("LIVE layer feature/home-assistant-skill on omarchy"),
+            "{both_footer}"
+        );
     }
 }

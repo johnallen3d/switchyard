@@ -11,6 +11,7 @@ pub mod cards;
 pub mod changes;
 pub mod commands;
 pub mod config;
+pub mod deploy_layers;
 pub mod folders;
 pub mod hosts;
 pub mod images;

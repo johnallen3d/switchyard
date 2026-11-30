@@ -366,6 +366,9 @@ pub struct Task {
     /// Uncommitted files in the worktree, and the first few of their paths.
     pub dirty: u64,
     pub dirty_files: Vec<String>,
+    /// Matched active `system-config` deployment layer on the task's host
+    /// (empty when none).
+    pub active_layer: String,
     pub state: String,
     pub msg: String,
     /// When the status last changed, or when the task started if unknown;
@@ -432,20 +435,27 @@ impl Task {
     }
 
     /// Safe to archive: open (or ended with its worktree left), nothing
-    /// uncommitted, and its work merged (a PR GitHub reports merged, or
-    /// the branch in the default branch) or every linked card closed.
-    /// Known only after the worktree check.
+    /// uncommitted, no active deployment layer pinning it, and its work merged
+    /// (a PR GitHub reports merged, or the branch in the default branch) or
+    /// every linked card closed. Known only after the worktree check.
     pub fn safe(&self) -> bool {
         let mut cards = self.links.iter().filter(|l| l.kind == "card").peekable();
         let cards_closed = cards.peek().is_some() && cards.all(Link::card_closed);
         (self.ended.is_none() || self.left)
             && self.dirty == 0
+            && self.active_layer.is_empty()
             && (self.merged == "merged"
                 || cards_closed
                 || self
                     .links
                     .iter()
                     .any(|l| l.kind == "pr" && l.state == "merged"))
+    }
+
+    /// Whether archiving this task requires an extra "are you sure" force
+    /// confirmation: uncommitted files or an active deployment layer.
+    pub fn archive_warning(&self) -> bool {
+        self.dirty > 0 || !self.active_layer.is_empty()
     }
 
     /// An orphan worktree (see core's `orphans`) that is still there.
@@ -503,6 +513,7 @@ pub fn parse_tasks(json: &str) -> Result<Vec<Task>, String> {
                         .collect()
                 })
                 .unwrap_or_default(),
+            active_layer: s(t, "active_layer"),
             state: s(t, "status"),
             msg: s(t, "status_msg"),
             since: t["ended_at"]

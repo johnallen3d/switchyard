@@ -15,6 +15,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use crate::deploy_layers::{self, ActiveLayers};
 use crate::links::{
     FIZZY_BOARD_SH, Lookup, Pr, Tracker, Unlinked, add_link, add_live, branch_number, find_prs,
     github_repo, parse_ref, pr_key, set_agent_links, set_derived_items, set_derived_pr,
@@ -890,7 +891,7 @@ pub fn reconcile_tasks() -> Result<Vec<serde_json::Value>, String> {
     let mut tasks = load_tasks()?;
     let checks = check_hosts(&tasks);
     let stamp = now();
-    let (live, dirty) = apply_checks(&mut tasks, checks, stamp);
+    let (live, dirty, active_layers) = apply_checks(&mut tasks, checks, stamp);
     keep_newest_sessions(&mut tasks, stamp);
     let plans = task_trackers(&tasks, &dirty);
     let live_prs = update_links(&mut tasks, &plans);
@@ -904,7 +905,7 @@ pub fn reconcile_tasks() -> Result<Vec<serde_json::Value>, String> {
     apply_live(&mut tasks, &live);
     crate::titles::apply(&mut tasks);
     for task in &mut tasks {
-        add_unsaved(task, &dirty, &live_prs, &cards);
+        add_unsaved(task, &dirty, &active_layers, &live_prs, &cards);
     }
     Ok(tasks)
 }
@@ -934,10 +935,16 @@ fn window_key(t: &serde_json::Value) -> String {
     format!("{}/{}", field(t, "host"), field(t, "window_id"))
 }
 
-/// One host's check: its tabs (None when Rex can't be asked) and the
-/// worktrees of its checked tasks, in their order (None when it can't be
-/// reached).
-type HostCheck = (String, Option<HostWindows>, Option<Vec<Option<Worktree>>>);
+/// One host's check: its tabs (None when Rex can't be asked), the
+/// worktrees of its checked tasks in their order (None when it can't be
+/// reached), and `system-config`'s `active.json` state (only read when the
+/// host has at least one checked `system-config` worktree task).
+type HostCheck = (
+    String,
+    Option<HostWindows>,
+    Option<Vec<Option<Worktree>>>,
+    Option<ActiveLayers>,
+);
 
 /// Start checking each host of the checked tasks, in parallel.
 fn check_hosts(tasks: &[serde_json::Value]) -> Vec<std::thread::JoinHandle<HostCheck>> {
@@ -953,6 +960,7 @@ fn check_hosts(tasks: &[serde_json::Value]) -> Vec<std::thread::JoinHandle<HostC
         .map(|host| {
             let mut has_worktree = Vec::new();
             let mut pairs: Vec<(String, String, String)> = Vec::new();
+            let mut has_system_config = false;
             for t in tasks
                 .iter()
                 .filter(|t| checked(t) && field(t, "host") == host)
@@ -961,15 +969,21 @@ fn check_hosts(tasks: &[serde_json::Value]) -> Vec<std::thread::JoinHandle<HostC
                     has_worktree.push(false);
                 } else {
                     has_worktree.push(true);
-                    pairs.push((field(t, "repo"), field(t, "branch"), field(t, "worktree")));
+                    let repo = field(t, "repo");
+                    if deploy_layers::is_system_config(&field(t, "project"), &repo) {
+                        has_system_config = true;
+                    }
+                    pairs.push((repo, field(t, "branch"), field(t, "worktree")));
                 }
             }
-            // The tab listing (Rex) and the worktree check (SSH) don't depend
-            // on each other, so a host costs the slower of the two. In-place
-            // tasks skip Git worktree checks completely.
+            // The tab listing (Rex), worktree check (SSH), and active.json
+            // read don't depend on each other, so a host costs the slowest of
+            // them. In-place tasks skip Git worktree checks completely.
             std::thread::spawn(move || {
-                let (windows, worktrees) = std::thread::scope(|s| {
+                let (windows, worktrees, layers) = std::thread::scope(|s| {
                     let windows = s.spawn(|| host_windows(&host));
+                    let layers =
+                        has_system_config.then(|| s.spawn(|| deploy_layers::read_on_host(&host)));
                     let worktrees = if pairs.is_empty() {
                         Some(vec![None; has_worktree.len()])
                     } else {
@@ -981,28 +995,41 @@ fn check_hosts(tasks: &[serde_json::Value]) -> Vec<std::thread::JoinHandle<HostC
                                 .collect()
                         })
                     };
-                    (windows.join().ok().flatten(), worktrees)
+                    (
+                        windows.join().ok().flatten(),
+                        worktrees,
+                        layers.and_then(|h| h.join().ok()),
+                    )
                 });
-                (host, windows, worktrees)
+                (host, windows, worktrees, layers)
             })
         })
         .collect()
 }
 
 /// End the checked tasks whose tab or worktree the host checks found gone,
-/// and return the open tabs' live status by window ID and the worktrees
-/// found, by `HOST/WINDOW_ID`.
+/// and return the open tabs' live status by window ID, the worktrees found,
+/// and any matched `system-config` active deployment layer labels, by
+/// `HOST/WINDOW_ID`.
 fn apply_checks(
     tasks: &mut [serde_json::Value],
     checks: Vec<std::thread::JoinHandle<HostCheck>>,
     stamp: u64,
-) -> (HashMap<String, TabStatus>, HashMap<String, Worktree>) {
+) -> (
+    HashMap<String, TabStatus>,
+    HashMap<String, Worktree>,
+    HashMap<String, String>,
+) {
     let mut live: HashMap<String, TabStatus> = HashMap::new();
     let mut dirty: HashMap<String, Worktree> = HashMap::new();
+    let mut active_layers: HashMap<String, String> = HashMap::new();
     for handle in checks {
-        let Ok((host, windows, worktrees)) = handle.join() else {
+        let Ok((host, windows, worktrees, host_layers)) = handle.join() else {
             continue;
         };
+        if let Some(ActiveLayers::Unreadable(why)) = &host_layers {
+            crate::rex::diagnose(&format!("active.json on {host}: {why}"));
+        }
         let peers: std::collections::HashSet<String> = tasks
             .iter()
             .filter(|t| t["host"].as_str() == Some(host.as_str()))
@@ -1029,6 +1056,7 @@ fn apply_checks(
                     }
                     Some(w) => {
                         follow_rename(task, &w);
+                        record_active_layer(task, host_layers.as_ref(), &key, &mut active_layers);
                         dirty.insert(key, w);
                     }
                     None => {}
@@ -1053,6 +1081,7 @@ fn apply_checks(
                 }
                 Some(w) => {
                     follow_rename(task, &w);
+                    record_active_layer(task, host_layers.as_ref(), &key, &mut active_layers);
                     dirty.insert(key, w);
                 }
                 None => {}
@@ -1063,7 +1092,30 @@ fn apply_checks(
             }
         }
     }
-    (live, dirty)
+    (live, dirty, active_layers)
+}
+
+fn record_active_layer(
+    task: &serde_json::Value,
+    host_layers: Option<&ActiveLayers>,
+    key: &str,
+    active_layers: &mut HashMap<String, String>,
+) {
+    let Some(layers) = host_layers else {
+        return;
+    };
+    let repo = field(task, "repo");
+    let wt = field(task, "worktree");
+    if wt.is_empty()
+        || wt.trim_end_matches('/') == repo.trim_end_matches('/')
+        || !deploy_layers::is_system_config(&field(task, "project"), &repo)
+    {
+        return;
+    }
+    let check = deploy_layers::match_state(layers, &wt, &field(task, "branch"));
+    if let Some(label) = check.summary_label() {
+        active_layers.insert(key.to_string(), label);
+    }
 }
 
 /// Record `w`, the worktree found for `task`, as its worktree, and the
@@ -1249,10 +1301,12 @@ fn refresh_titles(tasks: &[serde_json::Value], plans: &[(usize, Tracker, Option<
 }
 
 /// Add what a check found that isn't saved to `task`: its worktree's state
-/// (from `dirty`), its PRs' live state, and its cards'.
+/// (from `dirty`), any active `system-config` deployment layer, its PRs' live
+/// state, and its cards'.
 fn add_unsaved(
     task: &mut serde_json::Value,
     dirty: &HashMap<String, Worktree>,
+    active_layers: &HashMap<String, String>,
     live_prs: &[(String, String, Pr)],
     cards: &HashMap<String, crate::cards::Card>,
 ) {
@@ -1270,6 +1324,9 @@ fn add_unsaved(
         if !open {
             task["worktree_left"] = true.into();
         }
+    }
+    if let Some(layer) = active_layers.get(&key) {
+        task["active_layer"] = layer.clone().into();
     }
     for (_, repo, pr) in live_prs.iter().filter(|(k, _, _)| *k == key) {
         add_live(task, repo, pr);
@@ -2017,22 +2074,89 @@ mod tests {
                 "omarchy".to_string(),
                 Some(windows),
                 Some(vec![Some(bogus_gone)]),
+                None,
             )
         });
-        let (live, dirty) = apply_checks(&mut tasks, vec![handle], 10_000);
+        let (live, dirty, active_layers) = apply_checks(&mut tasks, vec![handle], 10_000);
         assert!(tasks[0]["ended_at"].is_null());
         assert_eq!(live["w1"].state, "idle");
         assert!(dirty.is_empty());
+        assert!(active_layers.is_empty());
 
         // When Rex reports the tab gone, the in-place task ends as "tab closed"
         // and is no longer checked (no leftover worktree to clean up).
         let windows_gone = HostWindows::parse("L\ts1\nS\ts1\n");
         let handle = std::thread::spawn(move || {
-            ("omarchy".to_string(), Some(windows_gone), Some(vec![None]))
+            (
+                "omarchy".to_string(),
+                Some(windows_gone),
+                Some(vec![None]),
+                None,
+            )
         });
         apply_checks(&mut tasks, vec![handle], 10_001);
         assert_eq!(tasks[0]["ended_at"], 10_001);
         assert_eq!(tasks[0]["ended_reason"], "tab closed");
         assert!(!checked(&tasks[0]));
+    }
+
+    #[test]
+    fn apply_checks_records_active_layer_for_matching_system_config_worktree() {
+        use crate::deploy_layers::ActiveLayer;
+
+        let mut tasks = vec![
+            serde_json::json!({
+                "host": "omarchy",
+                "session_id": "",
+                "window_id": "orphan:omarchy:/home/johna/dev/src/system-config/.worktrees/ha",
+                "project": "system-config",
+                "name": "ha",
+                "repo": "/home/johna/dev/src/system-config",
+                "worktree": "/home/johna/dev/src/system-config/.worktrees/ha",
+                "branch": "feature/home-assistant-skill",
+                "ended_at": 100,
+                "ended_reason": "orphaned",
+            }),
+            serde_json::json!({
+                "host": "omarchy",
+                "session_id": "s1",
+                "window_id": "w-other",
+                "project": "switchyard",
+                "name": "demo",
+                "repo": "/home/johna/dev/src/playground/switchyard",
+                "worktree": "/home/johna/dev/src/playground/switchyard/.worktrees/demo",
+                "branch": "feature/home-assistant-skill",
+                "ended_at": null,
+                "ended_reason": null,
+            }),
+        ];
+        let wt_sc = Worktree {
+            path: "/home/johna/dev/src/system-config/.worktrees/ha".into(),
+            branch: "feature/home-assistant-skill".into(),
+            ..Worktree::default()
+        };
+        let wt_other = Worktree {
+            path: "/home/johna/dev/src/playground/switchyard/.worktrees/demo".into(),
+            branch: "feature/home-assistant-skill".into(),
+            ..Worktree::default()
+        };
+        let layers = ActiveLayers::Loaded(vec![ActiveLayer {
+            owner: "feature/home-assistant-skill".into(),
+            origin: "/home/johna/dev/src/system-config/.worktrees/ha".into(),
+        }]);
+        let handle = std::thread::spawn(move || {
+            (
+                "omarchy".to_string(),
+                None,
+                Some(vec![Some(wt_sc), Some(wt_other)]),
+                Some(layers),
+            )
+        });
+        let (_, dirty, active_layers) = apply_checks(&mut tasks, vec![handle], 10_000);
+        for task in &mut tasks {
+            add_unsaved(task, &dirty, &active_layers, &[], &HashMap::new());
+        }
+        assert_eq!(tasks[0]["active_layer"], "feature/home-assistant-skill");
+        assert!(tasks[1].get("active_layer").is_none());
     }
 }

@@ -567,7 +567,7 @@ fn stop_task_tool(task: &Value) -> Value {
     json!({
         "name": "stop_task",
         "description": "Archive a task: close its tab and (for worktree projects) remove its worktree \
-    (refused while a worktree has uncommitted changes). For worktree = false in-place projects, \
+    (refused while a worktree has uncommitted changes or owns an active system-config deployment layer). For worktree = false in-place projects, \
     closes the tab and marks the task archived without checking Git status or removing the folder. \
     Pass optional handoff to record your final handoff summary directly in this call instead of \
     writing a long text reply beforehand.",

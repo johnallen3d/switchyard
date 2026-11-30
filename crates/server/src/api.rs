@@ -170,18 +170,18 @@ fn rpc_action(cmd: &str, body: &Value, endpoint: &Endpoint) -> Result<Value, Str
         "act" => {
             let action = str_field(body, "action")?;
             let (host, session, window) = tab_fields(body)?;
-            (
-                actions::act(action, host, session, window)?,
-                action != "link",
-            )
+            let started = Instant::now();
+            let res = actions::act(action, host, session, window);
+            log_rpc_action("act", action, host, window, started, &res);
+            (res?, action != "link")
         }
         "archive_family" => {
             let action = str_field(body, "action")?;
             let (host, session, window) = tab_fields(body)?;
-            (
-                actions::archive_family(action, host, session, window)?,
-                true,
-            )
+            let started = Instant::now();
+            let res = actions::archive_family(action, host, session, window);
+            log_rpc_action("archive_family", action, host, window, started, &res);
+            (res?, true)
         }
         "snooze" => {
             let window = str_field(body, "window")?;
@@ -213,6 +213,38 @@ fn rpc_action(cmd: &str, body: &Value, endpoint: &Endpoint) -> Result<Value, Str
         let _ = endpoint.asks.refresh.send("refresh");
     }
     Ok(json!({ "result": result }))
+}
+
+fn format_rpc_action_log(
+    cmd: &str,
+    action: &str,
+    host: &str,
+    window: &str,
+    took_ms: u128,
+    res: &Result<String, String>,
+) -> String {
+    match res {
+        Ok(msg) => format!("rpc: {cmd} {action} {host}/{window} ok ({took_ms} ms): {msg}"),
+        Err(e) => format!("rpc: {cmd} {action} {host}/{window} failed ({took_ms} ms): {e}"),
+    }
+}
+
+fn log_rpc_action(
+    cmd: &str,
+    action: &str,
+    host: &str,
+    window: &str,
+    started: Instant,
+    res: &Result<String, String>,
+) {
+    crate::log(&format_rpc_action_log(
+        cmd,
+        action,
+        host,
+        window,
+        started.elapsed().as_millis(),
+        res,
+    ));
 }
 
 fn rpc_launch(body: &Value, endpoint: &Endpoint) -> Result<Value, String> {
@@ -453,6 +485,35 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("\tidle\t")
+        );
+    }
+
+    #[test]
+    fn rpc_action_log_formats_ok_and_failed_outcomes() {
+        let ok = super::format_rpc_action_log(
+            "archive_family",
+            "force-archive",
+            "omarchy",
+            "orphan:omarchy:/r/.worktrees/x",
+            42,
+            &Ok("archived system-config/x".into()),
+        );
+        assert_eq!(
+            ok,
+            "rpc: archive_family force-archive omarchy/orphan:omarchy:/r/.worktrees/x ok (42 ms): archived system-config/x"
+        );
+
+        let err = super::format_rpc_action_log(
+            "act",
+            "archive",
+            "omarchy",
+            "w1",
+            7,
+            &Err("Archive refused: live layer".into()),
+        );
+        assert_eq!(
+            err,
+            "rpc: act archive omarchy/w1 failed (7 ms): Archive refused: live layer"
         );
     }
 }
