@@ -130,6 +130,7 @@ mod harness;
 mod help;
 mod history;
 mod items;
+mod mermaid;
 mod model;
 mod move_host;
 mod preview;

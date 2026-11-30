@@ -7,6 +7,7 @@ edition.workspace = true
 base64.workspace = true
 switchyard-core.workspace = true
 switchyard-ui.workspace = true
+merman.workspace = true
 nucleo-matcher.workspace = true
 pulldown-cmark.workspace = true
 ratatui.workspace = true

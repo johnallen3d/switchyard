@@ -343,7 +343,8 @@ pub(crate) fn markdown(
     let options = tui_markdown::Options::new(sheet.clone()).table_width(crate::cells(width));
     let mut out = Vec::new();
     let mut prev: Option<Range<usize>> = None;
-    for (range, rule) in blocks(text) {
+    for block in blocks(text) {
+        let range = block.range;
         if let Some(prev) = &prev {
             let gap_from = prev.start + text[prev.clone()].trim_end().len();
             let gap = text.get(gap_from..range.start).unwrap_or("");
@@ -355,12 +356,21 @@ pub(crate) fn markdown(
             }
         }
         prev = Some(range.clone());
-        if rule {
-            out.push((
-                Line::styled("─".repeat(width), Style::new().fg(p.muted)),
-                Some(range),
-            ));
-            continue;
+        match block.kind {
+            BlockKind::Rule => {
+                out.push((
+                    Line::styled("─".repeat(width), Style::new().fg(p.muted)),
+                    Some(range),
+                ));
+                continue;
+            }
+            BlockKind::Mermaid(src) => {
+                if let Some(lines) = crate::mermaid::render(&src, width, p) {
+                    out.extend(lines.into_iter().map(|row| (row, Some(range.clone()))));
+                    continue;
+                }
+            }
+            BlockKind::Markdown => {}
         }
         let mut lines = tui_markdown::from_str_with_options(&text[range.clone()], &options).lines;
         while lines.last().is_some_and(|l| l.width() == 0) {
@@ -479,11 +489,28 @@ fn is_item(block: &str) -> bool {
     t.starts_with(['-', '*', '+']) || (digits > 0 && t[digits..].starts_with(['.', ')']))
 }
 
+enum BlockKind {
+    Markdown,
+    Rule,
+    Mermaid(String),
+}
+
+struct Block {
+    range: Range<usize>,
+    kind: BlockKind,
+}
+
+fn is_mermaid_lang(info: &str) -> bool {
+    info.split_whitespace()
+        .next()
+        .is_some_and(|w| w.eq_ignore_ascii_case("mermaid"))
+}
+
 /// The top-level blocks of `text` as byte ranges, with whether each is a
-/// rule: paragraphs, headings, tables, code blocks, quotes and so on, and
-/// each item of a top-level list on its own.
-fn blocks(text: &str) -> Vec<(Range<usize>, bool)> {
-    use pulldown_cmark::{Event, Options as Opts, Parser, Tag};
+/// rule or fenced Mermaid block: paragraphs, headings, tables, code blocks,
+/// quotes and so on, and each item of a top-level list on its own.
+fn blocks(text: &str) -> Vec<Block> {
+    use pulldown_cmark::{CodeBlockKind, Event, Options as Opts, Parser, Tag};
     // As tui-markdown parses.
     let opts = Opts::ENABLE_STRIKETHROUGH
         | Opts::ENABLE_TASKLISTS
@@ -499,13 +526,27 @@ fn blocks(text: &str) -> Vec<(Range<usize>, bool)> {
     let mut out = Vec::new();
     let mut depth = 0;
     let mut in_list = false;
+    let mut in_mermaid = false;
     for (event, range) in Parser::new_ext(text, opts).into_offset_iter() {
         match event {
             Event::Start(tag) => {
                 match (depth, &tag) {
                     (0, Tag::List(_)) => in_list = true,
-                    (0, _) => out.push((range, false)),
-                    (1, Tag::Item) if in_list => out.push((range, false)),
+                    (0, Tag::CodeBlock(CodeBlockKind::Fenced(lang))) if is_mermaid_lang(lang) => {
+                        in_mermaid = true;
+                        out.push(Block {
+                            range,
+                            kind: BlockKind::Mermaid(String::new()),
+                        });
+                    }
+                    (0, _) => out.push(Block {
+                        range,
+                        kind: BlockKind::Markdown,
+                    }),
+                    (1, Tag::Item) if in_list => out.push(Block {
+                        range,
+                        kind: BlockKind::Markdown,
+                    }),
                     _ => {}
                 }
                 depth += 1;
@@ -514,10 +555,26 @@ fn blocks(text: &str) -> Vec<(Range<usize>, bool)> {
                 depth -= 1;
                 if depth == 0 {
                     in_list = false;
+                    in_mermaid = false;
                 }
             }
-            Event::Rule if depth == 0 => out.push((range, true)),
-            _ if depth == 0 => out.push((range, false)),
+            Event::Text(chunk) if in_mermaid => {
+                if let Some(Block {
+                    kind: BlockKind::Mermaid(src),
+                    ..
+                }) = out.last_mut()
+                {
+                    src.push_str(&chunk);
+                }
+            }
+            Event::Rule if depth == 0 => out.push(Block {
+                range,
+                kind: BlockKind::Rule,
+            }),
+            _ if depth == 0 => out.push(Block {
+                range,
+                kind: BlockKind::Markdown,
+            }),
             _ => {}
         }
     }
@@ -1169,6 +1226,44 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["主机", "主机", "x"]
         );
+    }
+
+    #[test]
+    fn mermaid_fences_render_as_diagrams_and_copy_back_as_source() {
+        let p = Palette::load();
+        let fence = "```mermaid\nflowchart LR\n  A[Start] --> B[Done]\n```";
+        let md = format!("Overview:\n\n{fence}\n\nAfter.");
+        let json = serde_json::json!({ "entries": [{ "kind": "assistant", "text": md }] });
+        let mut pv = parse(&format!("-/s/w\n{json}")).unwrap();
+        let lines = pv.lines(46, &p).unwrap();
+        let rows: Vec<String> = lines.iter().map(text).collect();
+        assert!(rows.iter().all(|r| str_width(r) <= 46), "{rows:?}");
+        let start_row = rows.iter().position(|r| r.contains("Start")).unwrap();
+        assert!(
+            rows.iter().any(|r| r.contains('┌') || r.contains('─')),
+            "{rows:?}"
+        );
+        assert!(
+            lines[start_row]
+                .spans
+                .iter()
+                .skip(1)
+                .all(|s| s.style.bg == Some(p.surface)),
+            "{:?}",
+            lines[start_row]
+        );
+        // Copying a rendered diagram row yields the original mermaid fence.
+        assert_eq!(pv.source(start_row, start_row).as_deref(), Some(fence));
+    }
+
+    #[test]
+    fn invalid_mermaid_fence_falls_back_to_code_block() {
+        let p = Palette::load();
+        let md = "```mermaid\nnot valid mermaid {{{\n```";
+        let lines = md_rows(md, 40);
+        let rows: Vec<String> = lines.iter().map(text).collect();
+        assert_eq!(rows, [" not valid mermaid {{{                  "]);
+        assert!(lines[0].spans.iter().all(|s| s.style.bg == Some(p.surface)));
     }
 
     #[test]
