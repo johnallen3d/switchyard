@@ -43,7 +43,7 @@
 //!   agent spawned (through the MCP endpoint's `spawn_task`) hangs off its
 //!   spawner's row as a small tree when both are listed (see `nest`),
 //!   folded away by default so ctrl-j and ctrl-k pass over it: the
-//!   spawner's name carries a folded status breakdown (`▸ ●1 ⠋1 ✓1`, or a
+//!   spawner's name carries a folded status breakdown (`▸ ● 1  ⠋ 1  ✓ 1`, or a
 //!   compact urgency-tinted `▸N` when narrow) and `▾N` when unfolded; Right
 //!   lists them under it, and Left folds them again. A
 //!   search lists every match.
@@ -595,13 +595,14 @@ impl Fold {
     }
 
     /// Plain text of the badge: ` ▾N` when open, else a status breakdown
-    /// (` ▸ ✗1 ●1 ⠋2 ✓1`).
+    /// (` ▸ ✗ 1  ● 1  ⠋ 2  ✓ 1`).
     fn badge(self, tick: usize) -> String {
         if self.open {
             return format!(" ▾{}", self.rows);
         }
         let mut out = String::from(" ▸");
         let spin = SPINNER[tick % SPINNER.len()];
+        let mut first = true;
         for (glyph, n) in [
             ("✗", self.error),
             ("●", self.blocked),
@@ -611,7 +612,9 @@ impl Fold {
             ("·", self.other),
         ] {
             if n > 0 {
-                let _ = write!(out, " {glyph}{n}");
+                let sep = if first { " " } else { "  " };
+                first = false;
+                let _ = write!(out, "{sep}{glyph} {n}");
             }
         }
         out
@@ -648,6 +651,7 @@ impl Fold {
         if str_width(&full) <= max_width {
             let mut spans = vec![Span::styled(" ▸", Style::new().fg(p.muted).bg(bg))];
             let spin = SPINNER[tick % SPINNER.len()];
+            let mut first = true;
             for (glyph, n, fg) in [
                 ("✗", self.error, p.love),
                 ("●", self.blocked, p.gold),
@@ -657,8 +661,10 @@ impl Fold {
                 ("·", self.other, p.muted),
             ] {
                 if n > 0 {
+                    let sep = if first { " " } else { "  " };
+                    first = false;
                     spans.push(Span::styled(
-                        format!(" {glyph}{n}"),
+                        format!("{sep}{glyph} {n}"),
                         Style::new().fg(fg).bg(bg),
                     ));
                 }
@@ -7883,7 +7889,7 @@ mod tests {
             (lead.rows, lead.open, lead.blocked, lead.working, lead.done),
             (3, false, 1, 1, 1)
         );
-        assert_eq!(lead.badge(0), " ▸ ●1 ⠋1 ✓1");
+        assert_eq!(lead.badge(0), " ▸ ● 1  ⠋ 1  ✓ 1");
         // ctrl-j passes from the lead to the next group's row, wrapping.
         app.selected = app.rows.iter().position(|&i| i == Item::Tab(0));
         app.key(ctrl('j'));
@@ -7896,7 +7902,7 @@ mod tests {
         assert_eq!(&app.rows[3..6], &[Item::Tab(0), Item::Tab(1), Item::Tab(3)]);
         assert_eq!(app.selected_item(), Some(Item::Tab(0)));
         assert_eq!(app.folds[&Item::Tab(0)].badge(0), " ▾3");
-        assert_eq!(app.folds[&Item::Tab(1)].badge(0), " ▸ ⠋1");
+        assert_eq!(app.folds[&Item::Tab(1)].badge(0), " ▸ ⠋ 1");
         // Right again moves into them, and on the kid unfolds its own.
         app.key(plain(KeyCode::Right));
         assert_eq!(app.selected_item(), Some(Item::Tab(1)));
@@ -8014,10 +8020,14 @@ mod tests {
     fn fold_badge_falls_back_to_urgency_count_when_narrow_and_flat_budgets_width() {
         let p = Palette::load();
         let f = Fold::from_states(false, ["error", "blocked", "working", "done"]);
-        assert_eq!(f.badge(0), " ▸ ✗1 ●1 ⠋1 ✓1");
-        // Wide enough: per-state colored spans.
-        let full = f.spans(&p, p.base, 0, 20);
+        assert_eq!(f.badge(0), " ▸ ✗ 1  ● 1  ⠋ 1  ✓ 1");
+        // Wide enough: per-state colored spans matching badge() text.
+        let full = f.spans(&p, p.base, 0, 24);
         assert_eq!(full.len(), 5);
+        assert_eq!(
+            full.iter().map(|s| s.content.as_ref()).collect::<String>(),
+            f.badge(0)
+        );
         assert_eq!(full[1].style.fg, Some(p.love));
         assert_eq!(full[2].style.fg, Some(p.gold));
         assert_eq!(full[3].style.fg, Some(p.foam));
@@ -8039,7 +8049,7 @@ mod tests {
             .iter()
             .map(ratatui::buffer::Cell::symbol)
             .collect();
-        assert!(text.contains("lead ▸ ●1"), "{text}");
+        assert!(text.contains("lead ▸ ● 1"), "{text}");
     }
 
     #[test]
