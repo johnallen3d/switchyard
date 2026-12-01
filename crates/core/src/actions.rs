@@ -72,7 +72,10 @@ use crate::naming::{HARNESSES, branch_and_slug, harness_spec, models, split_harn
 use crate::prompts::{discard_prompt, fetch_prompt, parse_prompt_ref};
 use crate::rex::{host_bash, local_label, now, rex, rex_json, sh_quote};
 use crate::sessions::newest_session;
-use crate::tasks::{MERGED_SH, in_window, is_in_place, load_tasks, save_record, update_tasks};
+use crate::tasks::{
+    MERGED_SH, copy_parent_fields, in_window, is_in_place, load_tasks, repoint_children,
+    save_record, update_tasks,
+};
 
 /// The tab's agent pane: the first pane of its tiled layer, which is where
 /// `--run` started the agent.
@@ -227,24 +230,50 @@ fn resume(host: &str, window: &str) -> Result<String, String> {
         Some((&agent_session, &field("profile"))),
     )?;
     // The new task takes the ended one's place in the archive, keeping its
-    // work items.
+    // work items and parent/child linkage.
     update_tasks(|tasks| {
-        tasks.retain(|t| t["ended_at"].is_null() || !in_window(t, window));
-        if let Some(new) = tasks
-            .iter_mut()
-            .rev()
-            .find(|t| t["ended_at"].is_null() && in_window(t, &window_id))
-        {
-            if task["links"].as_array().is_some_and(|l| !l.is_empty()) {
-                new["links"] = task["links"].clone();
-            }
-            if let Some(head) = &resume_head {
-                new["resume_head"] = head.clone().into();
-            }
-        }
+        migrate_resumed_record(
+            tasks,
+            &task,
+            window,
+            &host,
+            &session,
+            &window_id,
+            resume_head.as_deref(),
+        );
         Ok(())
     })?;
     Ok(format!("{host}\t{session}\t{window_id}"))
+}
+
+/// Replace the ended task record in `old_window` with the newly launched
+/// record in `new_window`, carrying over its links, parent linkage, and
+/// optional `resume_head`, and repointing any children whose `parent_window`
+/// pointed to `old_window`.
+fn migrate_resumed_record(
+    tasks: &mut Vec<serde_json::Value>,
+    old_task: &serde_json::Value,
+    old_window: &str,
+    new_host: &str,
+    new_session: &str,
+    new_window: &str,
+    resume_head: Option<&str>,
+) {
+    tasks.retain(|t| t["ended_at"].is_null() || !in_window(t, old_window));
+    if let Some(new) = tasks
+        .iter_mut()
+        .rev()
+        .find(|t| t["ended_at"].is_null() && in_window(t, new_window))
+    {
+        if old_task["links"].as_array().is_some_and(|l| !l.is_empty()) {
+            new["links"] = old_task["links"].clone();
+        }
+        copy_parent_fields(old_task, new);
+        if let Some(head) = resume_head {
+            new["resume_head"] = head.into();
+        }
+    }
+    repoint_children(tasks, old_window, new_host, new_session, new_window);
 }
 
 /// Continue the live or ended task in `window` on `host` in `target_spec`
@@ -551,19 +580,15 @@ fn switch_ended(
         Some((&new_session, profile)),
     )?;
     update_tasks(|tasks| {
-        tasks.retain(|t| t["ended_at"].is_null() || !in_window(t, old_window));
-        if let Some(new) = tasks
-            .iter_mut()
-            .rev()
-            .find(|t| t["ended_at"].is_null() && in_window(t, &new_window_id))
-        {
-            if task["links"].as_array().is_some_and(|l| !l.is_empty()) {
-                new["links"] = task["links"].clone();
-            }
-            if let Some(head) = &resume_head {
-                new["resume_head"] = head.clone().into();
-            }
-        }
+        migrate_resumed_record(
+            tasks,
+            task,
+            old_window,
+            &new_host,
+            &new_session_id,
+            &new_window_id,
+            resume_head.as_deref(),
+        );
         Ok(())
     })?;
     Ok(format!("{new_host}\t{new_session_id}\t{new_window_id}"))
@@ -2522,5 +2547,126 @@ Question 2/2: Pick many
             "ended_at should reflect actual archive time, got {}",
             task["ended_at"]
         );
+    }
+
+    #[test]
+    fn migrate_resumed_record_preserves_rex_parent_and_repoints_children() {
+        let old = serde_json::json!({
+            "host": "drummer",
+            "session_id": "s-old",
+            "window_id": "w-old",
+            "project": "dataops",
+            "name": "agent-refresh-kcl-packages",
+            "links": [{"kind": "pr", "ref": "amfaro/dataops#6246"}],
+            "parent_host": "miller",
+            "parent_session": "s-lead",
+            "parent_window": "w-lead",
+            "notify_parent": false,
+            "ended_at": 1000,
+            "ended_reason": "archived",
+        });
+        let new = serde_json::json!({
+            "host": "drummer",
+            "session_id": "s-new",
+            "window_id": "w-new",
+            "project": "dataops",
+            "name": "agent-refresh-kcl-packages",
+            "links": [],
+            "ended_at": null,
+        });
+        let open_child = serde_json::json!({
+            "host": "miller",
+            "session_id": "s-c1",
+            "window_id": "w-c1",
+            "parent_host": "drummer",
+            "parent_session": "s-old",
+            "parent_window": "w-old",
+            "ended_at": null,
+        });
+        let archived_child = serde_json::json!({
+            "host": "miller",
+            "session_id": "s-c2",
+            "window_id": "w-c2",
+            "parent_host": "drummer",
+            "parent_session": "s-old",
+            "parent_window": "w-old",
+            "ended_at": 900,
+            "ended_reason": "archived",
+        });
+        let unrelated = serde_json::json!({
+            "host": "miller",
+            "session_id": "s-other",
+            "window_id": "w-other",
+            "parent_host": "omarchy",
+            "parent_session": "s-else",
+            "parent_window": "w-else",
+            "ended_at": null,
+        });
+        let mut tasks = vec![old.clone(), new, open_child, archived_child, unrelated];
+        migrate_resumed_record(
+            &mut tasks,
+            &old,
+            "w-old",
+            "drummer",
+            "s-new",
+            "w-new",
+            Some("abc123"),
+        );
+
+        assert_eq!(tasks.len(), 4);
+        assert!(tasks.iter().all(|t| t["window_id"] != "w-old"));
+
+        let resumed = tasks.iter().find(|t| t["window_id"] == "w-new").unwrap();
+        assert_eq!(resumed["links"][0]["ref"], "amfaro/dataops#6246");
+        assert_eq!(resumed["resume_head"], "abc123");
+        assert_eq!(resumed["parent_host"], "miller");
+        assert_eq!(resumed["parent_session"], "s-lead");
+        assert_eq!(resumed["parent_window"], "w-lead");
+        assert_eq!(resumed["notify_parent"], false);
+
+        for child_win in ["w-c1", "w-c2"] {
+            let child = tasks.iter().find(|t| t["window_id"] == child_win).unwrap();
+            assert_eq!(child["parent_host"], "drummer");
+            assert_eq!(child["parent_session"], "s-new");
+            assert_eq!(child["parent_window"], "w-new");
+        }
+
+        let other = tasks.iter().find(|t| t["window_id"] == "w-other").unwrap();
+        assert_eq!(other["parent_window"], "w-else");
+    }
+
+    #[test]
+    fn migrate_resumed_record_preserves_callback_parent() {
+        let old = serde_json::json!({
+            "host": "omarchy",
+            "session_id": "s-old",
+            "window_id": "w-old",
+            "project": "marvin",
+            "name": "cb-child",
+            "parent_url": "http://127.0.0.1:8080/hooks/switchyard",
+            "parent_label": "Marvin #42",
+            "notify_parent": false,
+            "ended_at": 1000,
+        });
+        let new = serde_json::json!({
+            "host": "omarchy",
+            "session_id": "s-new",
+            "window_id": "w-new",
+            "project": "marvin",
+            "name": "cb-child",
+            "links": [],
+            "ended_at": null,
+        });
+        let mut tasks = vec![old.clone(), new];
+        migrate_resumed_record(&mut tasks, &old, "w-old", "omarchy", "s-new", "w-new", None);
+
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(
+            tasks[0]["parent_url"],
+            "http://127.0.0.1:8080/hooks/switchyard"
+        );
+        assert_eq!(tasks[0]["parent_label"], "Marvin #42");
+        assert_eq!(tasks[0]["notify_parent"], false);
+        assert!(tasks[0].get("parent_window").is_none());
     }
 }

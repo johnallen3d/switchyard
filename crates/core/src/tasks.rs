@@ -1337,6 +1337,48 @@ fn add_unsaved(
 /// The inbox state John sets on a task (see actions' pin and snooze).
 const INBOX_KEYS: [&str; 2] = ["pinned", "snoozed_until"];
 
+/// Parent linkage fields carried when a task record is replaced (resume,
+/// harness switch, host move) or merged across a concurrent reconcile.
+pub(crate) const PARENT_KEYS: [&str; 6] = [
+    "parent_window",
+    "parent_host",
+    "parent_session",
+    "parent_url",
+    "parent_label",
+    "notify_parent",
+];
+
+/// Copy any recorded parent linkage (`PARENT_KEYS`) from `old` onto `new`.
+pub(crate) fn copy_parent_fields(old: &serde_json::Value, new: &mut serde_json::Value) {
+    for key in PARENT_KEYS {
+        if !old[key].is_null() {
+            new[key] = old[key].clone();
+        }
+    }
+}
+
+/// Repoint tasks whose `parent_window` was `old_window` to the parent's new
+/// tab (`host`, `session`, `window`). Updates both open and ended children so
+/// an archived child resumed later still re-attaches to its parent.
+pub(crate) fn repoint_children(
+    tasks: &mut [serde_json::Value],
+    old_window: &str,
+    host: &str,
+    session: &str,
+    window: &str,
+) {
+    if old_window.is_empty() || window.is_empty() || old_window == window {
+        return;
+    }
+    for child in tasks.iter_mut().filter(|t| {
+        t["parent_window"].as_str() == Some(old_window) && t["window_id"].as_str() != Some(window)
+    }) {
+        child["parent_host"] = host.into();
+        child["parent_session"] = session.into();
+        child["parent_window"] = window.into();
+    }
+}
+
 /// Save what a check changed. `checked` is the registry as the check read it,
 /// with the check's changes, and it is merged onto the registry as it is now,
 /// under the lock. The check takes seconds, so meanwhile an archive may have
@@ -1407,8 +1449,8 @@ fn keep_unlinked(task: &mut serde_json::Value, newer: &serde_json::Value) {
     }
 }
 
-/// Copy each task's inbox state from `fresh`, a later read of the registry
-/// (see `by_key`), matching tasks by host, window and start.
+/// Copy each task's inbox state and parent linkage from `fresh`, a later read
+/// of the registry (see `by_key`), matching tasks by host, window and start.
 fn carry_inbox_state(tasks: &mut [serde_json::Value], fresh: &HashMap<String, &serde_json::Value>) {
     for task in tasks.iter_mut() {
         let Some(newer) = fresh.get(&task_key(task)) else {
@@ -1417,7 +1459,7 @@ fn carry_inbox_state(tasks: &mut [serde_json::Value], fresh: &HashMap<String, &s
         let Some(obj) = task.as_object_mut() else {
             continue;
         };
-        for key in INBOX_KEYS {
+        for key in INBOX_KEYS.into_iter().chain(PARENT_KEYS) {
             match newer.get(key) {
                 Some(v) => obj.insert(key.into(), v.clone()),
                 None => obj.remove(key),
@@ -1451,6 +1493,52 @@ mod tests {
         assert_eq!(tasks[1]["pinned"], true);
         // Gone from the later read (pruned or replaced): left alone.
         assert_eq!(tasks[2]["pinned"], true);
+    }
+
+    #[test]
+    fn parent_linkage_updated_during_a_check_survives_it() {
+        let mut tasks = vec![
+            serde_json::json!({
+                "host": "drummer",
+                "window_id": "w-child",
+                "created_at": 10,
+                "parent_host": "miller",
+                "parent_session": "s-old",
+                "parent_window": "w-old",
+            }),
+            serde_json::json!({
+                "host": "drummer",
+                "window_id": "w-resumed",
+                "created_at": 20,
+            }),
+        ];
+        let fresh = vec![
+            serde_json::json!({
+                "host": "drummer",
+                "window_id": "w-child",
+                "created_at": 10,
+                "parent_host": "omarchy",
+                "parent_session": "s-new",
+                "parent_window": "w-new",
+            }),
+            serde_json::json!({
+                "host": "drummer",
+                "window_id": "w-resumed",
+                "created_at": 20,
+                "parent_host": "miller",
+                "parent_session": "s-lead",
+                "parent_window": "w-lead",
+                "notify_parent": false,
+            }),
+        ];
+        carry_inbox_state(&mut tasks, &by_key(&fresh));
+        assert_eq!(tasks[0]["parent_host"], "omarchy");
+        assert_eq!(tasks[0]["parent_session"], "s-new");
+        assert_eq!(tasks[0]["parent_window"], "w-new");
+        assert_eq!(tasks[1]["parent_host"], "miller");
+        assert_eq!(tasks[1]["parent_session"], "s-lead");
+        assert_eq!(tasks[1]["parent_window"], "w-lead");
+        assert_eq!(tasks[1]["notify_parent"], false);
     }
 
     #[test]

@@ -42,7 +42,9 @@ use crate::launch::launch;
 use crate::naming::{branch_and_slug, harness_spec};
 use crate::rex::{host_bash, local_label, log, rex, sh_quote};
 use crate::sessions::newest_session;
-use crate::tasks::{in_window, is_in_place, load_tasks, update_tasks};
+use crate::tasks::{
+    copy_parent_fields, in_window, is_in_place, load_tasks, repoint_children, update_tasks,
+};
 
 /// Maximum tar payload for untracked files carried across hosts (100 MiB).
 const MAX_UNTRACKED_BYTES: usize = 100 * 1024 * 1024;
@@ -1119,30 +1121,12 @@ fn migrate_registry(
         if !old_task["snoozed_until"].is_null() {
             new["snoozed_until"] = old_task["snoozed_until"].clone();
         }
-        for key in [
-            "parent_window",
-            "parent_host",
-            "parent_session",
-            "parent_url",
-            "parent_label",
-            "notify_parent",
-        ] {
-            if !old_task[key].is_null() {
-                new[key] = old_task[key].clone();
-            }
-        }
+        copy_parent_fields(old_task, new);
         if let Some(head) = dest.resume_head {
             new["resume_head"] = head.into();
         }
     }
-    for child in tasks
-        .iter_mut()
-        .filter(|t| t["ended_at"].is_null() && t["parent_window"].as_str() == Some(old_window))
-    {
-        child["parent_host"] = dest.host.into();
-        child["parent_session"] = dest.session.into();
-        child["parent_window"] = dest.window.into();
-    }
+    repoint_children(tasks, old_window, dest.host, dest.session, dest.window);
 }
 
 /// Clean up the source host after the moved task is live on the target host
@@ -1651,7 +1635,16 @@ mod tests {
             "parent_window": "w-old",
             "ended_at": null
         });
-        let mut tasks = vec![old.clone(), new, child];
+        let archived_child = serde_json::json!({
+            "host": "mac",
+            "session_id": "s-c-old",
+            "window_id": "w-c-old",
+            "parent_host": "mac",
+            "parent_session": "s-old",
+            "parent_window": "w-old",
+            "ended_at": 1234
+        });
+        let mut tasks = vec![old.clone(), new, child, archived_child];
         migrate_registry(
             &mut tasks,
             &old,
@@ -1667,7 +1660,7 @@ mod tests {
                 resume_head: Some("deadbeef"),
             },
         );
-        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks.len(), 3);
         let moved = tasks.iter().find(|t| t["window_id"] == "w-new").unwrap();
         assert_eq!(moved["host"], "omarchy");
         assert_eq!(moved["name"], "move-me");
@@ -1683,10 +1676,12 @@ mod tests {
         assert_eq!(moved["resume_head"], "deadbeef");
         assert_eq!(moved["links"][0]["ref"], "1472");
 
-        let kid = tasks.iter().find(|t| t["window_id"] == "w-c").unwrap();
-        assert_eq!(kid["parent_host"], "omarchy");
-        assert_eq!(kid["parent_session"], "s-new");
-        assert_eq!(kid["parent_window"], "w-new");
+        for kid_win in ["w-c", "w-c-old"] {
+            let kid = tasks.iter().find(|t| t["window_id"] == kid_win).unwrap();
+            assert_eq!(kid["parent_host"], "omarchy");
+            assert_eq!(kid["parent_session"], "s-new");
+            assert_eq!(kid["parent_window"], "w-new");
+        }
     }
 
     #[test]
