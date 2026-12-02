@@ -10539,14 +10539,14 @@ mod tests {
                 && screen.contains("Extract executive brief on settled"),
             "{screen}"
         );
-        assert!(screen.contains("cargo test --workspace (pass)"), "{screen}");
+        assert!(screen.contains("✓ cargo test --workspace"), "{screen}");
 
         // 2. ctrl-l switches to Lens::Brief with full brief + scrollback text.
         app.key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
         assert_eq!(app.lens, changes::Lens::Brief);
         let brief_screen = render(&mut app);
         assert!(
-            brief_screen.contains("crates/core/src/brief.rs (+90 -0)"),
+            brief_screen.contains("crates/core/src/brief.rs +90 -0"),
             "{brief_screen}"
         );
         assert!(

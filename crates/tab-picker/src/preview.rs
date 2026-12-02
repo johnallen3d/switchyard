@@ -391,6 +391,59 @@ pub(crate) fn markdown(
     out
 }
 
+/// Single-line inline markdown (`**bold**`, `*italic*`, `` `code` ``,
+/// `[label](url)` without the raw destination) wrapped to `width` columns over
+/// `base`. Block-level markers at column 0 are neutralized so a bullet never
+/// turns into a heading, rule, quote, or code block.
+pub(crate) fn inline_markdown(
+    text: &str,
+    width: usize,
+    base: Style,
+    p: &Palette,
+) -> Vec<Line<'static>> {
+    use tui_markdown::StyleSheet as _;
+    let single = text.replace(['\r', '\n'], " ");
+    let trimmed = single.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let sheet = Sheet(*p);
+    let options = tui_markdown::Options::new(sheet.clone());
+    // Leading sentinel prevents block-level syntax (`# `, `1. `, `> `, `---`)
+    // while keeping ASCII whitespace before `trimmed` for flanking rules.
+    let prefixed = format!("x {trimmed}");
+    let Some(line) = tui_markdown::from_str_with_options(&prefixed, &options)
+        .lines
+        .into_iter()
+        .find(|l| l.width() > 0)
+    else {
+        return Vec::new();
+    };
+    let mut spans = line.spans;
+    drop_link_targets(&mut spans, sheet.link());
+    let mut drop_bytes = 2usize; // "x "
+    let mut cleaned: Vec<Span<'static>> = Vec::with_capacity(spans.len());
+    let line_style = base.patch(line.style);
+    for span in spans {
+        let mut content = span.content.into_owned();
+        if drop_bytes > 0 {
+            if content.len() <= drop_bytes {
+                drop_bytes -= content.len();
+                continue;
+            }
+            content.drain(..drop_bytes);
+            drop_bytes = 0;
+        }
+        if !content.is_empty() {
+            cleaned.push(Span::styled(content, line_style.patch(span.style)));
+        }
+    }
+    if cleaned.is_empty() {
+        return Vec::new();
+    }
+    wrap_line(Line::from(cleaned), width.max(1))
+}
+
 /// A line as tui-markdown drew it, as rows `width` wide with its style
 /// on its spans. A quote's `>` markers become bars down every row, in
 /// the quote's colour; an alert's body is in the text's colour, its

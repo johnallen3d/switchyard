@@ -15,7 +15,10 @@ use std::time::Duration;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
-use switchyard_core::brief::ExecutiveBrief;
+use switchyard_core::brief::{
+    ExecutiveBrief, format_table_row, is_horizontal_rule, is_table_separator, looks_like_table_row,
+    strip_blockquote,
+};
 use switchyard_ui::Palette;
 use switchyard_ui::draw::str_width;
 
@@ -388,6 +391,37 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
+fn files_count(files: &[String]) -> u64 {
+    if let Some(extra) = files.last().and_then(|s| parse_files_overflow(s)) {
+        (files.len().saturating_sub(1) as u64) + extra
+    } else {
+        files.len() as u64
+    }
+}
+
+fn parse_files_overflow(item: &str) -> Option<u64> {
+    let rest = item.strip_prefix('+')?;
+    let num = rest
+        .strip_suffix(" more files")
+        .or_else(|| rest.strip_suffix(" more file"))?;
+    num.parse::<u64>().ok()
+}
+
+fn brief_counts_meta(brief: &ExecutiveBrief) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if !brief.files_touched.is_empty() {
+        parts.push(plural(files_count(&brief.files_touched), "file"));
+    }
+    if !brief.checks_run.is_empty() {
+        parts.push(plural(brief.checks_run.len() as u64, "check"));
+    }
+    let risks = clean_prose_items(&brief.shortcuts_risks).len() as u64;
+    if risks > 0 {
+        parts.push(plural(risks, "risk"));
+    }
+    parts
+}
+
 /// Summary metadata for a brief's header line (e.g. `settled · 2m · 3 files · 2 checks`).
 #[must_use]
 pub fn brief_summary(brief: &ExecutiveBrief, now: u64) -> String {
@@ -398,15 +432,7 @@ pub fn brief_summary(brief: &ExecutiveBrief, now: u64) -> String {
     if brief.generated_at > 0 && now >= brief.generated_at {
         parts.push(age(now.saturating_sub(brief.generated_at)));
     }
-    if !brief.files_touched.is_empty() {
-        parts.push(plural(brief.files_touched.len() as u64, "file"));
-    }
-    if !brief.checks_run.is_empty() {
-        parts.push(plural(brief.checks_run.len() as u64, "check"));
-    }
-    if !brief.shortcuts_risks.is_empty() {
-        parts.push(plural(brief.shortcuts_risks.len() as u64, "risk"));
-    }
+    parts.extend(brief_counts_meta(brief));
     parts.join(" · ")
 }
 
@@ -426,7 +452,7 @@ pub fn brief_lines(
         out.push(Line::styled(meta, Style::new().fg(p.muted)));
         out.push(Line::default());
     }
-    render_brief_sections(&mut out, brief, w, p, false);
+    render_brief_sections(&mut out, brief, w, p);
     out
 }
 
@@ -437,20 +463,33 @@ pub fn brief_card_lines(brief: &ExecutiveBrief, width: usize, p: &Palette) -> Ve
     let w = width.max(1);
     let mut out: Vec<Line<'static>> = Vec::new();
     out.push(Line::default());
-    let title = "── Executive Brief ";
-    let used = str_width(title);
-    out.push(Line::from(vec![
+    let mut header = vec![
         Span::styled("── ", Style::new().fg(p.overlay)),
         Span::styled(
-            "Executive Brief ",
+            "Executive Brief",
             Style::new().fg(p.iris).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(
-            "─".repeat(w.saturating_sub(used)),
+    ];
+    let mut used = str_width("── Executive Brief");
+    let meta = brief_counts_meta(brief).join(" · ");
+    if !meta.is_empty() {
+        let meta_w = str_width(" · ") + str_width(&meta);
+        if used + meta_w + 3 <= w {
+            header.push(Span::styled(" · ", Style::new().fg(p.overlay)));
+            header.push(Span::styled(meta, Style::new().fg(p.muted)));
+            used += meta_w;
+        }
+    }
+    if used + 1 < w {
+        header.push(Span::raw(" "));
+        header.push(Span::styled(
+            "─".repeat(w.saturating_sub(used + 1)),
             Style::new().fg(p.overlay),
-        ),
-    ]));
-    render_brief_sections(&mut out, brief, w, p, true);
+        ));
+    }
+    out.push(Line::from(header));
+    out.push(Line::default());
+    render_brief_sections(&mut out, brief, w, p);
     out
 }
 
@@ -459,77 +498,214 @@ fn render_brief_sections(
     brief: &ExecutiveBrief,
     width: usize,
     p: &Palette,
-    compact: bool,
 ) {
-    let sections = [
-        (
-            "Behavior changed",
-            &brief.behavior_changed,
-            p.iris,
-            p.text,
-            false,
-        ),
-        (
-            "Files touched",
-            &brief.files_touched,
-            p.iris,
-            p.subtle,
-            false,
-        ),
-        ("Checks run", &brief.checks_run, p.iris, p.text, true),
-        (
-            "Shortcuts & risks",
-            &brief.shortcuts_risks,
-            p.gold,
-            p.gold,
-            false,
-        ),
-    ];
     let mut first = true;
-    for (title, items, head_color, item_color, is_checks) in sections {
-        if items.is_empty() {
-            continue;
-        }
-        if !first && !compact {
+    let mut section = |out: &mut Vec<Line<'static>>, title: &str, head_color| {
+        if !first {
             out.push(Line::default());
         }
         first = false;
         out.push(Line::styled(
-            title,
+            title.to_string(),
             Style::new().fg(head_color).add_modifier(Modifier::BOLD),
         ));
-        for item in items {
-            let color = if is_checks && item.ends_with("(pass)") {
-                p.foam
-            } else if is_checks && item.ends_with("(fail)") {
-                p.love
-            } else {
-                item_color
-            };
-            push_wrapped_bullet(out, "• ", item, width, Style::new().fg(color), p);
+    };
+
+    let behavior = clean_prose_items(&brief.behavior_changed);
+    if !behavior.is_empty() {
+        section(out, "Behavior changed", p.iris);
+        for item in &behavior {
+            push_markdown_bullet(
+                out,
+                "• ",
+                Style::new().fg(p.muted),
+                item,
+                width,
+                Style::new().fg(p.text),
+                p,
+            );
+        }
+    }
+
+    if !brief.files_touched.is_empty() {
+        section(out, "Files touched", p.iris);
+        for item in &brief.files_touched {
+            push_file_item(out, item, width, p);
+        }
+    }
+
+    if !brief.checks_run.is_empty() {
+        section(out, "Checks run", p.iris);
+        for item in &brief.checks_run {
+            push_check_item(out, item, width, p);
+        }
+    }
+
+    let risks = clean_prose_items(&brief.shortcuts_risks);
+    if !risks.is_empty() {
+        section(out, "Shortcuts & risks", p.gold);
+        for item in &risks {
+            push_markdown_bullet(
+                out,
+                "• ",
+                Style::new().fg(p.muted),
+                item,
+                width,
+                Style::new().fg(p.gold),
+                p,
+            );
         }
     }
 }
 
-fn push_wrapped_bullet(
+/// Clean legacy persisted bullets at render time: skip horizontal rules, table
+/// divider rows, and header rows immediately preceding a divider row; reformat
+/// raw pipe-delimited table rows and strip blockquote markers.
+fn clean_prose_items(items: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(items.len());
+    for (i, raw) in items.iter().enumerate() {
+        let line = strip_blockquote(raw.trim());
+        if line.is_empty() || is_horizontal_rule(line) || is_table_separator(line) {
+            continue;
+        }
+        if line.contains('|')
+            && items
+                .get(i + 1)
+                .is_some_and(|next| is_table_separator(strip_blockquote(next.trim())))
+        {
+            continue;
+        }
+        if looks_like_table_row(line) {
+            if let Some(formatted) = format_table_row(line) {
+                out.push(formatted);
+            }
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    out
+}
+
+fn push_prefixed_rows(
     out: &mut Vec<Line<'static>>,
     prefix: &str,
-    text: &str,
-    width: usize,
-    style: Style,
-    p: &Palette,
+    prefix_style: Style,
+    rows: Vec<Line<'static>>,
 ) {
-    let pw = str_width(prefix);
-    let body_w = width.saturating_sub(pw).max(1);
-    let indent = " ".repeat(pw);
-    for (i, row) in preview::wrap(text, body_w).into_iter().enumerate() {
+    let indent = " ".repeat(str_width(prefix));
+    for (i, row) in rows.into_iter().enumerate() {
         let lead = if i == 0 {
-            Span::styled(prefix.to_string(), Style::new().fg(p.muted))
+            Span::styled(prefix.to_string(), prefix_style)
         } else {
             Span::raw(indent.clone())
         };
-        out.push(Line::from(vec![lead, Span::styled(row, style)]));
+        let mut spans = Vec::with_capacity(row.spans.len() + 1);
+        spans.push(lead);
+        spans.extend(row.spans);
+        out.push(Line::from(spans));
     }
+}
+
+fn push_markdown_bullet(
+    out: &mut Vec<Line<'static>>,
+    prefix: &str,
+    prefix_style: Style,
+    text: &str,
+    width: usize,
+    base_style: Style,
+    p: &Palette,
+) {
+    let body_w = width.saturating_sub(str_width(prefix)).max(1);
+    let rows = preview::inline_markdown(text, body_w, base_style, p);
+    push_prefixed_rows(out, prefix, prefix_style, rows);
+}
+
+fn push_wrapped_spans(
+    out: &mut Vec<Line<'static>>,
+    prefix: &str,
+    prefix_style: Style,
+    body: Line<'static>,
+    width: usize,
+) {
+    let body_w = width.saturating_sub(str_width(prefix)).max(1);
+    let rows = preview::wrap_line(body, body_w);
+    push_prefixed_rows(out, prefix, prefix_style, rows);
+}
+
+fn parse_file_diff_stats(item: &str) -> Option<(&str, &str, &str)> {
+    let rest = item.strip_suffix(')')?;
+    let (path, counts) = rest.rsplit_once(" (+")?;
+    let (added, removed) = counts
+        .split_once(" -")
+        .or_else(|| counts.split_once(" −"))?;
+    if !path.is_empty()
+        && !added.is_empty()
+        && !removed.is_empty()
+        && added.bytes().all(|b| b.is_ascii_digit())
+        && removed.bytes().all(|b| b.is_ascii_digit())
+    {
+        Some((path, added, removed))
+    } else {
+        None
+    }
+}
+
+fn push_file_item(out: &mut Vec<Line<'static>>, item: &str, width: usize, p: &Palette) {
+    let trimmed = item.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if parse_files_overflow(trimmed).is_some() {
+        push_wrapped_spans(
+            out,
+            "  ",
+            Style::new(),
+            Line::from(Span::styled(trimmed.to_string(), Style::new().fg(p.muted))),
+            width,
+        );
+        return;
+    }
+    let body = if let Some((path, added, removed)) = parse_file_diff_stats(trimmed) {
+        Line::from(vec![
+            Span::styled(path.to_string(), Style::new().fg(p.text)),
+            Span::raw(" "),
+            Span::styled(format!("+{added}"), Style::new().fg(p.foam)),
+            Span::raw(" "),
+            Span::styled(format!("-{removed}"), Style::new().fg(p.love)),
+        ])
+    } else if let Some(path) = trimmed.strip_suffix(" (binary)").filter(|s| !s.is_empty()) {
+        Line::from(vec![
+            Span::styled(path.to_string(), Style::new().fg(p.text)),
+            Span::styled(" (binary)", Style::new().fg(p.muted)),
+        ])
+    } else if let Some(path) = trimmed
+        .strip_suffix(" (untracked)")
+        .filter(|s| !s.is_empty())
+    {
+        Line::from(vec![
+            Span::styled(path.to_string(), Style::new().fg(p.text)),
+            Span::styled(" (untracked)", Style::new().fg(p.muted)),
+        ])
+    } else {
+        Line::from(Span::styled(trimmed.to_string(), Style::new().fg(p.text)))
+    };
+    push_wrapped_spans(out, "• ", Style::new().fg(p.muted), body, width);
+}
+
+fn push_check_item(out: &mut Vec<Line<'static>>, item: &str, width: usize, p: &Palette) {
+    let trimmed = item.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let (prefix, prefix_style, cmd) = if let Some(cmd) = trimmed.strip_suffix(" (pass)") {
+        ("✓ ", Style::new().fg(p.foam), cmd.trim_end())
+    } else if let Some(cmd) = trimmed.strip_suffix(" (fail)") {
+        ("✗ ", Style::new().fg(p.love), cmd.trim_end())
+    } else {
+        ("• ", Style::new().fg(p.muted), trimmed)
+    };
+    let body = Line::from(Span::styled(cmd.to_string(), Style::new().fg(p.text)));
+    push_wrapped_spans(out, prefix, prefix_style, body, width);
 }
 
 /// Fetch the changes the standalone picker wants (sent on `asks`), once
@@ -631,6 +807,13 @@ mod tests {
         assert_eq!(Lens::Commits.next(), Lens::Transcript);
     }
 
+    fn span_with<'a>(line: &'a Line<'static>, needle: &str) -> &'a Span<'static> {
+        line.spans
+            .iter()
+            .find(|s| s.content.contains(needle))
+            .unwrap_or_else(|| panic!("expected span containing {needle:?} in {:?}", line.spans))
+    }
+
     #[test]
     fn brief_lines_and_card_render_sections() {
         let p = Palette::load();
@@ -650,19 +833,227 @@ mod tests {
                 .iter()
                 .any(|l| l.contains("Attach executive brief on settled"))
         );
-        assert!(
-            rendered
-                .iter()
-                .any(|l| l.contains("cargo test --workspace (pass)"))
-        );
+        assert!(rendered.iter().any(|l| l == "✓ cargo test --workspace"));
         assert!(
             rendered
                 .iter()
                 .any(|l| l.contains("1 uncommitted file in worktree"))
         );
 
-        let card: Vec<String> = brief_card_lines(&brief, 50, &p).iter().map(text).collect();
-        assert!(card.iter().any(|l| l.contains("Executive Brief")));
-        assert!(card.iter().any(|l| l.contains("Files touched")));
+        let card: Vec<String> = brief_card_lines(&brief, 60, &p).iter().map(text).collect();
+        assert!(card[1].contains("Executive Brief"));
+        assert!(card[1].contains("1 file · 1 check · 1 risk"));
+        assert_eq!(card[2], "");
+        assert!(card.iter().any(|l| l == "Files touched"));
+        // Sections have breathing room between them.
+        let files_idx = card.iter().position(|l| l == "Files touched").unwrap();
+        assert_eq!(card[files_idx - 1], "");
+    }
+
+    #[test]
+    fn brief_renders_inline_markdown_with_wrapping_and_section_styles() {
+        let p = Palette::load();
+        let brief = ExecutiveBrief {
+            behavior_changed: vec![
+                "Updated **Switchyard** *briefs* on `main` for [#1659](https://app.fizzy.do/6284043/cards/1659) cleanly.".into(),
+            ],
+            shortcuts_risks: vec![
+                "Check **deploy** of `switchyard-server` before rollout".into(),
+            ],
+            ..Default::default()
+        };
+        let lines = brief_lines(&brief, 34, 0, &p);
+        let rows: Vec<String> = lines.iter().map(text).collect();
+        assert!(rows.iter().all(|r| str_width(r) <= 34), "{rows:?}");
+        // Raw markdown syntax and link URLs must not leak.
+        for r in &rows {
+            assert!(!r.contains("**"), "{rows:?}");
+            assert!(!r.contains('`'), "{rows:?}");
+            assert!(!r.contains("https://"), "{rows:?}");
+        }
+        // First behavior line starts with bullet; wrapped continuations keep hanging indent.
+        let bh_idx = rows.iter().position(|r| r == "Behavior changed").unwrap();
+        assert!(rows[bh_idx + 1].starts_with("• Updated "));
+        assert!(rows[bh_idx + 2].starts_with("  "));
+
+        let bold_line = lines
+            .iter()
+            .find(|l| text(l).contains("Switchyard"))
+            .unwrap();
+        let bold_style = span_with(bold_line, "Switchyard").style;
+        assert!(bold_style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(bold_style.fg, Some(p.text));
+
+        let italic_line = lines.iter().find(|l| text(l).contains("briefs")).unwrap();
+        assert!(
+            span_with(italic_line, "briefs")
+                .style
+                .add_modifier
+                .contains(Modifier::ITALIC)
+        );
+
+        let code_line = lines.iter().find(|l| text(l).contains("main")).unwrap();
+        assert_eq!(span_with(code_line, "main").style.fg, Some(p.foam));
+
+        let link_line = lines.iter().find(|l| text(l).contains("#1659")).unwrap();
+        let link_style = span_with(link_line, "#1659").style;
+        assert_eq!(link_style.fg, Some(p.foam));
+        assert!(link_style.add_modifier.contains(Modifier::UNDERLINED));
+
+        // Risk section keeps p.gold base style on plain and bold spans, p.foam on inline code.
+        let risk_bold = lines.iter().find(|l| text(l).contains("deploy")).unwrap();
+        assert_eq!(span_with(risk_bold, "Check").style.fg, Some(p.gold));
+        assert_eq!(span_with(risk_bold, "deploy").style.fg, Some(p.gold));
+        assert!(
+            span_with(risk_bold, "deploy")
+                .style
+                .add_modifier
+                .contains(Modifier::BOLD)
+        );
+        let risk_code = lines
+            .iter()
+            .find(|l| text(l).contains("switchyard-server"))
+            .unwrap();
+        assert_eq!(
+            span_with(risk_code, "switchyard-server").style.fg,
+            Some(p.foam)
+        );
+    }
+
+    #[test]
+    fn brief_cleans_legacy_persisted_table_rows_and_dividers() {
+        let p = Palette::load();
+        let brief = ExecutiveBrief {
+            behavior_changed: vec![
+                "| Repo | Status |".into(),
+                "| --- | --- |".into(),
+                "| `switchyard` | deployed |".into(),
+                "---".into(),
+                "> Quoted takeaway".into(),
+            ],
+            shortcuts_risks: vec!["| --- | --- |".into(), "---".into()],
+            ..Default::default()
+        };
+        let lines = brief_lines(&brief, 60, 0, &p);
+        let rows: Vec<String> = lines.iter().map(text).collect();
+        assert_eq!(
+            rows,
+            vec![
+                "Behavior changed",
+                "• switchyard · deployed",
+                "• Quoted takeaway",
+            ]
+        );
+        // Inline code inside the cleaned legacy table row still renders styled.
+        assert_eq!(span_with(&lines[1], "switchyard").style.fg, Some(p.foam));
+        // A section with only legacy divider noise is omitted completely.
+        assert!(!rows.iter().any(|r| r == "Shortcuts & risks"));
+    }
+
+    #[test]
+    fn brief_styles_files_touched_and_checks_run() {
+        let p = Palette::load();
+        let brief = ExecutiveBrief {
+            files_touched: vec![
+                "src/a.rs (+12 -3)".into(),
+                "assets/logo.png (binary)".into(),
+                "src/new.rs (untracked)".into(),
+                "+3 more files".into(),
+            ],
+            checks_run: vec![
+                "cargo test --workspace (pass)".into(),
+                "cargo clippy --workspace (fail)".into(),
+                "nix flake check".into(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(brief_summary(&brief, 0), "6 files · 3 checks");
+
+        let lines = brief_lines(&brief, 60, 0, &p);
+        let rows: Vec<String> = lines.iter().map(text).collect();
+        assert!(rows.contains(&"• src/a.rs +12 -3".to_string()), "{rows:?}");
+        assert!(
+            rows.contains(&"• assets/logo.png (binary)".to_string()),
+            "{rows:?}"
+        );
+        assert!(
+            rows.contains(&"• src/new.rs (untracked)".to_string()),
+            "{rows:?}"
+        );
+        assert!(rows.contains(&"  +3 more files".to_string()), "{rows:?}");
+        assert!(
+            rows.contains(&"✓ cargo test --workspace".to_string()),
+            "{rows:?}"
+        );
+        assert!(
+            rows.contains(&"✗ cargo clippy --workspace".to_string()),
+            "{rows:?}"
+        );
+        assert!(rows.contains(&"• nix flake check".to_string()), "{rows:?}");
+
+        let file_line = lines.iter().find(|l| text(l).contains("src/a.rs")).unwrap();
+        assert_eq!(span_with(file_line, "src/a.rs").style.fg, Some(p.text));
+        assert_eq!(span_with(file_line, "+12").style.fg, Some(p.foam));
+        assert_eq!(span_with(file_line, "-3").style.fg, Some(p.love));
+
+        let bin_line = lines.iter().find(|l| text(l).contains("(binary)")).unwrap();
+        assert_eq!(span_with(bin_line, "(binary)").style.fg, Some(p.muted));
+
+        let untracked_line = lines
+            .iter()
+            .find(|l| text(l).contains("(untracked)"))
+            .unwrap();
+        assert_eq!(
+            span_with(untracked_line, "(untracked)").style.fg,
+            Some(p.muted)
+        );
+
+        let more_line = lines
+            .iter()
+            .find(|l| text(l).contains("+3 more files"))
+            .unwrap();
+        assert_eq!(
+            span_with(more_line, "+3 more files").style.fg,
+            Some(p.muted)
+        );
+
+        let pass_line = lines
+            .iter()
+            .find(|l| text(l).contains("cargo test"))
+            .unwrap();
+        assert_eq!(span_with(pass_line, "✓").style.fg, Some(p.foam));
+        assert_eq!(span_with(pass_line, "cargo test").style.fg, Some(p.text));
+
+        let fail_line = lines
+            .iter()
+            .find(|l| text(l).contains("cargo clippy"))
+            .unwrap();
+        assert_eq!(span_with(fail_line, "✗").style.fg, Some(p.love));
+        assert_eq!(span_with(fail_line, "cargo clippy").style.fg, Some(p.text));
+
+        let neutral_line = lines
+            .iter()
+            .find(|l| text(l).contains("nix flake check"))
+            .unwrap();
+        assert_eq!(span_with(neutral_line, "•").style.fg, Some(p.muted));
+        assert_eq!(
+            span_with(neutral_line, "nix flake check").style.fg,
+            Some(p.text)
+        );
+    }
+
+    #[test]
+    fn brief_card_header_omits_meta_when_narrow() {
+        let p = Palette::load();
+        let brief = ExecutiveBrief {
+            files_touched: vec!["src/a.rs (+1 -0)".into()],
+            checks_run: vec!["cargo test (pass)".into()],
+            shortcuts_risks: vec!["one risk".into()],
+            ..Default::default()
+        };
+        let card: Vec<String> = brief_card_lines(&brief, 26, &p).iter().map(text).collect();
+        assert!(card[1].starts_with("── Executive Brief"));
+        assert_eq!(str_width(&card[1]), 26);
+        assert!(!card[1].contains("1 file"));
     }
 }

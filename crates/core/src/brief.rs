@@ -346,39 +346,12 @@ fn extract_behavior(
         .filter_map(|c| c["subject"].as_str().map(str::trim))
         .filter(|s| !s.is_empty())
         .take(MAX_BEHAVIOR)
-        .map(|s| clip_chars(s, MAX_BULLET_CHARS))
+        .map(|s| clip_markdown(s, MAX_BULLET_CHARS))
         .collect()
 }
 
 fn extract_prose_items(text: &str, max: usize) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut in_fence = false;
-    let mut in_risk_section = false;
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.starts_with("```") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence || line.is_empty() {
-            continue;
-        }
-        if let Some(heading) = heading_text(line) {
-            in_risk_section = is_risk_heading(heading);
-            continue;
-        }
-        if in_risk_section {
-            continue;
-        }
-        let cleaned = strip_bullet(line);
-        if !cleaned.is_empty() && !is_generic_boilerplate(cleaned) {
-            out.push(clip_chars(cleaned, MAX_BULLET_CHARS));
-            if out.len() >= max {
-                break;
-            }
-        }
-    }
-    out
+    extract_markdown_items(text, false, max)
 }
 
 fn extract_risks(
@@ -405,27 +378,75 @@ fn extract_risks(
 }
 
 fn extract_heading_risks(text: &str) -> Vec<String> {
+    extract_markdown_items(text, true, MAX_RISKS)
+}
+
+fn extract_markdown_items(text: &str, want_risks: bool, max: usize) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
     let mut in_fence = false;
-    let mut active = false;
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.starts_with("```") {
+    let mut in_risk_section = false;
+    let mut in_table = false;
+    for (i, raw) in lines.iter().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("```") {
             in_fence = !in_fence;
+            in_table = false;
             continue;
         }
-        if in_fence || line.is_empty() {
+        if in_fence || trimmed.is_empty() {
+            in_table = false;
+            continue;
+        }
+        let line = strip_blockquote(trimmed);
+        if line.is_empty() || is_horizontal_rule(line) {
+            in_table = false;
+            continue;
+        }
+        if is_table_separator(line) {
+            in_table = true;
+            continue;
+        }
+        if line.contains('|')
+            && lines
+                .get(i + 1)
+                .is_some_and(|next| is_table_separator(strip_blockquote(next.trim())))
+        {
+            in_table = false;
             continue;
         }
         if let Some(heading) = heading_text(line) {
-            active = is_risk_heading(heading);
+            in_risk_section = is_risk_heading(heading);
+            in_table = false;
             continue;
         }
-        if active {
-            let cleaned = strip_bullet(line);
+        let is_table_data = if in_table && has_unquoted_pipe(line) {
+            true
+        } else {
+            in_table = false;
+            looks_like_table_row(line)
+        };
+        if in_risk_section != want_risks {
+            continue;
+        }
+        let cleaned = if is_table_data {
+            let Some(row) = format_table_row(line) else {
+                continue;
+            };
+            row
+        } else {
+            strip_bullet(line).to_string()
+        };
+        let keep = if want_risks {
             let lower = cleaned.to_ascii_lowercase();
-            if !cleaned.is_empty() && !matches!(lower.as_str(), "none" | "none." | "n/a" | "n/a.") {
-                out.push(clip_chars(cleaned, MAX_BULLET_CHARS));
+            !cleaned.is_empty() && !matches!(lower.as_str(), "none" | "none." | "n/a" | "n/a.")
+        } else {
+            !cleaned.is_empty() && !is_generic_boilerplate(&cleaned)
+        };
+        if keep {
+            out.push(clip_markdown(&cleaned, MAX_BULLET_CHARS));
+            if out.len() >= max {
+                break;
             }
         }
     }
@@ -434,10 +455,17 @@ fn extract_heading_risks(text: &str) -> Vec<String> {
 
 fn heading_text(line: &str) -> Option<&str> {
     if let Some(rest) = line.strip_prefix('#') {
-        return Some(rest.trim_start_matches('#').trim());
+        let text = rest.trim_start_matches('#').trim();
+        return (!text.is_empty()).then_some(text);
     }
-    if line.starts_with("**") && (line.ends_with("**") || line.ends_with("**:")) {
-        return Some(line.trim_matches(['*', ':']).trim());
+    if let Some(inner) = line
+        .strip_prefix("**")
+        .and_then(|s| s.strip_suffix("**:").or_else(|| s.strip_suffix("**")))
+    {
+        let text = inner.trim_end_matches(':').trim();
+        if !text.is_empty() && !text.contains("**") {
+            return Some(text);
+        }
     }
     None
 }
@@ -447,6 +475,128 @@ fn is_risk_heading(heading: &str) -> bool {
     ["risk", "caveat", "gap", "shortcut"]
         .iter()
         .any(|k| lower.contains(k))
+}
+
+/// Strip leading markdown blockquote `> ` markers.
+#[must_use]
+pub fn strip_blockquote(mut line: &str) -> &str {
+    loop {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix('>') {
+            line = rest.trim_start();
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+/// Whether `line` is a markdown thematic break / horizontal rule (`---`, `***`, `___`).
+#[must_use]
+pub fn is_horizontal_rule(line: &str) -> bool {
+    let mut marker: Option<char> = None;
+    let mut count = 0usize;
+    for ch in line.chars() {
+        if ch == ' ' || ch == '\t' {
+            continue;
+        }
+        if matches!(ch, '-' | '*' | '_') {
+            match marker {
+                None => {
+                    marker = Some(ch);
+                    count = 1;
+                }
+                Some(m) if m == ch => count += 1,
+                Some(_) => return false,
+            }
+        } else {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+/// Whether `line` is a GFM markdown table separator row (e.g. `| --- | :---: |`),
+/// including legacy rows clipped with a trailing ellipsis.
+#[must_use]
+pub fn is_table_separator(line: &str) -> bool {
+    let trimmed = line.trim().trim_end_matches('…').trim();
+    if !trimmed.contains('|') {
+        return false;
+    }
+    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    let mut saw_cell = false;
+    for raw_cell in inner.split('|') {
+        let cell = raw_cell.trim();
+        if cell.is_empty() {
+            return false;
+        }
+        let body = cell.strip_prefix(':').unwrap_or(cell);
+        let body = body.strip_suffix(':').unwrap_or(body);
+        if body.is_empty() || !body.chars().all(|c| c == '-') {
+            return false;
+        }
+        saw_cell = true;
+    }
+    saw_cell
+}
+
+/// Whether `line` looks like a standalone pipe-delimited markdown table row
+/// (e.g. `| col1 | col2 |` or a legacy clipped row `| col1 | col2…`).
+#[must_use]
+pub fn looks_like_table_row(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with('|') && (trimmed.ends_with('|') || trimmed.matches('|').count() >= 2)
+}
+
+fn has_unquoted_pipe(line: &str) -> bool {
+    let mut in_code = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && !in_code && chars.peek() == Some(&'|') {
+            chars.next();
+        } else if c == '`' {
+            in_code = !in_code;
+        } else if c == '|' && !in_code {
+            return true;
+        }
+    }
+    false
+}
+
+/// Format a pipe-delimited markdown table row by joining non-empty trimmed cells
+/// with ` · `, respecting inline code spans and escaped `\|`.
+#[must_use]
+pub fn format_table_row(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut in_code = false;
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && !in_code && chars.peek() == Some(&'|') {
+            cur.push('|');
+            chars.next();
+        } else if c == '`' {
+            in_code = !in_code;
+            cur.push(c);
+        } else if c == '|' && !in_code {
+            let cell = cur.trim();
+            if !cell.is_empty() {
+                cells.push(cell.to_string());
+            }
+            cur.clear();
+        } else {
+            cur.push(c);
+        }
+    }
+    let cell = cur.trim();
+    if !cell.is_empty() {
+        cells.push(cell.to_string());
+    }
+    (!cells.is_empty()).then(|| cells.join(" · "))
 }
 
 fn strip_bullet(line: &str) -> &str {
@@ -473,10 +623,383 @@ fn push_unique(list: &mut Vec<String>, item: String) {
     }
 }
 
-fn clip_chars(s: &str, max: usize) -> String {
-    match s.char_indices().nth(max) {
-        Some((i, _)) => format!("{}…", &s[..i]),
-        None => s.to_string(),
+#[derive(Debug)]
+enum Seg<'a> {
+    Space(&'a str),
+    Plain(&'a str),
+    Code {
+        raw: &'a str,
+        ticks: usize,
+        vis: usize,
+    },
+    Link {
+        raw: &'a str,
+        label: &'a str,
+        url: &'a str,
+        vis: usize,
+    },
+    Open(&'a str),
+    Close(&'a str),
+}
+
+impl Seg<'_> {
+    fn vis(&self) -> usize {
+        match self {
+            Self::Space(s) | Self::Plain(s) => s.chars().count(),
+            Self::Code { vis, .. } | Self::Link { vis, .. } => *vis,
+            Self::Open(_) | Self::Close(_) => 0,
+        }
+    }
+}
+
+fn tokenize_inline<'a>(s: &'a str, out: &mut Vec<Seg<'a>>) {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < s.len() {
+        let ch = s[i..].chars().next().unwrap();
+        if ch == ' ' || ch == '\t' {
+            let start = i;
+            while i < s.len() && matches!(bytes[i], b' ' | b'\t') {
+                i += 1;
+            }
+            out.push(Seg::Space(&s[start..i]));
+            continue;
+        }
+        if ch == '`'
+            && let Some((end, ticks, vis)) = parse_code_span(s, i)
+        {
+            out.push(Seg::Code {
+                raw: &s[i..end],
+                ticks,
+                vis,
+            });
+            i = end;
+            continue;
+        }
+        if ch == '['
+            && let Some((end, label, url, vis)) = parse_link(s, i)
+        {
+            out.push(Seg::Link {
+                raw: &s[i..end],
+                label,
+                url,
+                vis,
+            });
+            i = end;
+            continue;
+        }
+        if matches!(ch, '*' | '~' | '_')
+            && let Some((delim, inner_end, close_end)) = parse_delim_span(s, i)
+        {
+            out.push(Seg::Open(delim));
+            tokenize_inline(&s[i + delim.len()..inner_end], out);
+            out.push(Seg::Close(delim));
+            i = close_end;
+            continue;
+        }
+        let start = i;
+        i += ch.len_utf8();
+        while i < s.len() {
+            let next = s[i..].chars().next().unwrap();
+            if matches!(next, ' ' | '\t' | '`' | '[' | '*' | '~' | '_') {
+                break;
+            }
+            i += next.len_utf8();
+        }
+        out.push(Seg::Plain(&s[start..i]));
+    }
+}
+
+fn parse_code_span(s: &str, start: usize) -> Option<(usize, usize, usize)> {
+    let bytes = s.as_bytes();
+    let mut ticks = 0;
+    while start + ticks < bytes.len() && bytes[start + ticks] == b'`' {
+        ticks += 1;
+    }
+    let mut i = start + ticks;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let run_start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            if i - run_start == ticks {
+                let inner = &s[start + ticks..run_start];
+                return Some((i, ticks, inner.chars().count()));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn next_escaped_end(s: &str, backslash: usize) -> usize {
+    backslash + 1 + s[backslash + 1..].chars().next().map_or(0, char::len_utf8)
+}
+
+fn parse_link(s: &str, start: usize) -> Option<(usize, &str, &str, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&b'[') {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut brackets = 1usize;
+    while i < s.len() {
+        match bytes[i] {
+            b'\\' => i = next_escaped_end(s, i),
+            b'`' => {
+                if let Some((end, _, _)) = parse_code_span(s, i) {
+                    i = end;
+                } else {
+                    i += 1;
+                }
+            }
+            b'[' => {
+                brackets += 1;
+                i += 1;
+            }
+            b']' => {
+                brackets -= 1;
+                if brackets == 0 {
+                    break;
+                }
+                i += 1;
+            }
+            _ => i += s[i..].chars().next().map_or(1, char::len_utf8),
+        }
+    }
+    if brackets != 0 || bytes.get(i + 1) != Some(&b'(') {
+        return None;
+    }
+    let label = &s[start + 1..i];
+    let url_start = i + 2;
+    let mut j = url_start;
+    let mut parens = 1usize;
+    while j < s.len() {
+        match bytes[j] {
+            b'\\' => j = next_escaped_end(s, j),
+            b' ' | b'\t' | b'\n' | b'\r' => return None,
+            b'(' => {
+                parens += 1;
+                j += 1;
+            }
+            b')' => {
+                parens -= 1;
+                if parens == 0 {
+                    break;
+                }
+                j += 1;
+            }
+            _ => j += s[j..].chars().next().map_or(1, char::len_utf8),
+        }
+    }
+    if parens != 0 || j == url_start {
+        return None;
+    }
+    let url = &s[url_start..j];
+    let mut label_segs = Vec::new();
+    tokenize_inline(label, &mut label_segs);
+    let vis: usize = label_segs.iter().map(Seg::vis).sum();
+    Some((j + 1, label, url, vis))
+}
+
+fn parse_delim_span(s: &str, start: usize) -> Option<(&'static str, usize, usize)> {
+    const DELIMS: &[&str] = &["***", "**", "~~", "__", "*", "_"];
+    let rest = &s[start..];
+    let delim = *DELIMS.iter().find(|&&d| rest.starts_with(d))?;
+    let is_underscore = delim.starts_with('_');
+    if is_underscore
+        && s[..start]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric)
+    {
+        return None;
+    }
+    let after_open = start + delim.len();
+    let first_inner = s[after_open..].chars().next()?;
+    if first_inner.is_whitespace() || rest[delim.len()..].starts_with(delim) {
+        return None;
+    }
+    let mut i = after_open;
+    let bytes = s.as_bytes();
+    while i < s.len() {
+        if bytes[i] == b'\\' {
+            i = next_escaped_end(s, i);
+            continue;
+        }
+        if bytes[i] == b'`'
+            && let Some((end, _, _)) = parse_code_span(s, i)
+        {
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'['
+            && let Some((end, _, _, _)) = parse_link(s, i)
+        {
+            i = end;
+            continue;
+        }
+        if s[i..].starts_with(delim) {
+            let prev = s[after_open..i].chars().next_back();
+            let close_end = i + delim.len();
+            let next = s[close_end..].chars().next();
+            let same_delim_char = delim.as_bytes()[0];
+            let extra_same = bytes.get(close_end) == Some(&same_delim_char) && delim.len() < 3;
+            let underscore_ok = !is_underscore || !next.is_some_and(char::is_alphanumeric);
+            if !extra_same && underscore_ok && prev.is_some_and(|c| !c.is_whitespace()) {
+                return Some((delim, i, close_end));
+            }
+        }
+        i += s[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    None
+}
+
+/// Clip `s` to at most `max` visible characters at a word boundary without
+/// breaking inline markdown (`code`, `**bold**`, `*italic*`, `[label](url)`).
+/// Link destination URLs do not count against the visible character budget.
+fn clip_markdown(s: &str, max: usize) -> String {
+    let mut segs = Vec::new();
+    tokenize_inline(s, &mut segs);
+    let total_vis: usize = segs.iter().map(Seg::vis).sum();
+    if total_vis <= max {
+        return s.to_string();
+    }
+
+    let mut out = String::new();
+    let mut open_delims: Vec<&str> = Vec::new();
+    let mut used = 0usize;
+    let mut pending_space: Option<&str> = None;
+    let mut idx = 0;
+
+    while idx < segs.len() {
+        if let Seg::Space(sp) = segs[idx] {
+            pending_space = Some(sp);
+            idx += 1;
+            continue;
+        }
+        let group_start = idx;
+        let mut group_vis = 0usize;
+        while idx < segs.len() && !matches!(segs[idx], Seg::Space(_)) {
+            group_vis += segs[idx].vis();
+            idx += 1;
+        }
+        let group = &segs[group_start..idx];
+        let space_vis = pending_space.map_or(0, |sp| sp.chars().count());
+        if used + space_vis + group_vis <= max {
+            if let Some(sp) = pending_space.take() {
+                out.push_str(sp);
+                used += space_vis;
+            }
+            for seg in group {
+                emit_seg(seg, &mut out, &mut open_delims);
+            }
+            used += group_vis;
+        } else {
+            if used == 0 {
+                clip_first_group(group, max, &mut out, &mut open_delims);
+            }
+            break;
+        }
+    }
+
+    while let Some(d) = open_delims.pop() {
+        out.push_str(d);
+    }
+    out.push('…');
+    out
+}
+
+fn emit_seg<'a>(seg: &Seg<'a>, out: &mut String, open_delims: &mut Vec<&'a str>) {
+    match *seg {
+        Seg::Space(s) | Seg::Plain(s) | Seg::Code { raw: s, .. } | Seg::Link { raw: s, .. } => {
+            out.push_str(s);
+        }
+        Seg::Open(d) => {
+            open_delims.push(d);
+            out.push_str(d);
+        }
+        Seg::Close(d) => {
+            if open_delims.last() == Some(&d) {
+                open_delims.pop();
+            }
+            out.push_str(d);
+        }
+    }
+}
+
+fn clip_first_group<'a>(
+    group: &[Seg<'a>],
+    max: usize,
+    out: &mut String,
+    open_delims: &mut Vec<&'a str>,
+) {
+    let mut rem = max;
+    for (idx, seg) in group.iter().enumerate() {
+        match *seg {
+            Seg::Open(d) => {
+                let has_visible_ahead = group[idx + 1..].iter().any(|s| s.vis() > 0);
+                if rem > 0 && has_visible_ahead {
+                    open_delims.push(d);
+                    out.push_str(d);
+                }
+            }
+            Seg::Close(d) => {
+                if open_delims.last() == Some(&d) {
+                    open_delims.pop();
+                    out.push_str(d);
+                }
+            }
+            Seg::Space(s) | Seg::Plain(s) => {
+                let take: String = s.chars().take(rem).collect();
+                let took = take.chars().count();
+                out.push_str(&take);
+                rem = rem.saturating_sub(took);
+                if rem == 0 {
+                    break;
+                }
+            }
+            Seg::Code { raw, ticks, vis } => {
+                if rem == 0 {
+                    break;
+                }
+                if vis <= rem {
+                    out.push_str(raw);
+                    rem -= vis;
+                } else {
+                    let delim = &raw[..ticks];
+                    let inner = &raw[ticks..raw.len() - ticks];
+                    let take: String = inner.chars().take(rem).collect();
+                    out.push_str(delim);
+                    out.push_str(&take);
+                    out.push_str(delim);
+                    break;
+                }
+            }
+            Seg::Link {
+                raw,
+                label,
+                url,
+                vis,
+            } => {
+                if rem == 0 {
+                    break;
+                }
+                if vis <= rem {
+                    out.push_str(raw);
+                    rem -= vis;
+                } else {
+                    let clipped = clip_markdown(label, rem);
+                    let trimmed = clipped.trim_end_matches('…');
+                    if !trimmed.is_empty() {
+                        let _ = write!(out, "[{trimmed}]({url})");
+                    }
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -612,5 +1135,98 @@ mod tests {
         let empty = ExecutiveBrief::default();
         assert!(empty.is_empty());
         assert_eq!(serde_json::to_value(&empty).unwrap(), json!({}));
+    }
+
+    #[test]
+    fn skips_markdown_noise_and_formats_table_rows_and_blockquotes() {
+        let transcript = json!({
+            "entries": [
+                {"kind": "user", "text": "Summarize"},
+                {
+                    "kind": "assistant",
+                    "text": "\
+---
+***
+___
+- - -
+
+| Repo | Status | Notes |
+| :--- | :---: | ---: |
+| `switchyard` | deployed | `a | b` ok |
+| `system-config` | pending | |
+
+> - Quoted summary item
+**Switchyard** now handles **tables** cleanly.
+
+## Shortcuts & risks
+| Check | Gap |
+| --- | --- |
+| `live-float` | Not exercised locally |
+> Deferred until rollout"
+                }
+            ]
+        });
+        let brief = ExecutiveBrief::extract(&transcript, None, None, "settled", 200);
+        assert_eq!(
+            brief.behavior_changed,
+            vec![
+                "`switchyard` · deployed · `a | b` ok",
+                "`system-config` · pending",
+                "Quoted summary item",
+                "**Switchyard** now handles **tables** cleanly.",
+            ]
+        );
+        assert_eq!(
+            brief.shortcuts_risks,
+            vec![
+                "`live-float` · Not exercised locally",
+                "Deferred until rollout"
+            ]
+        );
+    }
+
+    #[test]
+    fn markdown_aware_clipping_preserves_tokens_and_visible_budget() {
+        // Long URL destinations should not consume the visible character budget.
+        let with_urls = "\
+Fixed [#1659](https://app.fizzy.do/6284043/cards/1659/very/long/path/segment) \
+and [#1660](https://app.fizzy.do/6284043/cards/1660/another/long/path/segment) \
+in **Switchyard** (`crates/core/src/brief.rs`) without truncating.";
+        assert!(with_urls.chars().count() > MAX_BULLET_CHARS);
+        assert_eq!(clip_markdown(with_urls, MAX_BULLET_CHARS), with_urls);
+
+        // Never slice mid-code-span or leave an unclosed backtick.
+        let code_line = "(Bonus: Omarchy's freshly deployed `switchyard-server` on port 8080)";
+        assert_eq!(
+            clip_markdown(code_line, 45),
+            "(Bonus: Omarchy's freshly deployed…"
+        );
+
+        // Never slice mid-link.
+        let link_line = "See [#1659](https://app.fizzy.do/6284043/cards/1659) for details";
+        assert_eq!(clip_markdown(link_line, 7), "See…");
+        assert_eq!(
+            clip_markdown(link_line, 10),
+            "See [#1659](https://app.fizzy.do/6284043/cards/1659)…"
+        );
+
+        // Clipping inside bold closes the delimiter cleanly.
+        let bold_line = "Updated **a very long bold phrase here** and more";
+        assert_eq!(clip_markdown(bold_line, 22), "Updated **a very long**…");
+
+        // Snake-case identifiers are not treated as italic spans.
+        let snake = "Updated brief_card_lines and brief_lines rendering";
+        assert_eq!(clip_markdown(snake, 28), "Updated brief_card_lines and…");
+
+        // Oversized single first token closes inline code cleanly.
+        let huge_code = "`very_long_single_identifier_name`";
+        assert_eq!(clip_markdown(huge_code, 10), "`very_long_`…");
+
+        // Backslash before multi-byte UTF-8 characters inside bold and links does not panic.
+        let escaped_utf8 = "**alpha \\— beta** and [caf\\é](https://example.com/\\é) extra";
+        assert_eq!(
+            clip_markdown(escaped_utf8, 26),
+            "**alpha \\— beta** and [caf\\é](https://example.com/\\é)…"
+        );
     }
 }
