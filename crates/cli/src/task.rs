@@ -15,7 +15,7 @@ use switchyard_core::tasks::{live_tasks, reconcile_tasks};
 
 pub const USAGE: &str = "usage: switchyard task open HOST DIR
        switchyard task launch HOST PATH NAME HARNESS [PROMPT_REF [WORK_ITEM]]
-       switchyard task run [--in-place] PROFILE PATH NAME HARNESS CLONE_URL [AGENT_SESSION new|resume [PROMPT]]
+       switchyard task run [--in-place] [--checkpoint] PROFILE PATH NAME HARNESS CLONE_URL [AGENT_SESSION new|resume [PROMPT]]
        switchyard task list [--live]
        switchyard task act archive|force-archive|resume|link|pin HOST SESSION_ID WINDOW_ID
        switchyard task act snooze HOST SESSION_ID WINDOW_ID UNTIL
@@ -91,37 +91,7 @@ pub fn main(args: &[&str]) -> ExitCode {
             None,
         )
         .map(|(host, session, window)| format!("{host}\t{session}\t{window}"))),
-        ["run", rest @ ..] => {
-            let (in_place, rest) = match rest {
-                ["--in-place", tail @ ..] => (true, tail),
-                other => (false, other),
-            };
-            match rest {
-                [profile, path, name, harness, clone_url] => switchyard_spawn::run(
-                    profile, path, name, harness, clone_url, None, "", in_place,
-                ),
-                [
-                    profile,
-                    path,
-                    name,
-                    harness,
-                    clone_url,
-                    session,
-                    mode @ ("new" | "resume"),
-                    prompt @ ..,
-                ] if prompt.len() <= 1 => switchyard_spawn::run(
-                    profile,
-                    path,
-                    name,
-                    harness,
-                    clone_url,
-                    Some((session, mode)),
-                    prompt.first().copied().unwrap_or(""),
-                    in_place,
-                ),
-                _ => usage_error(),
-            }
-        }
+        ["run", rest @ ..] => run_task(rest),
         ["list"] => out(reconcile_tasks().map(|t| format!("{}\n", serde_json::Value::from(t)))),
         ["list", "--live"] => {
             out(live_tasks().map(|t| format!("{}\n", serde_json::Value::from(t))))
@@ -173,6 +143,50 @@ pub fn main(args: &[&str]) -> ExitCode {
                     .map(|id| format!("{id}\n")),
             )
         }
+        _ => usage_error(),
+    }
+}
+
+fn run_task(mut rest: &[&str]) -> ExitCode {
+    let mut in_place = false;
+    let mut checkpoint = false;
+    loop {
+        match rest {
+            ["--in-place", tail @ ..] => {
+                in_place = true;
+                rest = tail;
+            }
+            ["--checkpoint", tail @ ..] => {
+                checkpoint = true;
+                rest = tail;
+            }
+            _ => break,
+        }
+    }
+    match rest {
+        [profile, path, name, harness, clone_url] => switchyard_spawn::run(
+            profile, path, name, harness, clone_url, None, "", in_place, checkpoint,
+        ),
+        [
+            profile,
+            path,
+            name,
+            harness,
+            clone_url,
+            session,
+            mode @ ("new" | "resume"),
+            prompt @ ..,
+        ] if prompt.len() <= 1 => switchyard_spawn::run(
+            profile,
+            path,
+            name,
+            harness,
+            clone_url,
+            Some((session, mode)),
+            prompt.first().copied().unwrap_or(""),
+            in_place,
+            checkpoint,
+        ),
         _ => usage_error(),
     }
 }

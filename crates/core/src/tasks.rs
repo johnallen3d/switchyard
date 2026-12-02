@@ -314,6 +314,36 @@ fn set_brief_at(
     })
 }
 
+/// Record a non-empty `checkpoint` on `task`'s entry in the registry (matched
+/// by `same_task`), leaving every other record untouched.
+///
+/// # Errors
+///
+/// Fails as `update_tasks` does.
+pub fn set_checkpoint(
+    task: &serde_json::Value,
+    checkpoint: &crate::checkpoint::Checkpoint,
+) -> Result<(), String> {
+    set_checkpoint_at(&tasks_path(), task, checkpoint)
+}
+
+fn set_checkpoint_at(
+    path: &Path,
+    task: &serde_json::Value,
+    checkpoint: &crate::checkpoint::Checkpoint,
+) -> Result<(), String> {
+    if checkpoint.is_empty() {
+        return Ok(());
+    }
+    let val = serde_json::to_value(checkpoint).map_err(|e| e.to_string())?;
+    update_at(path, |tasks| {
+        if let Some(entry) = tasks.iter_mut().find(|t| same_task(t, task)) {
+            entry["checkpoint"] = val;
+        }
+        Ok(())
+    })
+}
+
 /// Whether `task` was spawned in `window`. Matched on the window alone:
 /// Rex window IDs are unique across servers, but a host's label
 /// (`hostname -s`) can change under a task when macOS takes its name from
@@ -1370,13 +1400,14 @@ const INBOX_KEYS: [&str; 2] = ["pinned", "snoozed_until"];
 
 /// Parent linkage fields carried when a task record is replaced (resume,
 /// harness switch, host move) or merged across a concurrent reconcile.
-pub(crate) const PARENT_KEYS: [&str; 6] = [
+pub(crate) const PARENT_KEYS: [&str; 7] = [
     "parent_window",
     "parent_host",
     "parent_session",
     "parent_url",
     "parent_label",
     "notify_parent",
+    "checkpoint_hook",
 ];
 
 /// Copy any recorded parent linkage (`PARENT_KEYS`) from `old` onto `new`.
@@ -1498,6 +1529,7 @@ fn carry_inbox_state(tasks: &mut [serde_json::Value], fresh: &HashMap<String, &s
             };
         }
         carry_brief(obj, newer);
+        carry_checkpoint(obj, newer);
     }
 }
 
@@ -1505,16 +1537,31 @@ fn carry_inbox_state(tasks: &mut [serde_json::Value], fresh: &HashMap<String, &s
 /// `newer` on equal timestamps so concurrent writes in the registry win), for
 /// both open and ended tasks.
 fn carry_brief(obj: &mut serde_json::Map<String, serde_json::Value>, newer: &serde_json::Value) {
-    let Some(nb) = newer.get("brief").filter(|v| !v.is_null()) else {
+    carry_timestamped(obj, newer, "brief", "generated_at");
+}
+
+/// Keep the fresher non-null `checkpoint` between `obj` and `newer` (preferring
+/// `newer` on equal timestamps so concurrent writes in the registry win).
+fn carry_checkpoint(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    newer: &serde_json::Value,
+) {
+    carry_timestamped(obj, newer, "checkpoint", "sent_at");
+}
+
+fn carry_timestamped(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    newer: &serde_json::Value,
+    field: &str,
+    ts_key: &str,
+) {
+    let Some(next) = newer.get(field).filter(|v| !v.is_null()) else {
         return;
     };
-    let cur_ts = obj
-        .get("brief")
-        .and_then(|b| b["generated_at"].as_u64())
-        .unwrap_or(0);
-    let new_ts = nb["generated_at"].as_u64().unwrap_or(0);
-    if obj.get("brief").is_none_or(serde_json::Value::is_null) || new_ts >= cur_ts {
-        obj.insert("brief".into(), nb.clone());
+    let cur_ts = obj.get(field).and_then(|v| v[ts_key].as_u64()).unwrap_or(0);
+    let new_ts = next[ts_key].as_u64().unwrap_or(0);
+    if obj.get(field).is_none_or(serde_json::Value::is_null) || new_ts >= cur_ts {
+        obj.insert(field.into(), next.clone());
     }
 }
 
@@ -2333,6 +2380,55 @@ mod tests {
         stale_open["ended_at"] = serde_json::json!(450);
         save_record_at(&path, &stale_open).unwrap();
         assert_eq!(load_at(&path).unwrap()[0]["brief"]["source"], "settled");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn checkpoint_survives_commit_checked_and_save_record() {
+        use crate::checkpoint::Checkpoint;
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("switchyard-cp-reg-{}-{unique}", std::process::id()));
+        let path = dir.join("spawn-tasks.json");
+        let open = serde_json::json!({
+            "host": "omarchy",
+            "window_id": "w-open",
+            "created_at": 100,
+            "ended_at": null,
+            "checkpoint_hook": true,
+        });
+        save_at(&path, std::slice::from_ref(&open), false).unwrap();
+
+        let cp = Checkpoint {
+            bullets: vec!["Built checkpoint endpoint".into()],
+            mermaid: Some("flowchart LR\n  A --> B".into()),
+            next_checks: vec!["cargo clippy".into()],
+            sent_at: 300,
+            ..Default::default()
+        };
+        set_checkpoint_at(&path, &open, &cp).unwrap();
+        set_checkpoint_at(&path, &open, &Checkpoint::default()).unwrap();
+
+        let mut checked = open.clone();
+        checked.as_object_mut().unwrap().remove("checkpoint_hook");
+        let merged = commit_checked_at(&path, vec![checked], 400).unwrap();
+        assert_eq!(merged[0]["checkpoint_hook"], true);
+        assert_eq!(
+            merged[0]["checkpoint"]["bullets"][0],
+            "Built checkpoint endpoint"
+        );
+        assert_eq!(merged[0]["checkpoint"]["sent_at"], 300);
+
+        let mut stale_open = open;
+        stale_open["ended_at"] = serde_json::json!(450);
+        save_record_at(&path, &stale_open).unwrap();
+        let saved = load_at(&path).unwrap();
+        assert_eq!(saved[0]["checkpoint"]["sent_at"], 300);
+        assert_eq!(saved[0]["checkpoint_hook"], true);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

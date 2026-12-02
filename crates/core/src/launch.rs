@@ -245,6 +245,9 @@ pub struct Placement<'a> {
     /// Who spawned the task, if known: either another agent in a Rex tab
     /// or a non-Rex caller reachable at an HTTP callback URL.
     pub parent: Option<Parent<'a>>,
+    /// Prompt the spawned task to send a 70% pre-verification checkpoint via
+    /// `message_parent` before slow build/test loops.
+    pub checkpoint: bool,
 }
 
 /// Who spawned a task, and whether to tell them when it settles.
@@ -430,7 +433,15 @@ fn launch_with(
     } else {
         (String::new(), branch_and_slug(name).1)
     };
-    let run = task_run_args(&project, name, spec, &agent_session, mode, &prompt);
+    let run = task_run_args(
+        &project,
+        name,
+        spec,
+        &agent_session,
+        mode,
+        &prompt,
+        placement.checkpoint,
+    );
     let (session, window_id) = open_tab(host, existing, &project.name, &slug, &cwd, &run)?;
     // The tab holds the prompt now.
     if let Some(r) = prompt_ref {
@@ -471,10 +482,14 @@ fn task_run_args<'a>(
     agent_session: &'a str,
     mode: &'a str,
     prompt: &'a str,
+    checkpoint: bool,
 ) -> Vec<&'a str> {
     let mut run = vec!["switchyard", "task", "run"];
     if !project.worktree {
         run.push("--in-place");
+    }
+    if checkpoint {
+        run.push("--checkpoint");
     }
     run.extend([
         project.profile.as_str(),
@@ -536,6 +551,9 @@ fn task_record(
     });
     if !project.worktree {
         task["in_place"] = true.into();
+    }
+    if placement.checkpoint {
+        task["checkpoint_hook"] = true.into();
     }
     match placement.parent {
         Some(Parent::Rex {
@@ -990,12 +1008,14 @@ mod tests {
                 window: "w0",
                 notify: false,
             }),
+            checkpoint: false,
         });
         assert_eq!(rex["parent_host"], "mac");
         assert_eq!(rex["parent_session"], "s0");
         assert_eq!(rex["parent_window"], "w0");
         assert_eq!(rex["notify_parent"], false);
         assert!(rex.get("parent_url").is_none());
+        assert!(rex.get("checkpoint_hook").is_none());
 
         let cb = mk(Placement {
             parent: Some(Parent::Callback {
@@ -1003,9 +1023,11 @@ mod tests {
                 label: Some("Marvin #42"),
                 notify: true,
             }),
+            checkpoint: true,
         });
         assert_eq!(cb["parent_url"], "http://127.0.0.1:8080/cb");
         assert_eq!(cb["parent_label"], "Marvin #42");
+        assert_eq!(cb["checkpoint_hook"], true);
         assert!(cb.get("parent_window").is_none());
         assert!(cb.get("parent_host").is_none());
         assert!(cb.get("parent_session").is_none());
@@ -1017,11 +1039,13 @@ mod tests {
                 label: None,
                 notify: false,
             }),
+            checkpoint: false,
         });
         assert_eq!(cb_quiet["parent_url"], "http://127.0.0.1:8080/cb");
         assert_eq!(cb_quiet["notify_parent"], false);
         assert!(cb_quiet.get("parent_label").is_none());
         assert!(cb_quiet.get("parent_window").is_none());
+        assert!(cb_quiet.get("checkpoint_hook").is_none());
     }
 
     #[test]
@@ -1035,7 +1059,7 @@ mod tests {
             tracker: String::new(),
             worktree: false,
         };
-        let args = task_run_args(&notes, "chat-1", "agy", "", "new", "hello");
+        let args = task_run_args(&notes, "chat-1", "agy", "", "new", "hello", false);
         assert_eq!(
             args,
             [
@@ -1043,6 +1067,25 @@ mod tests {
                 "task",
                 "run",
                 "--in-place",
+                "personal",
+                "~/notes",
+                "chat-1",
+                "agy",
+                "",
+                "",
+                "new",
+                "hello",
+            ]
+        );
+        let cp_args = task_run_args(&notes, "chat-1", "agy", "", "new", "hello", true);
+        assert_eq!(
+            cp_args,
+            [
+                "switchyard",
+                "task",
+                "run",
+                "--in-place",
+                "--checkpoint",
                 "personal",
                 "~/notes",
                 "chat-1",

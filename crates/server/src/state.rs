@@ -342,15 +342,26 @@ impl State {
     /// pickers and MCP callers see it immediately without waiting for the
     /// next registry poll.
     pub fn set_brief(&mut self, task: &Value, brief: Value) -> bool {
+        self.set_task_field(task, "brief", brief)
+    }
+
+    /// Record a newly sent 70% pre-verification `checkpoint` on a task in
+    /// memory so connected pickers and MCP callers see it immediately without
+    /// waiting for the next registry poll.
+    pub fn set_checkpoint(&mut self, task: &Value, checkpoint: Value) -> bool {
+        self.set_task_field(task, "checkpoint", checkpoint)
+    }
+
+    fn set_task_field(&mut self, task: &Value, key: &str, value: Value) -> bool {
         let Some(list) = self.tasks.list.as_mut() else {
             return false;
         };
         if let Some(entry) = list
             .iter_mut()
             .find(|t| switchyard_core::tasks::same_task(t, task))
-            && entry.get("brief") != Some(&brief)
+            && entry.get(key) != Some(&value)
         {
-            entry["brief"] = brief;
+            entry[key] = value;
             return true;
         }
         false

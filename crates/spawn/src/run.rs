@@ -5,6 +5,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use switchyard_core::checkpoint::CHECKPOINT_PROMPT;
 use switchyard_core::naming::{branch_and_slug, split_harness};
 use switchyard_core::rex::home;
 use switchyard_core::sessions::{new_session_id, session_exists_here, work_env};
@@ -182,6 +183,16 @@ fn in_place_note(dir: &Path) -> String {
     format!("You are running as a Switchyard task in {}.", dir.display())
 }
 
+/// Append the 70% pre-verification checkpoint prompt when checkpointing is
+/// enabled for a parented task.
+fn with_checkpoint_note(note: String, checkpoint: bool) -> String {
+    if checkpoint {
+        format!("{note}\n\n{CHECKPOINT_PROMPT}")
+    } else {
+        note
+    }
+}
+
 /// Mark the repository, and a worktree outside it, trusted in the Claude
 /// profile's config (see `trust`), so the agent doesn't stop on Claude's
 /// trust dialog. `env` is the profile's own environment, if any. A failure
@@ -207,7 +218,11 @@ fn trust_folders(env: &[(String, String)], repo: &Path, worktree: &Path) {
 /// ("resume"); None when the command gave none. A new session
 /// starts on `prompt` when there is one. `harness` is `HARNESS` or
 /// `HARNESS:MODEL` (see `split_harness`). When `in_place` is true, skips all
-/// Git/Worktrunk setup and runs directly in `path`.
+/// Git/Worktrunk setup and runs directly in `path`. When `checkpoint` is true,
+/// sets `SWITCHYARD_CHECKPOINT=1` and appends the 70% pre-verification
+/// checkpoint instruction to the task note.
+// Direct argv forwarding from `switchyard task run`; a wrapper struct would
+// only duplicate the CLI fields at a single call site.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     profile: &str,
@@ -218,6 +233,7 @@ pub fn run(
     session: Option<(&str, &str)>,
     prompt: &str,
     in_place: bool,
+    checkpoint: bool,
 ) -> ! {
     let prepared = if in_place {
         prepare_in_place(path)
@@ -259,9 +275,12 @@ pub fn run(
             if !in_place {
                 agent.env("SWITCHYARD_TASK_BRANCH", &branch);
             }
+            if checkpoint {
+                agent.env("SWITCHYARD_CHECKPOINT", "1");
+            }
             if harness == "agy" {
                 agy_args(
-                    &mut agent, profile, &worktree, &branch, in_place, session, prompt,
+                    &mut agent, profile, &worktree, &branch, in_place, checkpoint, session, prompt,
                 );
                 let e = agent.current_dir(&worktree).exec();
                 eprintln!("\x1b[31m{harness}: {e}\x1b[0m");
@@ -274,11 +293,14 @@ pub fn run(
                 trust_folders(&env, &expand(path), &worktree);
             }
             // On resume too: an older session never had the note.
-            let note = if in_place {
-                in_place_note(&worktree)
-            } else {
-                task_note(&worktree, &branch)
-            };
+            let note = with_checkpoint_note(
+                if in_place {
+                    in_place_note(&worktree)
+                } else {
+                    task_note(&worktree, &branch)
+                },
+                checkpoint,
+            );
             agent.arg("--append-system-prompt").arg(note);
             let mut resuming = false;
             if let Some((id, mode)) = session {
@@ -350,12 +372,15 @@ fn session_here(
 /// It picks its own conversation IDs (`--conversation` resumes one), so a
 /// new task starts without one and the registry learns it later (see
 /// `sessions::newest_session_here`).
+// Private helper mirroring `run`'s already-unpacked parameters for agy.
+#[allow(clippy::too_many_arguments)]
 fn agy_args(
     agent: &mut Command,
     profile: &str,
     worktree: &Path,
     branch: &str,
     in_place: bool,
+    checkpoint: bool,
     session: Option<(&str, &str)>,
     prompt: &str,
 ) {
@@ -378,6 +403,7 @@ fn agy_args(
                 worktree,
                 branch,
                 in_place,
+                checkpoint,
                 &rex("REX_SESSION"),
                 &rex("REX_BLOCK"),
             );
@@ -392,20 +418,29 @@ fn agy_args(
 /// session and block known, it tells the agent to pass them to Switchyard's
 /// tools itself, so `message_parent` finds its task and `spawn_task` nests
 /// children under it.
-fn agy_note(worktree: &Path, branch: &str, in_place: bool, session: &str, block: &str) -> String {
-    let note = if in_place {
+fn agy_note(
+    worktree: &Path,
+    branch: &str,
+    in_place: bool,
+    checkpoint: bool,
+    session: &str,
+    block: &str,
+) -> String {
+    let base = if in_place {
         in_place_note(worktree)
     } else {
         task_note(worktree, branch)
     };
-    if session.is_empty() || block.is_empty() {
-        return note;
-    }
-    format!(
-        "{note} Your Rex session is {session} and your Rex block is {block}. Your MCP client \
-         doesn't send them to Switchyard, so pass them yourself: as session and block to \
-         message_parent, and as parent_session and parent_block to spawn_task."
-    )
+    let with_rex = if session.is_empty() || block.is_empty() {
+        base
+    } else {
+        format!(
+            "{base} Your Rex session is {session} and your Rex block is {block}. Your MCP client \
+             doesn't send them to Switchyard, so pass them yourself: as session and block to \
+             message_parent, and as parent_session and parent_block to spawn_task."
+        )
+    };
+    with_checkpoint_note(with_rex, checkpoint)
 }
 
 /// Keep a shell in `dir` so a failure stays readable; never returns.
@@ -423,13 +458,18 @@ mod tests {
     #[test]
     fn agy_note_adds_the_rex_location_when_known() {
         let wt = Path::new("/r/.worktrees/x");
-        let note = agy_note(wt, "fix/x", false, "session:s", "block:b");
+        let note = agy_note(wt, "fix/x", false, false, "session:s", "block:b");
         assert!(note.starts_with(&task_note(wt, "fix/x")));
         assert!(note.contains("Rex session is session:s and your Rex block is block:b"));
+        assert!(!note.contains(CHECKPOINT_PROMPT));
         assert_eq!(
-            agy_note(wt, "fix/x", false, "", "block:b"),
+            agy_note(wt, "fix/x", false, false, "", "block:b"),
             task_note(wt, "fix/x")
         );
+
+        let with_cp = agy_note(wt, "fix/x", false, true, "session:s", "block:b");
+        assert!(with_cp.contains("Rex session is session:s and your Rex block is block:b"));
+        assert!(with_cp.ends_with(CHECKPOINT_PROMPT));
     }
 
     #[test]
@@ -437,6 +477,12 @@ mod tests {
         let note = task_note(Path::new("/r/.worktrees/x"), "fix/x");
         assert!(note.contains("worktree is /r/.worktrees/x, on branch fix/x"));
         assert!(note.contains("Do not create another worktree or branch"));
+        let with_cp = with_checkpoint_note(note.clone(), true);
+        assert!(with_cp.starts_with(&note));
+        assert!(with_cp.contains("Pre-verification checkpoint:"));
+        assert!(with_cp.contains("~70% done"));
+        assert!(with_cp.contains("message_parent"));
+        assert_eq!(with_checkpoint_note(note.clone(), false), note);
     }
 
     #[test]
@@ -462,7 +508,7 @@ mod tests {
         assert!(!note.contains("branch"));
         assert!(!note.contains("git"));
 
-        let agy = agy_note(notes, "", true, "session:s", "block:b");
+        let agy = agy_note(notes, "", true, false, "session:s", "block:b");
         assert!(agy.starts_with(&note));
         assert!(agy.contains("message_parent"));
         assert!(!agy.contains("worktree"));

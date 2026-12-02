@@ -46,13 +46,16 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use switchyard_core::atuin::{self, Store};
 use switchyard_core::brief::ExecutiveBrief;
+use switchyard_core::checkpoint::Checkpoint;
 use switchyard_core::hosts::{Project, catalog};
 use switchyard_core::launch::{Parent, Placement, launch_text};
 use switchyard_core::naming::{
     HARNESSES, default_harness, harness_spec, models, name_char, split_harness,
 };
 use switchyard_core::rex::{local_label, now};
-use switchyard_core::tasks::{in_window, live_tasks, load_tasks, set_brief, set_handoff};
+use switchyard_core::tasks::{
+    in_window, live_tasks, load_tasks, set_brief, set_checkpoint, set_handoff,
+};
 use switchyard_core::{actions, changes, transcript};
 
 use crate::api;
@@ -90,7 +93,7 @@ resume_task reopens an archived task (by PROJECT/NAME or by session_id + store).
 search_threads searches past agent transcripts in Atuin Threads (keeping personal and work stores separate) and maps hits back to Switchyard tasks; \
 read_thread reads a specific Atuin thread's normalized transcript (requiring an explicit store). \
 A task spawned with your parent_block or parent_url tells you when its agent stops working (typed into your Rex tab, or POSTed as JSON to parent_url), so wait for that rather than polling; \
-a spawned agent can write to its spawner with message_parent.";
+a spawned agent can write to its spawner with message_parent (including a 70% pre-verification checkpoint via kind=\"checkpoint\" before slow build/test loops).";
 
 #[derive(Clone)]
 pub struct Endpoint {
@@ -513,6 +516,7 @@ fn tools() -> Value {
                     "parent_url": { "type": "string", "description": "Optional HTTP callback URL (http:// to loopback or tailnet only) for non-Rex callers to receive settle notices and message_parent JSON POSTs. Cannot be combined with an explicit parent_block; overrides X-Parent-Url and ignores Rex headers." },
                     "parent_label": { "type": "string", "description": "Optional human-readable label for a callback parent (e.g. \"marvin\" or \"Marvin #42\"), exposed in list_tasks/read_task summaries. Overrides X-Parent-Label." },
                     "notify_parent": { "type": "boolean", "default": true, "description": "With parent_block or parent_url known, notify the parent each time the task's agent stops working (idle, done, or waiting on a prompt), with its last message, so you needn't poll it or set a timer." },
+                    "checkpoint": { "type": "boolean", "description": "Prompt the spawned agent to send a 70% pre-verification checkpoint via message_parent (up to 4 bullets + screenshot or Mermaid diagram) before heavy verification like cargo clippy/test or nix flake check. Defaults to true for worktree projects spawned with a notifiable parent; false otherwise." },
                 },
                 "required": ["project", "prompt"],
             },
@@ -542,26 +546,62 @@ fn tools() -> Value {
                 "required": ["task", "text"],
             },
         },
-        {
-            "name": "message_parent",
-            "description": "From a spawned task: send text to its spawner (typed into a Rex parent's tab as \
-    message_task does, or POSTed as JSON to its parent_url callback) to report progress or ask it \
-    something without ending your turn. Refused while a Rex parent waits on a prompt.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "text": { "type": "string" },
-                    "session": { "type": "string", "description": "Your own Rex session: the REX_SESSION environment variable." },
-                    "block": { "type": "string", "description": "Your own Rex pane: the REX_BLOCK environment variable." },
-                },
-                "required": ["text"],
-            },
-        },
+        message_parent_tool(),
         stop_task_tool(&task),
         search_threads_tool(),
         read_thread_tool(),
         resume_task_tool(),
     ])
+}
+
+fn message_parent_tool() -> Value {
+    let string_list = json!({ "type": "array", "items": { "type": "string" } });
+    json!({
+        "name": "message_parent",
+        "description": "From a spawned task: send text or a 70% pre-verification checkpoint to its spawner \
+    (typed into a Rex parent's tab as message_task does, or POSTed as JSON to its parent_url callback) \
+    to report progress or ask it something without ending your turn. For a 70% pre-verification \
+    checkpoint before slow build/test loops, pass kind=\"checkpoint\" and/or a structured checkpoint \
+    object (up to 4 bullets + screenshot or Mermaid diagram + next_checks). Refused while a Rex parent \
+    waits on a prompt.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "description": "Message text to send to the parent (required unless a non-empty checkpoint object is provided).",
+                },
+                "kind": {
+                    "type": "string",
+                    "enum": ["message", "checkpoint"],
+                    "default": "message",
+                    "description": "Message kind: \"message\" (default) or \"checkpoint\" for a 70% pre-verification checkpoint (implied when checkpoint is provided).",
+                },
+                "checkpoint": {
+                    "type": "object",
+                    "description": "Optional structured 70% pre-verification checkpoint payload; formatted cleanly for Rex tabs and callback parents (e.g. Marvin) and recorded on the task.",
+                    "properties": {
+                        "bullets": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Up to 4 concise bullets on what routes, UI, or architecture were built and why.",
+                        },
+                        "screenshot": {
+                            "type": "string",
+                            "description": "Optional screenshot URL or host path (e.g. from voxl or CDP).",
+                        },
+                        "mermaid": {
+                            "type": "string",
+                            "description": "Optional Mermaid diagram source for architecture or flow.",
+                        },
+                        "next_checks": string_list,
+                    },
+                },
+                "session": { "type": "string", "description": "Your own Rex session: the REX_SESSION environment variable." },
+                "block": { "type": "string", "description": "Your own Rex pane: the REX_BLOCK environment variable." },
+            },
+        },
+    })
 }
 
 fn stop_task_tool(task: &Value) -> Value {
@@ -1223,10 +1263,46 @@ fn stop_task_with(
     })
 }
 
-/// Send text to the agent that spawned the caller's task, found from the
-/// caller's block.
+#[derive(Debug, PartialEq, Eq)]
+enum ParentMessage {
+    Plain(String),
+    Checkpoint(Checkpoint),
+}
+
+fn parse_parent_message(args: &Value, sent_at: u64) -> Result<ParentMessage, String> {
+    let kind = opt_arg(args, "kind");
+    if let Some(k) = kind
+        && !matches!(k, "message" | "checkpoint")
+    {
+        return Err(format!("invalid kind {k}: expected message or checkpoint"));
+    }
+    let explicit_cp = match args.get("checkpoint").filter(|v| !v.is_null()) {
+        None => None,
+        Some(raw) if !raw.is_object() => return Err("checkpoint must be an object".into()),
+        Some(raw) => Some(
+            serde_json::from_value::<Checkpoint>(raw.clone())
+                .map(Checkpoint::cleaned)
+                .map_err(|e| format!("invalid checkpoint: {e}"))?,
+        ),
+    };
+    let is_checkpoint = kind == Some("checkpoint") || explicit_cp.is_some();
+    if is_checkpoint {
+        let cp = Checkpoint::from_parts(explicit_cp, opt_arg(args, "text"), sent_at);
+        if cp.is_empty() {
+            return Err(
+                "checkpoint requires bullets, screenshot, mermaid, next_checks, or text".into(),
+            );
+        }
+        Ok(ParentMessage::Checkpoint(cp))
+    } else {
+        Ok(ParentMessage::Plain(str_arg(args, "text")?.to_string()))
+    }
+}
+
+/// Send text or a 70% pre-verification checkpoint to the agent that spawned
+/// the caller's task, found from the caller's block.
 fn message_parent(args: &Value, caller: &Caller, endpoint: &Endpoint) -> Result<Value, String> {
-    let text = str_arg(args, "text")?;
+    let msg = parse_parent_message(args, now())?;
     let pick = |key: &str, header: &Option<String>| {
         args[key]
             .as_str()
@@ -1242,7 +1318,41 @@ fn message_parent(args: &Value, caller: &Caller, endpoint: &Endpoint) -> Result<
         .into_iter()
         .find(|t| t["ended_at"].is_null() && in_window(t, &tab.window))
         .ok_or("your tab isn't an open Switchyard task")?;
-    notices::send(&task, text).map(|msg| json!({ "message": msg }))
+    message_parent_with(
+        &task,
+        msg,
+        notices::send,
+        notices::send_checkpoint,
+        |t, cp| {
+            if let Err(e) = set_checkpoint(t, cp) {
+                crate::log(&format!("message_parent: checkpoint save failed: {e}"));
+            }
+            if let Ok(val) = serde_json::to_value(cp) {
+                endpoint.shared.update(|s| s.set_checkpoint(t, val));
+            }
+        },
+    )
+}
+
+fn message_parent_with(
+    task: &Value,
+    message: ParentMessage,
+    send_plain: impl FnOnce(&Value, &str) -> Result<String, String>,
+    send_checkpoint: impl FnOnce(&Value, &Checkpoint) -> Result<String, String>,
+    record_checkpoint: impl FnOnce(&Value, &Checkpoint),
+) -> Result<Value, String> {
+    match message {
+        ParentMessage::Plain(text) => send_plain(task, &text).map(|msg| json!({ "message": msg })),
+        ParentMessage::Checkpoint(cp) => {
+            let msg = send_checkpoint(task, &cp)?;
+            record_checkpoint(task, &cp);
+            let mut out = json!({ "message": msg, "kind": "checkpoint" });
+            if let Ok(val) = serde_json::to_value(&cp) {
+                out["checkpoint"] = val;
+            }
+            Ok(out)
+        }
+    }
 }
 
 fn tab(task: &Value) -> (&str, &str, &str) {
@@ -1300,6 +1410,7 @@ fn summary(task: &Value, open: &[Value]) -> Value {
         "created_at",
         "parent_label",
         "links",
+        "checkpoint",
         "brief",
     ] {
         if let Some(v) = task.get(key).filter(|v| !v.is_null()) {
@@ -1567,6 +1678,25 @@ fn spawn_name(args: &Value) -> String {
     opt_arg(args, "name").map(normalise).unwrap_or_default()
 }
 
+fn resolve_spawn_checkpoint(
+    args: &Value,
+    has_parent: bool,
+    notify: bool,
+    worktree: bool,
+) -> Result<bool, String> {
+    let explicit = match args.get("checkpoint") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_bool()
+                .ok_or_else(|| "checkpoint must be a boolean".to_string())?,
+        ),
+    };
+    if explicit == Some(true) && !has_parent {
+        return Err("checkpoint requires parent_block or parent_url".into());
+    }
+    Ok(explicit.unwrap_or(has_parent && notify && worktree))
+}
+
 fn spawn(args: &Value, caller: &Caller, endpoint: &Endpoint) -> Result<Value, String> {
     let project = str_arg(args, "project")?;
     // As the picker takes typed names: `MCP smoke test` is `mcp-smoke-test`.
@@ -1580,6 +1710,10 @@ fn spawn(args: &Value, caller: &Caller, endpoint: &Endpoint) -> Result<Value, St
     if let SpawnParent::Callback { url, .. } = spawn_parent {
         notices::validate_callback_url(url)?;
     }
+    let notify = args["notify_parent"].as_bool().unwrap_or(true);
+    let has_spawn_parent = !matches!(spawn_parent, SpawnParent::None);
+    // Validate explicit checkpoint argument before touching the catalog.
+    let _ = resolve_spawn_checkpoint(args, has_spawn_parent, notify, true)?;
     // Catalog projects only: a folder outside it would need its host's
     // checkout, which a remote caller can't see.
     let projects = catalog()?;
@@ -1593,7 +1727,6 @@ fn spawn(args: &Value, caller: &Caller, endpoint: &Endpoint) -> Result<Value, St
         &default_harness(&found.profile),
     );
     let harness = harness.as_str();
-    let notify = args["notify_parent"].as_bool().unwrap_or(true);
     let parent_tab;
     let parent = match spawn_parent {
         SpawnParent::None => None,
@@ -1610,6 +1743,11 @@ fn spawn(args: &Value, caller: &Caller, endpoint: &Endpoint) -> Result<Value, St
         }
         SpawnParent::Callback { url, label } => Some(Parent::Callback { url, label, notify }),
     };
+    let checkpoint = if parent.is_some() {
+        resolve_spawn_checkpoint(args, true, notify, found.worktree)?
+    } else {
+        false
+    };
     let (host, session, window) = launch_text(
         host,
         &found.path,
@@ -1617,7 +1755,7 @@ fn spawn(args: &Value, caller: &Caller, endpoint: &Endpoint) -> Result<Value, St
         harness,
         prompt,
         opt_arg(args, "work_item"),
-        Placement { parent },
+        Placement { parent, checkpoint },
     )?;
     let _ = endpoint.asks.refresh.send("mcp");
     // The registry has it now: name it as list_tasks will.
@@ -2242,8 +2380,24 @@ mod tests {
         assert!(spawn["inputSchema"]["properties"]["parent_url"].is_object());
         assert!(spawn["inputSchema"]["properties"]["parent_label"].is_object());
         assert_eq!(
+            spawn["inputSchema"]["properties"]["checkpoint"]["type"],
+            "boolean"
+        );
+        assert_eq!(
             spawn["inputSchema"]["required"],
             json!(["project", "prompt"])
+        );
+        let msg_parent = tools
+            .iter()
+            .find(|t| t["name"] == "message_parent")
+            .unwrap();
+        assert_eq!(
+            msg_parent["inputSchema"]["properties"]["kind"]["enum"],
+            json!(["message", "checkpoint"])
+        );
+        assert_eq!(
+            msg_parent["inputSchema"]["properties"]["checkpoint"]["type"],
+            "object"
         );
         let stop = tools.iter().find(|t| t["name"] == "stop_task").unwrap();
         assert_eq!(stop["inputSchema"]["required"], json!(["task"]));
@@ -2941,5 +3095,138 @@ mod tests {
         );
         assert!(parse_brief_arg(&json!({ "brief": "bad" })).is_err());
         assert!(parse_brief_arg(&json!({ "brief": { "files_touched": [123] } })).is_err());
+    }
+
+    #[test]
+    fn resolve_spawn_checkpoint_defaults_and_validates() {
+        let empty = json!({});
+        // Default on for worktree projects with a notifiable parent.
+        assert!(resolve_spawn_checkpoint(&empty, true, true, true).unwrap());
+        // Default off for in-place, quiet, or parentless spawns.
+        assert!(!resolve_spawn_checkpoint(&empty, true, true, false).unwrap());
+        assert!(!resolve_spawn_checkpoint(&empty, true, false, true).unwrap());
+        assert!(!resolve_spawn_checkpoint(&empty, false, true, true).unwrap());
+        // Explicit overrides work when valid.
+        assert!(
+            !resolve_spawn_checkpoint(&json!({ "checkpoint": false }), true, true, true).unwrap()
+        );
+        assert!(
+            resolve_spawn_checkpoint(&json!({ "checkpoint": true }), true, false, false).unwrap()
+        );
+        // Explicit checkpoint: true without a parent or non-bool fails.
+        assert!(
+            resolve_spawn_checkpoint(&json!({ "checkpoint": true }), false, true, true)
+                .unwrap_err()
+                .contains("parent_block or parent_url")
+        );
+        assert!(
+            resolve_spawn_checkpoint(&json!({ "checkpoint": "yes" }), true, true, true)
+                .unwrap_err()
+                .contains("boolean")
+        );
+    }
+
+    #[test]
+    fn message_parent_supports_plain_and_structured_checkpoints() {
+        let task = json!({
+            "project": "switchyard",
+            "name": "checkpoint-hook",
+            "host": "omarchy",
+            "session_id": "s1",
+            "window_id": "w1",
+            "parent_url": "http://127.0.0.1:8080/cb",
+        });
+
+        // Plain message stays unchanged and never calls record_checkpoint.
+        let plain = parse_parent_message(&json!({ "text": "quick update" }), 100).unwrap();
+        let mut recorded = false;
+        let out = message_parent_with(
+            &task,
+            plain,
+            |_, text| {
+                assert_eq!(text, "quick update");
+                Ok("delivered to parent callback".into())
+            },
+            |_, _| unreachable!(),
+            |_, _| recorded = true,
+        )
+        .unwrap();
+        assert_eq!(out, json!({ "message": "delivered to parent callback" }));
+        assert!(!recorded);
+
+        // Structured checkpoint delivers, records, and echoes checkpoint payload.
+        let cp_msg = parse_parent_message(
+            &json!({
+                "kind": "checkpoint",
+                "checkpoint": {
+                    "bullets": ["Added checkpoint schema", "Wired --checkpoint flag"],
+                    "mermaid": "flowchart LR\n  A --> B",
+                    "next_checks": ["cargo clippy", "nix flake check"],
+                }
+            }),
+            555,
+        )
+        .unwrap();
+        let mut saved: Option<Checkpoint> = None;
+        let out = message_parent_with(
+            &task,
+            cp_msg,
+            |_, _| unreachable!(),
+            |_, cp| {
+                assert_eq!(cp.sent_at, 555);
+                assert_eq!(cp.bullets.len(), 2);
+                Ok("delivered checkpoint to parent callback".into())
+            },
+            |_, cp| saved = Some(cp.clone()),
+        )
+        .unwrap();
+        assert_eq!(out["kind"], "checkpoint");
+        assert_eq!(out["checkpoint"]["sent_at"], 555);
+        assert_eq!(
+            saved.as_ref().unwrap().bullets[0],
+            "Added checkpoint schema"
+        );
+
+        // Implied kind when checkpoint object is passed without explicit kind.
+        assert!(matches!(
+            parse_parent_message(&json!({ "checkpoint": { "bullets": ["Built UI"] } }), 600)
+                .unwrap(),
+            ParentMessage::Checkpoint(_)
+        ));
+        // Freeform kind: "checkpoint" with text only.
+        assert!(matches!(
+            parse_parent_message(&json!({ "kind": "checkpoint", "text": "- Built UI" }), 601)
+                .unwrap(),
+            ParentMessage::Checkpoint(_)
+        ));
+
+        // Delivery failure does not record checkpoint.
+        let mut failed_recorded = false;
+        let cp_fail =
+            parse_parent_message(&json!({ "checkpoint": { "bullets": ["Built UI"] } }), 700)
+                .unwrap();
+        assert_eq!(
+            message_parent_with(
+                &task,
+                cp_fail,
+                |_, _| unreachable!(),
+                |_, _| Err("callback down".into()),
+                |_, _| failed_recorded = true,
+            )
+            .unwrap_err(),
+            "callback down"
+        );
+        assert!(!failed_recorded);
+
+        // Validation errors.
+        assert!(parse_parent_message(&json!({ "kind": "bogus", "text": "x" }), 1).is_err());
+        assert!(parse_parent_message(&json!({ "checkpoint": "nope" }), 1).is_err());
+        assert!(parse_parent_message(&json!({ "kind": "checkpoint" }), 1).is_err());
+        assert!(parse_parent_message(&json!({}), 1).is_err());
+
+        // Task summary exposes recorded checkpoint.
+        let mut with_cp = task;
+        with_cp["checkpoint"] = json!({ "bullets": ["Built UI"], "sent_at": 555 });
+        assert_eq!(summary(&with_cp, &[])["checkpoint"]["sent_at"], 555);
     }
 }

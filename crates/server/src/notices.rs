@@ -36,6 +36,7 @@ use serde_json::{Value, json};
 use switchyard_core::actions;
 use switchyard_core::brief::{self, ExecutiveBrief};
 use switchyard_core::changes;
+use switchyard_core::checkpoint::Checkpoint;
 use switchyard_core::rex;
 use switchyard_core::tasks::{self, TabStatus};
 use switchyard_core::transcript;
@@ -487,6 +488,27 @@ fn message_payload(task: &Value, message: &str, summary: &str) -> Value {
     })
 }
 
+fn checkpoint_payload(task: &Value, checkpoint: &Checkpoint, body: &str, summary: &str) -> Value {
+    // Keep `event: "message"` so existing callback consumers (such as Marvin)
+    // accept and render checkpoints without protocol breakage, while tagging
+    // `kind: "checkpoint"` and attaching structured `checkpoint` metadata.
+    let mut payload = message_payload(task, body, summary);
+    payload["kind"] = "checkpoint".into();
+    if let Ok(val) = serde_json::to_value(checkpoint) {
+        payload["checkpoint"] = val;
+    }
+    payload
+}
+
+fn checkpoint_summary(task: &Value, body: &str) -> String {
+    format!(
+        "[switchyard] 70% checkpoint from your child task {} (before verification):\n\
+         {body}\n\
+         Use message_task to course-correct before verification finishes.",
+        label(task)
+    )
+}
+
 fn deliver_settled(
     job: &Job,
     settled: &SettledNotice,
@@ -519,6 +541,57 @@ pub fn send(task: &Value, message: &str) -> Result<String, String> {
     send_with_retry_delay(task, message, SYNC_REFUSED_RETRY_DELAY)
 }
 
+/// Send a 70% pre-verification `checkpoint` from a child `task` to the agent
+/// or callback URL that spawned it.
+///
+/// # Errors
+///
+/// Fails as `send` does when the task has no parent on record or delivery
+/// fails.
+pub fn send_checkpoint(task: &Value, checkpoint: &Checkpoint) -> Result<String, String> {
+    send_checkpoint_with_retry_delay(task, checkpoint, SYNC_REFUSED_RETRY_DELAY)
+}
+
+fn send_checkpoint_with_retry_delay(
+    task: &Value,
+    checkpoint: &Checkpoint,
+    refused_retry_delay: Duration,
+) -> Result<String, String> {
+    let body = checkpoint.format_markdown(task["host"].as_str());
+    let summary = checkpoint_summary(task, &body);
+    match parent_target(task) {
+        Some(ParentTarget::Rex {
+            host,
+            session,
+            window,
+        }) => actions::message(host, session, window, &summary),
+        Some(ParentTarget::Callback { url }) => {
+            let payload = checkpoint_payload(task, checkpoint, &body, &summary);
+            post_sync(url, &payload, refused_retry_delay)?;
+            Ok(format!("delivered checkpoint to {}", callback_dest(task)))
+        }
+        None => Err(no_parent_error(task)),
+    }
+}
+
+fn callback_dest(task: &Value) -> String {
+    task["parent_label"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || "parent callback".to_string(),
+            |l| format!("parent callback ({l})"),
+        )
+}
+
+fn no_parent_error(task: &Value) -> String {
+    format!(
+        "{} has no parent agent or callback on record \
+         (it wasn't spawned through spawn_task with parent_block or parent_url)",
+        label(task)
+    )
+}
+
 fn send_with_retry_delay(
     task: &Value,
     message: &str,
@@ -537,20 +610,9 @@ fn send_with_retry_delay(
         Some(ParentTarget::Callback { url }) => {
             let payload = message_payload(task, message, &summary);
             post_sync(url, &payload, refused_retry_delay)?;
-            let dest = task["parent_label"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map_or_else(
-                    || "parent callback".to_string(),
-                    |l| format!("parent callback ({l})"),
-                );
-            Ok(format!("delivered to {dest}"))
+            Ok(format!("delivered to {}", callback_dest(task)))
         }
-        None => Err(format!(
-            "{} has no parent agent or callback on record \
-             (it wasn't spawned through spawn_task with parent_block or parent_url)",
-            label(task)
-        )),
+        None => Err(no_parent_error(task)),
     }
 }
 
@@ -1289,5 +1351,51 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("can't reach parent callback"), "{err}");
+    }
+
+    #[test]
+    fn delivers_checkpoint_over_loopback_http_with_message_event_compatibility() {
+        let server = spawn_mock_server(vec![(200, "ok")]);
+        let cp = Checkpoint {
+            bullets: vec![
+                "Added checkpoint prompt hook on task run".into(),
+                "Extended message_parent with structured checkpoint payload".into(),
+            ],
+            screenshot: Some("https://omarchy.taila14c2.ts.net/voxl/shot.png".into()),
+            mermaid: Some("flowchart LR\n  Code --> Checkpoint --> Test".into()),
+            next_checks: vec!["cargo clippy".into(), "nix flake check".into()],
+            note: None,
+            sent_at: 777,
+        };
+        let out = send_checkpoint_with_retry_delay(
+            &callback_child(&server.url),
+            &cp,
+            Duration::from_millis(5),
+        )
+        .unwrap();
+        assert_eq!(out, "delivered checkpoint to parent callback (marvin)");
+
+        server.handle.join().unwrap();
+        let reqs = server.received.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        let body = &reqs[0].body;
+        assert_eq!(body["event"], "message");
+        assert_eq!(body["kind"], "checkpoint");
+        assert_eq!(body["task"], "p/n");
+        assert_eq!(body["host"], "omarchy");
+        let msg = body["message"].as_str().unwrap();
+        assert!(msg.contains("**70% Pre-Verification Checkpoint**"));
+        assert!(msg.contains("- Added checkpoint prompt hook on task run"));
+        assert!(msg.contains("Screenshot: https://omarchy.taila14c2.ts.net/voxl/shot.png"));
+        assert!(msg.contains("```mermaid\nflowchart LR\n  Code --> Checkpoint --> Test\n```"));
+        assert!(msg.contains("Next verification: `cargo clippy`, `nix flake check`"));
+        assert!(
+            body["summary"]
+                .as_str()
+                .unwrap()
+                .contains("70% checkpoint from your child task p/n")
+        );
+        assert_eq!(body["checkpoint"]["sent_at"], 777);
+        assert_eq!(body["checkpoint"]["bullets"].as_array().unwrap().len(), 2);
     }
 }

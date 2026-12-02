@@ -10,6 +10,7 @@ pub mod autoname;
 pub mod brief;
 pub mod cards;
 pub mod changes;
+pub mod checkpoint;
 pub mod commands;
 pub mod config;
 pub mod deploy_layers;

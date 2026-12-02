@@ -188,12 +188,19 @@ on a prompt), it either types a short notice into a Rex parent's tab or
   (`last_message` capped at 2000 chars; retried with short backoff on
   connect/network/5xx errors, never on 4xx).
 - Mid-work message (`message_parent`): `{ "event": "message", "task",
-  "project", "name", "host", "message", "summary" }`.
+  "project", "name", "host", "message", "summary" }`. When sent as a 70%
+  pre-verification checkpoint (`kind: "checkpoint"` and/or structured
+  `checkpoint` with `bullets`, `screenshot`, `mermaid`, and `next_checks`),
+  `event` stays `"message"` for backward compatibility, `kind: "checkpoint"`
+  and `checkpoint` are attached, and the latest checkpoint is recorded on the
+  task for `list_tasks` and `read_task`.
 
 A child with a timer or background job pending will resume by itself and
 gets no notice until it settles for good. Pass `notify_parent: false` to
-`spawn_task` to turn settle notices off. A child can also write to its
-parent mid-work with `message_parent`, which finds the child's task from
+`spawn_task` to turn settle notices off, or `checkpoint: false` to opt out
+of the 70% pre-verification checkpoint prompt (enabled by default for
+worktree tasks spawned with a notifiable parent). A child can also write to
+its parent mid-work with `message_parent`, which finds the child's task from
 its Rex block and delivers transparently to either a Rex parent tab or
 `parent_url`.
 

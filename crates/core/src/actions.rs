@@ -489,6 +489,9 @@ fn switch_live(
     if is_in_place(task) {
         run.push("--in-place");
     }
+    if task["checkpoint_hook"].as_bool() == Some(true) {
+        run.push("--checkpoint");
+    }
     run.extend([profile, path, name, spec, clone_url, &new_session, "resume"]);
     let mut args = vec![
         "split",
