@@ -1010,19 +1010,14 @@ mod tests {
         });
         let q = notice_from_log("p/n", "idle", &question_log, || Some(diff.clone()), 1234).unwrap();
         assert_eq!(q.last_message.as_deref(), Some("Should I do A or B?"));
-        assert!(
-            q.brief
-                .as_ref()
-                .is_some_and(|b| !b.files_touched.is_empty())
-        );
+        assert!(q.brief.as_ref().is_some_and(|b| !b.checks_run.is_empty()));
         assert!(
             q.summary
                 .contains("Its last message: \"Should I do A or B?\"")
         );
-        assert!(
-            q.summary
-                .contains("Files: crates/server/src/notices.rs (+40 -5)")
-        );
+        assert!(q.summary.contains("Checks: cargo test --workspace (pass)"));
+        assert!(q.summary.contains("Risks: 1 uncommitted file in worktree"));
+        assert!(!q.summary.contains("Files:"));
 
         // 2. Boilerplate last message: replace both callback last_message and summary with brief.
         let boilerplate_log = json!({
@@ -1038,7 +1033,7 @@ mod tests {
             b.last_message
                 .as_deref()
                 .unwrap()
-                .contains("crates/server/src/notices.rs (+40 -5)")
+                .contains("Attached structured executive briefs to settled notices.")
         );
         assert!(!b.summary.contains("All tests pass, ready to wrap"));
         assert!(b.summary.contains("Checks: cargo test --workspace (pass)"));

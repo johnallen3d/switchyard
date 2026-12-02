@@ -10,7 +10,8 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-const MAX_FILES: usize = 12;
+use crate::transcript::{CheckRun, normalize_checks};
+
 const MAX_BEHAVIOR: usize = 4;
 const MAX_CHECKS: usize = 8;
 const MAX_RISKS: usize = 6;
@@ -44,8 +45,6 @@ fn is_zero(n: &u64) -> bool {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutiveBrief {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub files_touched: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub behavior_changed: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checks_run: Vec<String>,
@@ -58,12 +57,11 @@ pub struct ExecutiveBrief {
 }
 
 impl ExecutiveBrief {
-    /// Whether all four content sections are empty. An empty brief is omitted
+    /// Whether all three content sections are empty. An empty brief is omitted
     /// from task records and callback payloads.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.files_touched.is_empty()
-            && self.behavior_changed.is_empty()
+        self.behavior_changed.is_empty()
             && self.checks_run.is_empty()
             && self.shortcuts_risks.is_empty()
     }
@@ -73,7 +71,6 @@ impl ExecutiveBrief {
     #[must_use]
     pub fn cleaned(mut self) -> Self {
         for list in [
-            &mut self.files_touched,
             &mut self.behavior_changed,
             &mut self.checks_run,
             &mut self.shortcuts_risks,
@@ -99,7 +96,6 @@ impl ExecutiveBrief {
         generated_at: u64,
     ) -> Self {
         let valid_changes = changes.filter(|c| c.is_object() && c["error"].is_null());
-        let files_touched = extract_files(valid_changes);
         let (checks_run, failed_checks) = extract_checks(transcript);
         let assistant_text = substantive_assistant_text(transcript);
         let behavior_changed = extract_behavior(handoff, assistant_text.as_deref(), valid_changes);
@@ -110,7 +106,6 @@ impl ExecutiveBrief {
             &failed_checks,
         );
         Self {
-            files_touched,
             behavior_changed,
             checks_run,
             shortcuts_risks,
@@ -122,9 +117,9 @@ impl ExecutiveBrief {
     /// Merge an explicit caller-provided brief with a live auto-extracted brief
     /// and an optional previously saved brief (e.g. from `settled`).
     ///
-    /// Explicit non-empty fields win. For `files_touched` and `behavior_changed`,
-    /// an empty live extraction falls back to `existing`. `checks_run` and
-    /// `shortcuts_risks` never carry over stale values from `existing`.
+    /// Explicit non-empty fields win. For `behavior_changed`, an empty live
+    /// extraction falls back to `existing`. `checks_run` and `shortcuts_risks`
+    /// never carry over stale values from `existing`.
     #[must_use]
     pub fn merge_with_override(
         explicit: Option<Self>,
@@ -144,11 +139,6 @@ impl ExecutiveBrief {
             }
         };
         Self {
-            files_touched: pick(
-                explicit.files_touched,
-                extracted.files_touched,
-                existing.map(|b| &b.files_touched),
-            ),
             behavior_changed: pick(
                 explicit.behavior_changed,
                 extracted.behavior_changed,
@@ -175,9 +165,6 @@ impl ExecutiveBrief {
                     let _ = writeln!(out, "- {b}");
                 }
             }
-        }
-        if !self.files_touched.is_empty() {
-            let _ = writeln!(out, "Files: {}", self.files_touched.join(", "));
         }
         if !self.checks_run.is_empty() {
             let _ = writeln!(out, "Checks: {}", self.checks_run.join(", "));
@@ -224,73 +211,34 @@ pub fn is_generic_boilerplate(text: &str) -> bool {
         })
 }
 
-fn extract_files(changes: Option<&Value>) -> Vec<String> {
-    let Some(files) = changes.and_then(|c| c["files"].as_array()) else {
-        return Vec::new();
-    };
-    let mut rows: Vec<(u64, usize, String)> = files
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, f)| {
-            let path = f["path"].as_str()?.trim();
-            if path.is_empty() {
-                return None;
-            }
-            let added = f["added"].as_u64().unwrap_or(0);
-            let removed = f["removed"].as_u64().unwrap_or(0);
-            let label = if f["binary"] == true {
-                format!("{path} (binary)")
-            } else if f["untracked"] == true {
-                format!("{path} (untracked)")
-            } else if added > 0 || removed > 0 {
-                format!("{path} (+{added} -{removed})")
-            } else {
-                path.to_string()
-            };
-            Some((added + removed, idx, label))
-        })
-        .collect();
-    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let labels: Vec<String> = rows.into_iter().map(|(_, _, l)| l).collect();
-    cap_with_overflow(labels, MAX_FILES, "file", "files")
-}
-
-fn cap_with_overflow(
-    mut items: Vec<String>,
-    max: usize,
-    singular: &str,
-    plural: &str,
-) -> Vec<String> {
-    if items.len() > max {
-        let extra = items.len() - max;
-        items.truncate(max);
-        let noun = if extra == 1 { singular } else { plural };
-        items.push(format!("+{extra} more {noun}"));
-    }
-    items
-}
-
 fn extract_checks(transcript: &Value) -> (Vec<String>, Vec<String>) {
     let Some(arr) = transcript["checks"].as_array() else {
         return (Vec::new(), Vec::new());
     };
+    let raw: Vec<CheckRun> = arr
+        .iter()
+        .filter_map(|item| {
+            let cmd = item["command"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            Some(CheckRun {
+                command: cmd.to_string(),
+                passed: item["passed"].as_bool(),
+            })
+        })
+        .collect();
+    let normalized = normalize_checks(raw);
     let mut checks = Vec::new();
     let mut failed = Vec::new();
-    for item in arr {
-        let Some(cmd) = item["command"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        let label = match item["passed"].as_bool() {
-            Some(true) => format!("{cmd} (pass)"),
+    for run in normalized {
+        let label = match run.passed {
+            Some(true) => format!("{} (pass)", run.command),
             Some(false) => {
-                failed.push(cmd.to_string());
-                format!("{cmd} (fail)")
+                failed.push(run.command.clone());
+                format!("{} (fail)", run.command)
             }
-            None => cmd.to_string(),
+            None => run.command,
         };
         checks.push(label);
     }
@@ -1024,14 +972,10 @@ mod tests {
     }
 
     #[test]
-    fn extract_walks_past_boilerplate_and_caps_files_and_risks() {
-        let mut files: Vec<Value> = (0..14)
-            .map(|i| json!({"path": format!("src/f{i}.rs"), "added": i + 1, "removed": 0}))
-            .collect();
-        files.push(json!({"path": "assets/icon.png", "binary": true}));
+    fn extract_walks_past_boilerplate_and_extracts_checks_and_risks() {
         let changes = json!({
             "dirty": 2,
-            "files": files,
+            "files": [{"path": "src/f0.rs", "added": 14, "removed": 0}],
             "commits": [{"subject": "Fallback commit subject"}]
         });
         let transcript = json!({
@@ -1041,14 +985,12 @@ mod tests {
                 {"kind": "assistant", "text": "All tests pass, ready to wrap!"}
             ],
             "checks": [
-                {"command": "cargo test --workspace", "passed": true},
+                {"command": "cargo fmt --all && cargo test --workspace", "passed": false},
+                {"command": "nix --extra-experimental-features 'nix-command flakes' develop --command bash -c 'cargo fmt --all --check && cargo test --workspace'", "passed": true},
                 {"command": "cargo clippy --workspace", "passed": false}
             ]
         });
         let brief = ExecutiveBrief::extract(&transcript, Some(&changes), None, "settled", 100);
-        assert_eq!(brief.files_touched.len(), MAX_FILES + 1);
-        assert_eq!(brief.files_touched[0], "src/f13.rs (+14 -0)");
-        assert_eq!(brief.files_touched.last().unwrap(), "+3 more files");
         assert_eq!(
             brief.behavior_changed,
             vec!["Wired executive brief extraction."]
@@ -1056,6 +998,7 @@ mod tests {
         assert_eq!(
             brief.checks_run,
             vec![
+                "cargo fmt --all --check (pass)",
                 "cargo test --workspace (pass)",
                 "cargo clippy --workspace (fail)"
             ]
@@ -1068,16 +1011,10 @@ mod tests {
                 "Live float not tested locally",
             ]
         );
-        assert!(
-            brief
-                .format_compact()
-                .contains("Changed: Wired executive brief extraction.")
-        );
-        assert!(
-            brief
-                .format_compact()
-                .contains("Risks: 2 uncommitted files in worktree")
-        );
+        let compact = brief.format_compact();
+        assert!(compact.contains("Changed: Wired executive brief extraction."));
+        assert!(compact.contains("Risks: 2 uncommitted files in worktree"));
+        assert!(!compact.contains("Files:"));
     }
 
     #[test]
@@ -1088,7 +1025,6 @@ mod tests {
             "commits": [{"subject": "Document executive brief"}]
         });
         let brief = ExecutiveBrief::extract(&json!({}), Some(&changes), None, "settled", 10);
-        assert_eq!(brief.files_touched, vec!["README.md (+5 -1)"]);
         assert_eq!(brief.behavior_changed, vec!["Document executive brief"]);
         assert_eq!(brief.checks_run, Vec::<String>::new());
         assert_eq!(brief.shortcuts_risks, Vec::<String>::new());
@@ -1097,7 +1033,6 @@ mod tests {
     #[test]
     fn merge_with_override_does_not_carry_stale_risks_or_checks() {
         let existing = ExecutiveBrief {
-            files_touched: vec!["old.rs (+1 -0)".into()],
             behavior_changed: vec!["Old settled summary".into()],
             checks_run: vec!["cargo test (fail)".into()],
             shortcuts_risks: vec!["2 uncommitted files in worktree".into()],
@@ -1105,7 +1040,6 @@ mod tests {
             source: "settled".into(),
         };
         let extracted = ExecutiveBrief {
-            files_touched: vec![],
             behavior_changed: vec![],
             checks_run: vec![],
             shortcuts_risks: vec![],
@@ -1124,17 +1058,49 @@ mod tests {
             100,
         );
         assert_eq!(merged.behavior_changed, vec!["Caller summary"]);
-        assert_eq!(merged.files_touched, vec!["old.rs (+1 -0)"]);
         assert_eq!(merged.checks_run, Vec::<String>::new());
         assert_eq!(merged.shortcuts_risks, Vec::<String>::new());
         assert_eq!(merged.source, "stop_task");
+
+        // Empty live extraction still falls back to existing behavior_changed.
+        let fallback = ExecutiveBrief::merge_with_override(
+            None,
+            ExecutiveBrief::default(),
+            Some(&existing),
+            "stop_task",
+            100,
+        );
+        assert_eq!(fallback.behavior_changed, vec!["Old settled summary"]);
+        assert_eq!(fallback.checks_run, Vec::<String>::new());
+        assert_eq!(fallback.shortcuts_risks, Vec::<String>::new());
     }
 
     #[test]
-    fn empty_brief_omits_empty_fields_in_json() {
+    fn empty_brief_omits_empty_fields_in_json_and_deserializes_legacy_files_touched() {
         let empty = ExecutiveBrief::default();
         assert!(empty.is_empty());
         assert_eq!(serde_json::to_value(&empty).unwrap(), json!({}));
+
+        let legacy = json!({
+            "files_touched": ["crates/core/src/brief.rs (+12 -3)"],
+            "behavior_changed": ["Kept legacy task records readable"],
+            "checks_run": ["cargo test --workspace (pass)"],
+            "generated_at": 1234,
+            "source": "settled"
+        });
+        let parsed: ExecutiveBrief = serde_json::from_value(legacy).unwrap();
+        assert_eq!(
+            parsed,
+            ExecutiveBrief {
+                behavior_changed: vec!["Kept legacy task records readable".into()],
+                checks_run: vec!["cargo test --workspace (pass)".into()],
+                shortcuts_risks: Vec::new(),
+                generated_at: 1234,
+                source: "settled".into(),
+            }
+        );
+        let serialized = serde_json::to_value(&parsed).unwrap();
+        assert!(serialized.get("files_touched").is_none());
     }
 
     #[test]

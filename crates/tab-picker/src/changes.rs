@@ -391,27 +391,8 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
-fn files_count(files: &[String]) -> u64 {
-    if let Some(extra) = files.last().and_then(|s| parse_files_overflow(s)) {
-        (files.len().saturating_sub(1) as u64) + extra
-    } else {
-        files.len() as u64
-    }
-}
-
-fn parse_files_overflow(item: &str) -> Option<u64> {
-    let rest = item.strip_prefix('+')?;
-    let num = rest
-        .strip_suffix(" more files")
-        .or_else(|| rest.strip_suffix(" more file"))?;
-    num.parse::<u64>().ok()
-}
-
 fn brief_counts_meta(brief: &ExecutiveBrief) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
-    if !brief.files_touched.is_empty() {
-        parts.push(plural(files_count(&brief.files_touched), "file"));
-    }
     if !brief.checks_run.is_empty() {
         parts.push(plural(brief.checks_run.len() as u64, "check"));
     }
@@ -422,7 +403,7 @@ fn brief_counts_meta(brief: &ExecutiveBrief) -> Vec<String> {
     parts
 }
 
-/// Summary metadata for a brief's header line (e.g. `settled · 2m · 3 files · 2 checks`).
+/// Summary metadata for a brief's header line (e.g. `settled · 2m · 2 checks · 1 risk`).
 #[must_use]
 pub fn brief_summary(brief: &ExecutiveBrief, now: u64) -> String {
     let mut parts: Vec<String> = Vec::new();
@@ -527,13 +508,6 @@ fn render_brief_sections(
         }
     }
 
-    if !brief.files_touched.is_empty() {
-        section(out, "Files touched", p.iris);
-        for item in &brief.files_touched {
-            push_file_item(out, item, width, p);
-        }
-    }
-
     if !brief.checks_run.is_empty() {
         section(out, "Checks run", p.iris);
         for item in &brief.checks_run {
@@ -630,66 +604,6 @@ fn push_wrapped_spans(
     let body_w = width.saturating_sub(str_width(prefix)).max(1);
     let rows = preview::wrap_line(body, body_w);
     push_prefixed_rows(out, prefix, prefix_style, rows);
-}
-
-fn parse_file_diff_stats(item: &str) -> Option<(&str, &str, &str)> {
-    let rest = item.strip_suffix(')')?;
-    let (path, counts) = rest.rsplit_once(" (+")?;
-    let (added, removed) = counts
-        .split_once(" -")
-        .or_else(|| counts.split_once(" −"))?;
-    if !path.is_empty()
-        && !added.is_empty()
-        && !removed.is_empty()
-        && added.bytes().all(|b| b.is_ascii_digit())
-        && removed.bytes().all(|b| b.is_ascii_digit())
-    {
-        Some((path, added, removed))
-    } else {
-        None
-    }
-}
-
-fn push_file_item(out: &mut Vec<Line<'static>>, item: &str, width: usize, p: &Palette) {
-    let trimmed = item.trim();
-    if trimmed.is_empty() {
-        return;
-    }
-    if parse_files_overflow(trimmed).is_some() {
-        push_wrapped_spans(
-            out,
-            "  ",
-            Style::new(),
-            Line::from(Span::styled(trimmed.to_string(), Style::new().fg(p.muted))),
-            width,
-        );
-        return;
-    }
-    let body = if let Some((path, added, removed)) = parse_file_diff_stats(trimmed) {
-        Line::from(vec![
-            Span::styled(path.to_string(), Style::new().fg(p.text)),
-            Span::raw(" "),
-            Span::styled(format!("+{added}"), Style::new().fg(p.foam)),
-            Span::raw(" "),
-            Span::styled(format!("-{removed}"), Style::new().fg(p.love)),
-        ])
-    } else if let Some(path) = trimmed.strip_suffix(" (binary)").filter(|s| !s.is_empty()) {
-        Line::from(vec![
-            Span::styled(path.to_string(), Style::new().fg(p.text)),
-            Span::styled(" (binary)", Style::new().fg(p.muted)),
-        ])
-    } else if let Some(path) = trimmed
-        .strip_suffix(" (untracked)")
-        .filter(|s| !s.is_empty())
-    {
-        Line::from(vec![
-            Span::styled(path.to_string(), Style::new().fg(p.text)),
-            Span::styled(" (untracked)", Style::new().fg(p.muted)),
-        ])
-    } else {
-        Line::from(Span::styled(trimmed.to_string(), Style::new().fg(p.text)))
-    };
-    push_wrapped_spans(out, "• ", Style::new().fg(p.muted), body, width);
 }
 
 fn push_check_item(out: &mut Vec<Line<'static>>, item: &str, width: usize, p: &Palette) {
@@ -818,7 +732,6 @@ mod tests {
     fn brief_lines_and_card_render_sections() {
         let p = Palette::load();
         let brief = ExecutiveBrief {
-            files_touched: vec!["crates/core/src/brief.rs (+120 -0)".into()],
             behavior_changed: vec!["Attach executive brief on settled".into()],
             checks_run: vec!["cargo test --workspace (pass)".into()],
             shortcuts_risks: vec!["1 uncommitted file in worktree".into()],
@@ -828,6 +741,7 @@ mod tests {
         let rendered: Vec<String> = brief_lines(&brief, 60, 1120, &p).iter().map(text).collect();
         assert!(rendered[0].contains("settled"));
         assert!(rendered.iter().any(|l| l == "Behavior changed"));
+        assert!(!rendered.iter().any(|l| l == "Files touched"));
         assert!(
             rendered
                 .iter()
@@ -842,12 +756,13 @@ mod tests {
 
         let card: Vec<String> = brief_card_lines(&brief, 60, &p).iter().map(text).collect();
         assert!(card[1].contains("Executive Brief"));
-        assert!(card[1].contains("1 file · 1 check · 1 risk"));
+        assert!(card[1].contains("1 check · 1 risk"));
+        assert!(!card[1].contains("file"));
         assert_eq!(card[2], "");
-        assert!(card.iter().any(|l| l == "Files touched"));
+        assert!(card.iter().any(|l| l == "Checks run"));
         // Sections have breathing room between them.
-        let files_idx = card.iter().position(|l| l == "Files touched").unwrap();
-        assert_eq!(card[files_idx - 1], "");
+        let checks_idx = card.iter().position(|l| l == "Checks run").unwrap();
+        assert_eq!(card[checks_idx - 1], "");
     }
 
     #[test]
@@ -951,15 +866,9 @@ mod tests {
     }
 
     #[test]
-    fn brief_styles_files_touched_and_checks_run() {
+    fn brief_styles_checks_run() {
         let p = Palette::load();
         let brief = ExecutiveBrief {
-            files_touched: vec![
-                "src/a.rs (+12 -3)".into(),
-                "assets/logo.png (binary)".into(),
-                "src/new.rs (untracked)".into(),
-                "+3 more files".into(),
-            ],
             checks_run: vec![
                 "cargo test --workspace (pass)".into(),
                 "cargo clippy --workspace (fail)".into(),
@@ -967,20 +876,10 @@ mod tests {
             ],
             ..Default::default()
         };
-        assert_eq!(brief_summary(&brief, 0), "6 files · 3 checks");
+        assert_eq!(brief_summary(&brief, 0), "3 checks");
 
         let lines = brief_lines(&brief, 60, 0, &p);
         let rows: Vec<String> = lines.iter().map(text).collect();
-        assert!(rows.contains(&"• src/a.rs +12 -3".to_string()), "{rows:?}");
-        assert!(
-            rows.contains(&"• assets/logo.png (binary)".to_string()),
-            "{rows:?}"
-        );
-        assert!(
-            rows.contains(&"• src/new.rs (untracked)".to_string()),
-            "{rows:?}"
-        );
-        assert!(rows.contains(&"  +3 more files".to_string()), "{rows:?}");
         assert!(
             rows.contains(&"✓ cargo test --workspace".to_string()),
             "{rows:?}"
@@ -990,32 +889,6 @@ mod tests {
             "{rows:?}"
         );
         assert!(rows.contains(&"• nix flake check".to_string()), "{rows:?}");
-
-        let file_line = lines.iter().find(|l| text(l).contains("src/a.rs")).unwrap();
-        assert_eq!(span_with(file_line, "src/a.rs").style.fg, Some(p.text));
-        assert_eq!(span_with(file_line, "+12").style.fg, Some(p.foam));
-        assert_eq!(span_with(file_line, "-3").style.fg, Some(p.love));
-
-        let bin_line = lines.iter().find(|l| text(l).contains("(binary)")).unwrap();
-        assert_eq!(span_with(bin_line, "(binary)").style.fg, Some(p.muted));
-
-        let untracked_line = lines
-            .iter()
-            .find(|l| text(l).contains("(untracked)"))
-            .unwrap();
-        assert_eq!(
-            span_with(untracked_line, "(untracked)").style.fg,
-            Some(p.muted)
-        );
-
-        let more_line = lines
-            .iter()
-            .find(|l| text(l).contains("+3 more files"))
-            .unwrap();
-        assert_eq!(
-            span_with(more_line, "+3 more files").style.fg,
-            Some(p.muted)
-        );
 
         let pass_line = lines
             .iter()
@@ -1046,7 +919,6 @@ mod tests {
     fn brief_card_header_omits_meta_when_narrow() {
         let p = Palette::load();
         let brief = ExecutiveBrief {
-            files_touched: vec!["src/a.rs (+1 -0)".into()],
             checks_run: vec!["cargo test (pass)".into()],
             shortcuts_risks: vec!["one risk".into()],
             ..Default::default()
@@ -1054,6 +926,6 @@ mod tests {
         let card: Vec<String> = brief_card_lines(&brief, 26, &p).iter().map(text).collect();
         assert!(card[1].starts_with("── Executive Brief"));
         assert_eq!(str_width(&card[1]), 26);
-        assert!(!card[1].contains("1 file"));
+        assert!(!card[1].contains("1 check"));
     }
 }

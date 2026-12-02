@@ -10541,12 +10541,14 @@ mod tests {
         );
         assert!(screen.contains("✓ cargo test --workspace"), "{screen}");
 
-        // 2. ctrl-l switches to Lens::Brief with full brief + scrollback text.
+        // 2. ctrl-l switches to Lens::Brief with full brief + scrollback text (legacy files_touched ignored).
         app.key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
         assert_eq!(app.lens, changes::Lens::Brief);
         let brief_screen = render(&mut app);
         assert!(
-            brief_screen.contains("crates/core/src/brief.rs +90 -0"),
+            brief_screen.contains("Checks run")
+                && brief_screen.contains("✓ cargo test --workspace")
+                && !brief_screen.contains("Files touched"),
             "{brief_screen}"
         );
         assert!(

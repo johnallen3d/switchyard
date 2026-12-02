@@ -35,7 +35,7 @@
 //! `suggestion` when an idle Claude agent's screen shows the prompt it
 //! suggests next (see `suggestion`).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -1094,8 +1094,9 @@ fn clip(s: &str, max: usize) -> String {
 /// Maximum number of deduplicated checks retained per transcript.
 const MAX_CHECKS: usize = 12;
 
-/// Verification commands observed in a session log, deduplicated keeping the
-/// latest outcome per normalized command.
+/// Verification commands observed in a session log, unwrapped, superseded by
+/// later equal-or-broader passing runs, and deduplicated keeping the latest
+/// outcome per normalized command.
 #[must_use]
 pub fn checks(log: &str, harness: &str) -> Vec<CheckRun> {
     let raw = match harness {
@@ -1103,70 +1104,659 @@ pub fn checks(log: &str, harness: &str) -> Vec<CheckRun> {
         "pi" => pi_checks(log),
         _ => claude_checks(log),
     };
-    dedup_checks(raw)
+    normalize_checks(raw)
 }
 
 /// Whether `command` runs a test, lint, format, typecheck, or build check.
 #[must_use]
 pub fn is_verification_command(command: &str) -> bool {
-    command
-        .split(['\n', ';'])
-        .flat_map(|seg| seg.split("&&"))
-        .any(segment_is_verification)
+    !extract_verification_checks(command).is_empty()
 }
 
 /// Normalize a shell command for display and deduplication in check lists.
 #[must_use]
 pub fn clean_check_command(command: &str) -> String {
-    let collapsed = command.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut s = collapsed.as_str();
-    if let Some((first, rest)) = s.split_once(" && ")
-        && first.split_whitespace().next() == Some("cd")
-        && is_verification_command(rest)
-    {
-        s = rest.trim();
+    let extracted = extract_verification_checks(command);
+    if !extracted.is_empty() {
+        return join_checks(&extracted);
     }
-    if let Some((before, pipe_rhs)) = s.rsplit_once(" | ")
-        && matches!(
-            pipe_rhs.split_whitespace().next(),
-            Some("tail" | "head" | "tee" | "cat")
-        )
-        && is_verification_command(before)
-    {
-        s = before.trim_end();
-    }
-    s = s.strip_suffix(" 2>&1").unwrap_or(s).trim();
-    clip(s, 120)
+    clip(
+        &collapse_ws(strip_trailing_redirections_and_pipes(command)),
+        120,
+    )
 }
 
-fn segment_is_verification(segment: &str) -> bool {
-    let mut toks = segment
-        .split_whitespace()
-        .skip_while(|t| t.contains('=') && !t.starts_with('-'));
-    let Some(head) = toks.next() else {
-        return false;
-    };
-    let bin = Path::new(head)
+fn join_checks(items: &[ExtractedCheck]) -> String {
+    let joined = items
+        .iter()
+        .map(|c| c.command.as_str())
+        .collect::<Vec<_>>()
+        .join(" && ");
+    clip(&joined, 120)
+}
+
+/// Unwrap shell wrappers, expand passing compound commands, supersede earlier
+/// runs covered by a later equal-or-broader pass, and deduplicate checks.
+#[must_use]
+pub fn normalize_checks(runs: Vec<CheckRun>) -> Vec<CheckRun> {
+    let mut entries: Vec<CheckEntry> = Vec::new();
+    for run in runs {
+        let trimmed = run.command.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let extracted = extract_verification_checks(trimmed);
+        if extracted.is_empty() {
+            push_check_entry(
+                &mut entries,
+                clip(&collapse_ws(trimmed), 120),
+                run.passed,
+                Vec::new(),
+            );
+        } else if run.passed == Some(true) {
+            for item in extracted {
+                push_check_entry(
+                    &mut entries,
+                    clip(&item.command, 120),
+                    item.checked.then_some(true),
+                    vec![(item.spec, false)],
+                );
+            }
+        } else {
+            let cmd = join_checks(&extracted);
+            let specs = extracted.into_iter().map(|c| (c.spec, false)).collect();
+            push_check_entry(&mut entries, cmd, run.passed, specs);
+        }
+    }
+    if entries.len() > MAX_CHECKS {
+        entries.drain(..entries.len() - MAX_CHECKS);
+    }
+    entries
+        .into_iter()
+        .map(|e| CheckRun {
+            command: e.command,
+            passed: e.passed,
+        })
+        .collect()
+}
+
+struct CheckEntry {
+    command: String,
+    passed: Option<bool>,
+    specs: Vec<(CheckSpec, bool)>,
+}
+
+fn push_check_entry(
+    out: &mut Vec<CheckEntry>,
+    command: String,
+    passed: Option<bool>,
+    specs: Vec<(CheckSpec, bool)>,
+) {
+    if passed == Some(true) {
+        for (next_spec, _) in &specs {
+            for prev in out.iter_mut() {
+                for (spec, covered) in &mut prev.specs {
+                    if next_spec.covers(spec) {
+                        *covered = true;
+                    }
+                }
+            }
+        }
+        out.retain(|prev| prev.specs.is_empty() || !prev.specs.iter().all(|(_, c)| *c));
+    }
+    if let Some(pos) = out.iter().position(|r| r.command == command) {
+        out.remove(pos);
+    }
+    out.push(CheckEntry {
+        command,
+        passed,
+        specs,
+    });
+}
+
+struct ExtractedCheck {
+    command: String,
+    spec: CheckSpec,
+    checked: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CargoSpec {
+    subcmd: &'static str,
+    workspace: bool,
+    all_targets: bool,
+    /// `--check` for `cargo fmt`, `-D warnings` for `cargo clippy`.
+    strict: bool,
+    packages: Vec<String>,
+    filter: Option<String>,
+}
+
+impl CargoSpec {
+    fn covers(&self, earlier: &Self) -> bool {
+        if self.subcmd != earlier.subcmd
+            || (earlier.all_targets && !self.all_targets)
+            || (earlier.strict && !self.strict)
+        {
+            return false;
+        }
+        if let Some(filter) = &self.filter {
+            return earlier.filter.as_deref() == Some(filter.as_str());
+        }
+        if self.workspace {
+            true
+        } else if self.packages.is_empty() {
+            !earlier.workspace && earlier.packages.is_empty()
+        } else {
+            !earlier.workspace
+                && !earlier.packages.is_empty()
+                && earlier.packages.iter().all(|p| self.packages.contains(p))
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CheckSpec {
+    Cargo(CargoSpec),
+    NixFlakeCheck { no_build: bool },
+    Exact(String),
+}
+
+impl CheckSpec {
+    fn covers(&self, earlier: &Self) -> bool {
+        match (self, earlier) {
+            (Self::Cargo(a), Self::Cargo(b)) => a.covers(b),
+            (Self::NixFlakeCheck { no_build: a }, Self::NixFlakeCheck { no_build: b }) => !*a || *b,
+            (Self::Exact(a), Self::Exact(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShellOp {
+    And,
+    Or,
+    Semi,
+    End,
+}
+
+#[derive(Default)]
+struct ShellQuotes {
+    single: bool,
+    double: bool,
+    escaped: bool,
+    parens: usize,
+}
+
+impl ShellQuotes {
+    fn step(&mut self, b: u8) -> bool {
+        if self.escaped {
+            self.escaped = false;
+            return false;
+        }
+        if self.single {
+            self.single = b != b'\'';
+            return false;
+        }
+        if self.double {
+            self.escaped = b == b'\\';
+            self.double = b != b'"';
+            return false;
+        }
+        match b {
+            b'\\' => self.escaped = true,
+            b'\'' => self.single = true,
+            b'"' => self.double = true,
+            b'(' => self.parens += 1,
+            b')' => self.parens = self.parens.saturating_sub(1),
+            _ => return self.parens == 0,
+        }
+        false
+    }
+}
+
+struct ShellWord {
+    start: usize,
+    text: String,
+    quoted: bool,
+}
+
+fn collapse_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn split_shell_sequence(script: &str) -> Vec<(&str, ShellOp)> {
+    let bytes = script.as_bytes();
+    let (mut parts, mut q, mut start, mut i) = (Vec::new(), ShellQuotes::default(), 0, 0);
+    while i < bytes.len() {
+        if q.step(bytes[i]) {
+            let op = match bytes[i] {
+                b'&' if bytes.get(i + 1) == Some(&b'&') => Some((ShellOp::And, 2)),
+                b'|' if bytes.get(i + 1) == Some(&b'|') => Some((ShellOp::Or, 2)),
+                b';' | b'\n' => Some((ShellOp::Semi, 1)),
+                _ => None,
+            };
+            if let Some((op, len)) = op {
+                parts.push((script[start..i].trim(), op));
+                i += len;
+                start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    let tail = script[start..].trim();
+    if !tail.is_empty() {
+        parts.push((tail, ShellOp::End));
+    } else if let Some(last) = parts.last_mut() {
+        last.1 = ShellOp::End;
+    }
+    parts
+}
+
+fn strip_trailing_redirections_and_pipes(segment: &str) -> &str {
+    let mut s = segment.trim();
+    loop {
+        let prev = s;
+        let (bytes, mut q, mut last_pipe, mut i) = (s.as_bytes(), ShellQuotes::default(), None, 0);
+        while i < bytes.len() {
+            if q.step(bytes[i]) && bytes[i] == b'|' {
+                if bytes.get(i + 1) == Some(&b'|') {
+                    i += 2;
+                    continue;
+                }
+                last_pipe = Some(i);
+            }
+            i += 1;
+        }
+        if let Some(idx) = last_pipe {
+            let (lhs, rhs) = (s[..idx].trim_end(), s[idx + 1..].trim_start());
+            if !lhs.is_empty()
+                && matches!(
+                    rhs.split_whitespace().next(),
+                    Some("tail" | "head" | "tee" | "cat")
+                )
+            {
+                s = lhs;
+            }
+        }
+        for suffix in [" 2>&1", "\t2>&1", " >&2", "\t>&2"] {
+            if let Some(stripped) = s.strip_suffix(suffix) {
+                s = stripped.trim_end();
+            }
+        }
+        if s == prev {
+            return s;
+        }
+    }
+}
+
+fn shell_words(segment: &str) -> Vec<ShellWord> {
+    let mut words = Vec::new();
+    let mut chars = segment.char_indices().peekable();
+    while let Some(&(start, ch)) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        let (mut text, mut quoted) = (String::new(), false);
+        while let Some(&(_, c)) = chars.peek() {
+            if c.is_whitespace() {
+                break;
+            }
+            chars.next();
+            match c {
+                '\'' => {
+                    quoted = true;
+                    text.extend(chars.by_ref().map(|(_, c)| c).take_while(|&c| c != '\''));
+                }
+                '"' => {
+                    quoted = true;
+                    while let Some((_, dc)) = chars.next() {
+                        if dc == '"' {
+                            break;
+                        }
+                        if dc == '\\'
+                            && let Some(&(_, nc)) = chars.peek()
+                            && matches!(nc, '"' | '\\' | '$' | '`')
+                        {
+                            chars.next();
+                            text.push(nc);
+                        } else {
+                            text.push(dc);
+                        }
+                    }
+                }
+                '\\' => text.extend(chars.next().map(|(_, c)| c)),
+                other => text.push(other),
+            }
+        }
+        words.push(ShellWord {
+            start,
+            text,
+            quoted,
+        });
+    }
+    words
+}
+
+fn is_env_assignment(word: &ShellWord) -> bool {
+    !word.quoted
+        && !word.text.starts_with('-')
+        && word.text.split_once('=').is_some_and(|(k, _)| {
+            !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+}
+
+fn head_basename(word: &str) -> &str {
+    Path::new(word)
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or(head);
-    let sub = toks.next().unwrap_or("");
-    let sub2 = toks.next().unwrap_or("");
-    match bin {
-        "cargo" => matches!(
-            if sub.starts_with('+') { sub2 } else { sub },
-            "test" | "nextest" | "clippy" | "check" | "fmt" | "build"
-        ),
-        "nix" => sub == "flake" && sub2 == "check",
-        "npm" | "pnpm" | "yarn" | "bun" => {
-            is_check_target(sub) || (sub == "run" && is_check_target(sub2))
+        .unwrap_or(word)
+}
+
+fn skip_flag_args(
+    words: &[ShellWord],
+    mut i: usize,
+    two_arg: &[&str],
+    three_arg: &[&str],
+) -> Option<usize> {
+    while i < words.len() {
+        let w = words[i].text.as_str();
+        if !w.starts_with('-') {
+            return Some(i);
         }
-        "go" => sub == "test",
-        "pytest" => true,
-        "make" | "just" => is_check_target(sub),
-        "mise" => sub == "run" && is_check_target(sub2),
-        _ => false,
+        i += if w.contains('=') {
+            1
+        } else if three_arg.contains(&w) {
+            3
+        } else if two_arg.contains(&w) {
+            2
+        } else {
+            1
+        };
     }
+    None
+}
+
+const NIX_TWO_ARG: &[&str] = &[
+    "--extra-experimental-features",
+    "--experimental-features",
+    "--store",
+    "--eval-store",
+    "--inputs-from",
+    "--file",
+    "-f",
+    "-I",
+    "--max-jobs",
+    "-j",
+    "--cores",
+    "--log-format",
+];
+const NIX_THREE_ARG: &[&str] = &["--option", "--override-input", "--arg", "--argstr"];
+const MISE_TWO_ARG: &[&str] = &["-C", "--cd", "-E", "--env", "-j", "--jobs", "--profile"];
+
+fn extract_verification_checks(command: &str) -> Vec<ExtractedCheck> {
+    let mut out = Vec::new();
+    extract_checks_inner(command, true, 0, &mut out);
+    out
+}
+
+fn extract_checks_inner(
+    script: &str,
+    outer_checked: bool,
+    depth: usize,
+    out: &mut Vec<ExtractedCheck>,
+) {
+    if depth >= 8 {
+        return;
+    }
+    let parts = split_shell_sequence(script);
+    // Only the trailing `&&` chain reaching the end is guaranteed to have passed
+    // when the outer command exits 0; earlier `;` or `||` segments are not.
+    let first_checked = if outer_checked {
+        parts
+            .iter()
+            .rposition(|(_, op)| matches!(op, ShellOp::Semi | ShellOp::Or))
+            .map_or(0, |i| i + 1)
+    } else {
+        parts.len()
+    };
+    for (idx, (raw_seg, _)) in parts.into_iter().enumerate() {
+        let checked = idx >= first_checked;
+        let seg = strip_trailing_redirections_and_pipes(raw_seg);
+        let words = shell_words(seg);
+        let Some(head) = skip_env_prefix(&words) else {
+            continue;
+        };
+        let bin = head_basename(&words[head].text);
+        if let Some(inner) = unwrap_wrapper(bin, seg, &words, head) {
+            extract_checks_inner(inner, checked, depth + 1, out);
+        } else if let Some((command, spec)) = parse_verification(bin, seg, &words, head) {
+            out.push(ExtractedCheck {
+                command,
+                spec,
+                checked,
+            });
+        }
+    }
+}
+
+fn skip_env_prefix(words: &[ShellWord]) -> Option<usize> {
+    let mut i = 0;
+    while i < words.len() {
+        if is_env_assignment(&words[i]) {
+            i += 1;
+        } else if head_basename(&words[i].text) == "env" {
+            i += 1;
+            while i < words.len()
+                && (words[i].text.starts_with('-') || is_env_assignment(&words[i]))
+            {
+                i += usize::from(matches!(words[i].text.as_str(), "-u" | "-C" | "-S")) + 1;
+            }
+        } else {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn unwrap_wrapper<'a>(
+    bin: &str,
+    seg: &'a str,
+    words: &'a [ShellWord],
+    head: usize,
+) -> Option<&'a str> {
+    match bin {
+        "bash" | "sh" | "zsh" => {
+            let mut i = head + 1;
+            while let Some(w) = words.get(i).map(|w| w.text.as_str()) {
+                if w == "-o" {
+                    i += 2;
+                } else if let Some(f) = w.strip_prefix('-')
+                    && !f.is_empty()
+                    && f.bytes().all(|b| b.is_ascii_alphabetic())
+                {
+                    if f.contains('c') {
+                        return words.get(i + 1).map(|s| s.text.as_str());
+                    }
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            None
+        }
+        "nix" => {
+            let sub = skip_flag_args(words, head + 1, NIX_TWO_ARG, NIX_THREE_ARG)?;
+            matches!(words[sub].text.as_str(), "develop" | "shell").then_some(())?;
+            let pos = words[sub + 1..]
+                .iter()
+                .position(|w| matches!(w.text.as_str(), "--command" | "-c"))?;
+            words.get(sub + 2 + pos).map(|cmd| &seg[cmd.start..])
+        }
+        "mise" => {
+            let sub = skip_flag_args(words, head + 1, MISE_TWO_ARG, &[])?;
+            matches!(words[sub].text.as_str(), "exec" | "x").then_some(())?;
+            let sep = words[sub + 1..].iter().position(|w| w.text == "--")?;
+            words.get(sub + 2 + sep).map(|cmd| &seg[cmd.start..])
+        }
+        _ => None,
+    }
+}
+
+fn parse_verification(
+    bin: &str,
+    seg: &str,
+    words: &[ShellWord],
+    head: usize,
+) -> Option<(String, CheckSpec)> {
+    let tail = &words[head..];
+    let sub = tail.get(1).map_or("", |w| w.text.as_str());
+    let sub2 = tail.get(2).map_or("", |w| w.text.as_str());
+    let raw = &seg[words[head].start..];
+    let exact = |cmd: String| Some((cmd.clone(), CheckSpec::Exact(cmd)));
+    match bin {
+        "nix" => {
+            let s = skip_flag_args(words, head + 1, NIX_TWO_ARG, NIX_THREE_ARG)?;
+            let cmd = format!("nix {}", collapse_ws(&seg[words[s].start..]));
+            match words[s].text.as_str() {
+                "flake" => {
+                    let act = skip_flag_args(words, s + 1, NIX_TWO_ARG, NIX_THREE_ARG)?;
+                    (words[act].text == "check").then(|| {
+                        let no_build = words[act + 1..].iter().any(|w| w.text == "--no-build");
+                        (cmd, CheckSpec::NixFlakeCheck { no_build })
+                    })
+                }
+                "build" => exact(cmd),
+                _ => None,
+            }
+        }
+        "mise" => {
+            let s = skip_flag_args(words, head + 1, MISE_TWO_ARG, &[])?;
+            (words[s].text == "run"
+                && words[s + 1..]
+                    .iter()
+                    .find(|w| !w.text.starts_with('-'))
+                    .is_some_and(|w| is_check_target(&w.text)))
+            .then(|| exact(collapse_ws(raw)))
+            .flatten()
+        }
+        "cargo" => {
+            let (raw_sub, rest) = if sub.starts_with('+') {
+                (sub2, 3)
+            } else {
+                (sub, 2)
+            };
+            let subcmd = ["test", "nextest", "clippy", "check", "fmt", "build"]
+                .into_iter()
+                .find(|&s| s == raw_sub)?;
+            let cmd = collapse_ws(raw);
+            let spec = parse_cargo_spec(subcmd, tail.get(rest..).unwrap_or(&[]), &cmd);
+            Some((cmd, spec))
+        }
+        _ if bin == "pytest"
+            || (bin == "go" && sub == "test")
+            || (matches!(bin, "make" | "just") && is_check_target(sub))
+            || (matches!(bin, "npm" | "pnpm" | "yarn" | "bun")
+                && (is_check_target(sub) || (sub == "run" && is_check_target(sub2)))) =>
+        {
+            exact(collapse_ws(raw))
+        }
+        _ => None,
+    }
+}
+
+fn parse_cargo_spec(subcmd: &'static str, args: &[ShellWord], cmd: &str) -> CheckSpec {
+    let mut spec = CargoSpec {
+        subcmd,
+        workspace: false,
+        all_targets: false,
+        strict: false,
+        packages: Vec::new(),
+        filter: None,
+    };
+    let start = usize::from(subcmd == "nextest" && args.first().is_some_and(|w| w.text == "run"));
+    let args = &args[start..];
+    let (before, after) = match args.iter().position(|w| w.text == "--") {
+        Some(p) => (&args[..p], &args[p + 1..]),
+        None => (args, &[][..]),
+    };
+
+    let mut i = 0;
+    while i < before.len() {
+        let w = before[i].text.as_str();
+        let flag = w.split_once('=').map_or(w, |(k, _)| k);
+        match w {
+            "--workspace" | "--all" => spec.workspace = true,
+            "--all-targets" => spec.all_targets = true,
+            "--check" if subcmd == "fmt" => spec.strict = true,
+            "-p" | "--package" => {
+                if let Some(pkg) = before.get(i + 1) {
+                    spec.packages.push(pkg.text.clone());
+                    i += 1;
+                }
+            }
+            _ if w.starts_with("--package=") || (w.starts_with("-p") && w.len() > 2) => {
+                let pkg = w.strip_prefix("--package=").unwrap_or(&w[2..]);
+                spec.packages.push(pkg.to_string());
+            }
+            _ if matches!(
+                flag,
+                "--release"
+                    | "--profile"
+                    | "--features"
+                    | "-F"
+                    | "--no-default-features"
+                    | "--all-features"
+                    | "--target"
+                    | "--exclude"
+                    | "--manifest-path"
+            ) || (w.starts_with("-F") && w.len() > 2) =>
+            {
+                return CheckSpec::Exact(cmd.to_string());
+            }
+            _ if matches!(
+                flag,
+                "--locked" | "--offline" | "--frozen" | "--quiet" | "-q"
+            ) => {}
+            _ => spec.filter = Some(cmd.to_string()),
+        }
+        i += 1;
+    }
+
+    match subcmd {
+        "fmt" => {
+            for w in after.iter().map(|w| w.text.as_str()) {
+                if w == "--check" {
+                    spec.strict = true;
+                } else if !w.starts_with('-') {
+                    spec.filter = Some(cmd.to_string());
+                }
+            }
+        }
+        "clippy" => {
+            spec.strict = after.iter().enumerate().any(|(j, w)| {
+                w.text == "-Dwarnings"
+                    || (matches!(w.text.as_str(), "-D" | "--deny")
+                        && after.get(j + 1).is_some_and(|n| n.text == "warnings"))
+            });
+        }
+        _ if after.iter().any(|w| {
+            !matches!(
+                w.text.as_str(),
+                "--nocapture" | "--show-output" | "--quiet" | "-q"
+            )
+        }) =>
+        {
+            spec.filter = Some(cmd.to_string());
+        }
+        _ => {}
+    }
+
+    spec.packages.sort();
+    spec.packages.dedup();
+    CheckSpec::Cargo(spec)
 }
 
 fn is_check_target(name: &str) -> bool {
@@ -1174,20 +1764,6 @@ fn is_check_target(name: &str) -> bool {
         name,
         "test" | "tests" | "check" | "checks" | "lint" | "typecheck" | "fmt" | "build" | "ci"
     )
-}
-
-fn dedup_checks(runs: Vec<CheckRun>) -> Vec<CheckRun> {
-    let mut out: Vec<CheckRun> = Vec::new();
-    for run in runs {
-        if let Some(pos) = out.iter().position(|r| r.command == run.command) {
-            out.remove(pos);
-        }
-        out.push(run);
-    }
-    if out.len() > MAX_CHECKS {
-        out.drain(..out.len() - MAX_CHECKS);
-    }
-    out
 }
 
 fn claude_checks(log: &str) -> Vec<CheckRun> {
@@ -1218,7 +1794,7 @@ fn claude_checks(log: &str) -> Vec<CheckRun> {
                     runs.push((
                         id,
                         CheckRun {
-                            command: clean_check_command(cmd),
+                            command: cmd.to_string(),
                             passed: None,
                         },
                     ));
@@ -1274,7 +1850,7 @@ fn pi_checks(log: &str) -> Vec<CheckRun> {
                         runs.push((
                             part["id"].as_str().unwrap_or("").to_string(),
                             CheckRun {
-                                command: clean_check_command(cmd),
+                                command: cmd.to_string(),
                                 passed: None,
                             },
                         ));
@@ -1297,7 +1873,8 @@ fn pi_checks(log: &str) -> Vec<CheckRun> {
 
 fn agy_checks(log: &str) -> Vec<CheckRun> {
     let mut runs: Vec<CheckRun> = Vec::new();
-    let mut pending: VecDeque<Option<usize>> = VecDeque::new();
+    let mut pending: VecDeque<(String, Option<usize>)> = VecDeque::new();
+    let mut bg_tasks: HashMap<String, usize> = HashMap::new();
     for line in log.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -1311,36 +1888,100 @@ fn agy_checks(log: &str) -> Vec<CheckRun> {
                         continue;
                     }
                     let cmd = call["args"]["CommandLine"].as_str().unwrap_or("");
-                    if is_verification_command(cmd) {
-                        pending.push_back(Some(runs.len()));
+                    let run_idx = is_verification_command(cmd).then(|| {
                         runs.push(CheckRun {
-                            command: clean_check_command(cmd),
+                            command: cmd.to_string(),
                             passed: None,
                         });
-                    } else {
-                        pending.push_back(None);
-                    }
+                        runs.len() - 1
+                    });
+                    pending.push_back((cmd.to_string(), run_idx));
                 }
             }
             Some("GENERIC") => match agy_command_outcome(v["content"].as_str().unwrap_or("")) {
                 AgyOutcome::NotCommand => {}
+                AgyOutcome::Background {
+                    task_id,
+                    description,
+                } => {
+                    let run_idx = if let Some(desc) = description.as_deref() {
+                        if let Some(pos) = pending.iter().position(|(c, _)| c.trim() == desc) {
+                            pending.remove(pos).and_then(|(_, idx)| idx)
+                        } else {
+                            (0..runs.len()).rev().find(|&i| {
+                                runs[i].passed.is_none()
+                                    && !bg_tasks.values().any(|&v| v == i)
+                                    && runs[i].command.trim() == desc
+                            })
+                        }
+                    } else {
+                        pending.pop_front().and_then(|(_, idx)| idx)
+                    };
+                    if let (Some(id), Some(idx)) = (task_id, run_idx) {
+                        bg_tasks.insert(id, idx);
+                    }
+                }
                 AgyOutcome::Unknown => {
                     let _ = pending.pop_front();
                 }
                 AgyOutcome::Done(passed) => {
-                    if let Some(Some(idx)) = pending.pop_front() {
+                    if let Some((_, Some(idx))) = pending.pop_front() {
                         runs[idx].passed = Some(passed);
                     }
                 }
             },
+            Some("SYSTEM_MESSAGE") => {
+                for (task_id, passed) in
+                    agy_system_task_outcomes(v["content"].as_str().unwrap_or(""))
+                {
+                    if let Some(&idx) = bg_tasks.get(&task_id) {
+                        runs[idx].passed = Some(passed);
+                    }
+                }
+            }
             _ => {}
         }
     }
     runs
 }
 
+fn agy_system_task_outcomes(text: &str) -> Vec<(String, bool)> {
+    const MARKER: &str = "Task id \"";
+    const FINISHED: &str = "\" finished with result:";
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find(MARKER) {
+        let after = &rest[pos + MARKER.len()..];
+        let Some(end_id) = after.find(FINISHED) else {
+            rest = after;
+            continue;
+        };
+        let task_id = &after[..end_id];
+        let body = after[end_id + FINISHED.len()..]
+            .split_once('\n')
+            .map_or("", |(_, b)| b);
+        let body_end = body
+            .find("\n[Message] ")
+            .into_iter()
+            .chain(body.find("\n</SYSTEM_MESSAGE>"))
+            .min()
+            .unwrap_or(body.len());
+        if !task_id.is_empty()
+            && let AgyOutcome::Done(passed) = agy_command_outcome(&body[..body_end])
+        {
+            out.push((task_id.to_string(), passed));
+        }
+        rest = &body[body_end..];
+    }
+    out
+}
+
 enum AgyOutcome {
     NotCommand,
+    Background {
+        task_id: Option<String>,
+        description: Option<String>,
+    },
     Unknown,
     Done(bool),
 }
@@ -1366,13 +2007,34 @@ fn leading_exit_code(text: &str) -> Option<i32> {
     rest[..end].parse().ok()
 }
 
+fn extract_agy_task_description(body: &str) -> Option<String> {
+    let rest = body.split_once("\nTask Description:").map(|(_, r)| r)?;
+    let end = rest
+        .find("\nTask logs are available at:")
+        .into_iter()
+        .chain(rest.find("\nLog output:"))
+        .min()
+        .unwrap_or(rest.len());
+    let desc = rest[..end].trim();
+    (!desc.is_empty()).then(|| desc.to_string())
+}
+
 fn agy_command_outcome(text: &str) -> AgyOutcome {
     let body = strip_agy_headers(text);
     if let Some(code) = leading_exit_code(body) {
         return AgyOutcome::Done(code == 0);
     }
-    if body.starts_with("Tool is running as a background task") {
-        return AgyOutcome::Unknown;
+    if let Some(after_bg) = body.strip_prefix("Tool is running as a background task") {
+        let task_id = after_bg
+            .lines()
+            .next()
+            .and_then(|l| l.split_once("with task id:"))
+            .map(|(_, id)| id.trim().to_string())
+            .filter(|s| !s.is_empty());
+        return AgyOutcome::Background {
+            task_id,
+            description: extract_agy_task_description(body),
+        };
     }
     if body.starts_with("The tool's output was truncated") {
         if let Some((_, preview)) = body.split_once("Here is a preview")
@@ -2001,6 +2663,240 @@ mod tests {
                 },
                 CheckRun {
                     command: "cargo test --workspace".into(),
+                    passed: Some(true),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn agy_checks_resolve_background_completions_and_interleaved_starts() {
+        let log = [
+            // Interleaved PLANNER_RESPONSE arrives before the first background GENERIC.
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","tool_calls":[
+                {"name":"run_command","args":{"CommandLine":"nix --extra-experimental-features 'nix-command flakes' develop --command bash -c 'cargo fmt --all --check && cargo test --workspace'"}}
+            ]}),
+            json!({"step_index":2,"type":"PLANNER_RESPONSE","tool_calls":[
+                {"name":"run_command","args":{"CommandLine":"nix --extra-experimental-features 'nix-command flakes' flake check"}}
+            ]}),
+            json!({"step_index":3,"type":"GENERIC","content":"Tool is running as a background task with task id: conv/task-1\nTask Description: nix --extra-experimental-features 'nix-command flakes' develop --command bash -c 'cargo fmt --all --check && cargo test --workspace'\nTask logs are available at: /tmp/1.log"}),
+            json!({"step_index":4,"type":"GENERIC","content":"Tool is running as a background task with task id: conv/task-2\nTask Description: nix --extra-experimental-features 'nix-command flakes' flake check\nTask logs are available at: /tmp/2.log"}),
+            // Plain completion for task-1 and truncated-preview completion for task-2.
+            json!({"step_index":5,"type":"SYSTEM_MESSAGE","content":"<SYSTEM_MESSAGE>\n[Message] content=Task id \"conv/task-1\" finished with result:\nCreated At: 2026-12-02T12:00:00-05:00\nCompleted At: 2026-12-02T12:00:10-05:00\nCommand exited with code 0.\n\nCommand output:\nok\n</SYSTEM_MESSAGE>"}),
+            json!({"step_index":6,"type":"SYSTEM_MESSAGE","content":"<SYSTEM_MESSAGE>\n[Message] content=Task id \"conv/task-2\" finished with result:\nThe tool's output was truncated due to being too long.\n\nHere is a preview with the middle of the output truncated:\nCommand exited with code 0.\n\nCommand output:\nok\n</SYSTEM_MESSAGE>"}),
+        ]
+        .map(|v| v.to_string())
+        .join("\n");
+
+        assert_eq!(
+            checks(&log, "agy"),
+            vec![
+                CheckRun {
+                    command: "cargo fmt --all --check".into(),
+                    passed: Some(true),
+                },
+                CheckRun {
+                    command: "cargo test --workspace".into(),
+                    passed: Some(true),
+                },
+                CheckRun {
+                    command: "nix flake check".into(),
+                    passed: Some(true),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn unwrap_wrappers_supersede_covered_failures_and_keep_real_ones() {
+        let runs = vec![
+            // Earlier failures covered by later equal-or-broader passes.
+            CheckRun {
+                command: "mise -C /repo exec -- cargo fmt --all && cargo test --workspace".into(),
+                passed: Some(false),
+            },
+            CheckRun {
+                command: "nix flake check".into(),
+                passed: Some(false),
+            },
+            // Uncovered real failures that must remain.
+            CheckRun {
+                command: "cargo test --workspace --release".into(),
+                passed: Some(false),
+            },
+            CheckRun {
+                command: "cargo test --workspace --features extra".into(),
+                passed: Some(false),
+            },
+            CheckRun {
+                command: "cargo clippy --workspace --all-targets -- -D warnings".into(),
+                passed: Some(false),
+            },
+            // Later passes.
+            CheckRun {
+                command: "git status --short && nix --extra-experimental-features 'nix-command flakes' develop --command bash -c 'cargo fmt --all --check && cargo test --workspace'".into(),
+                passed: Some(true),
+            },
+            CheckRun {
+                command: "nix --extra-experimental-features 'nix-command flakes' flake check".into(),
+                passed: Some(true),
+            },
+            // Narrower clippy pass must NOT supersede `--all-targets -- -D warnings`.
+            CheckRun {
+                command: "cargo clippy --workspace".into(),
+                passed: Some(true),
+            },
+        ];
+
+        assert_eq!(
+            normalize_checks(runs),
+            vec![
+                CheckRun {
+                    command: "cargo test --workspace --release".into(),
+                    passed: Some(false),
+                },
+                CheckRun {
+                    command: "cargo test --workspace --features extra".into(),
+                    passed: Some(false),
+                },
+                CheckRun {
+                    command: "cargo clippy --workspace --all-targets -- -D warnings".into(),
+                    passed: Some(false),
+                },
+                CheckRun {
+                    command: "cargo fmt --all --check".into(),
+                    passed: Some(true),
+                },
+                CheckRun {
+                    command: "cargo test --workspace".into(),
+                    passed: Some(true),
+                },
+                CheckRun {
+                    command: "nix flake check".into(),
+                    passed: Some(true),
+                },
+                CheckRun {
+                    command: "cargo clippy --workspace".into(),
+                    passed: Some(true),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn cargo_fmt_and_narrow_scope_superseding_rules() {
+        // Passing `cargo fmt --all` must NOT supersede a failing `cargo fmt --all --check`.
+        let fmt_not_covered = normalize_checks(vec![
+            CheckRun {
+                command: "cargo fmt --all --check".into(),
+                passed: Some(false),
+            },
+            CheckRun {
+                command: "cargo fmt --all".into(),
+                passed: Some(true),
+            },
+        ]);
+        assert_eq!(
+            fmt_not_covered,
+            vec![
+                CheckRun {
+                    command: "cargo fmt --all --check".into(),
+                    passed: Some(false),
+                },
+                CheckRun {
+                    command: "cargo fmt --all".into(),
+                    passed: Some(true),
+                },
+            ]
+        );
+
+        // Passing `cargo fmt --all --check` DOES supersede a failing `cargo fmt --all`.
+        let fmt_covered = normalize_checks(vec![
+            CheckRun {
+                command: "cargo fmt --all".into(),
+                passed: Some(false),
+            },
+            CheckRun {
+                command: "cargo fmt --all --check".into(),
+                passed: Some(true),
+            },
+        ]);
+        assert_eq!(
+            fmt_covered,
+            vec![CheckRun {
+                command: "cargo fmt --all --check".into(),
+                passed: Some(true),
+            }]
+        );
+
+        // Narrower `-p` pass must NOT supersede failing `--workspace`, and partially covered
+        // failed compound stays failed.
+        let narrow = normalize_checks(vec![
+            CheckRun {
+                command: "cargo test --workspace".into(),
+                passed: Some(false),
+            },
+            CheckRun {
+                command: "cargo fmt --all && cargo check --workspace".into(),
+                passed: Some(false),
+            },
+            CheckRun {
+                command: "cargo test -p switchyard-core".into(),
+                passed: Some(true),
+            },
+            CheckRun {
+                command: "cargo fmt --all --check".into(),
+                passed: Some(true),
+            },
+        ]);
+        assert_eq!(
+            narrow,
+            vec![
+                CheckRun {
+                    command: "cargo test --workspace".into(),
+                    passed: Some(false),
+                },
+                CheckRun {
+                    command: "cargo fmt --all && cargo check --workspace".into(),
+                    passed: Some(false),
+                },
+                CheckRun {
+                    command: "cargo test -p switchyard-core".into(),
+                    passed: Some(true),
+                },
+                CheckRun {
+                    command: "cargo fmt --all --check".into(),
+                    passed: Some(true),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn non_and_shell_separators_do_not_falsely_mark_preceding_checks_passed() {
+        let runs = normalize_checks(vec![
+            CheckRun {
+                command: "cargo test --workspace || true".into(),
+                passed: Some(true),
+            },
+            CheckRun {
+                command: "cargo fmt --all; cargo clippy --workspace".into(),
+                passed: Some(true),
+            },
+        ]);
+        assert_eq!(
+            runs,
+            vec![
+                CheckRun {
+                    command: "cargo test --workspace".into(),
+                    passed: None,
+                },
+                CheckRun {
+                    command: "cargo fmt --all".into(),
+                    passed: None,
+                },
+                CheckRun {
+                    command: "cargo clippy --workspace".into(),
                     passed: Some(true),
                 },
             ]

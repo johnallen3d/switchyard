@@ -626,7 +626,6 @@ fn stop_task_tool(task: &Value) -> Value {
                     "type": "object",
                     "description": "Optional structured executive brief; explicit non-empty fields take precedence and missing fields are auto-filled from git changes, transcript, handoff, or any settled brief.",
                     "properties": {
-                        "files_touched": string_list,
                         "behavior_changed": string_list,
                         "checks_run": string_list,
                         "shortcuts_risks": string_list,
@@ -3040,7 +3039,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(brief.behavior_changed, vec!["Final summary"]);
-        assert_eq!(brief.files_touched, vec!["src/main.rs (+12 -3)"]);
         assert_eq!(brief.checks_run, vec!["cargo test (pass)"]);
         assert_eq!(brief.shortcuts_risks, Vec::<String>::new());
 
@@ -3094,7 +3092,7 @@ mod tests {
             json!({ "message": "ok" })
         );
         assert!(parse_brief_arg(&json!({ "brief": "bad" })).is_err());
-        assert!(parse_brief_arg(&json!({ "brief": { "files_touched": [123] } })).is_err());
+        assert!(parse_brief_arg(&json!({ "brief": { "behavior_changed": [123] } })).is_err());
     }
 
     #[test]
