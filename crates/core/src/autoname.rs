@@ -13,7 +13,7 @@
 //! returned as warnings so the UI can toast them without blocking the launch.
 //!
 //! The model makes up a name when the text gives it nothing to go on (a
-//! bare link and a slash command become `fix/crash-fix`, echoing its
+//! bare link and a slash command become `crash-fix`, echoing its
 //! instructions), so:
 //!
 //! - A prompt names work only when it is `nameable`: enough words of its
@@ -21,8 +21,8 @@
 //!   `prose`). The picker asks for a name otherwise, and `name_work` gives
 //!   none.
 //! - An answer counts only when it is `grounded`: some specific word of its
-//!   slug (not a prefix or a generic word like `fix` or `issue`) appears in
-//!   the text, near enough (see `same_word`).
+//!   slug (not a generic word like `fix` or `issue`) appears in the text,
+//!   near enough (see `same_word`).
 //!
 //! On macOS, the picker also asks the on-device model for a name as the
 //! prompt is typed (`suggest_name`), so Enter rarely waits on the model at
@@ -59,9 +59,11 @@ const TITLE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_INPUT_CHARS: usize = 2000;
 /// The longest slug kept, cut at a word.
 const MAX_SLUG_CHARS: usize = 40;
-/// The prefixes a name may have; `feature` work is named by its slug alone
-/// (see `naming::branch_and_slug`).
-const PREFIXES: [&str; 5] = ["feature", "fix", "chore", "docs", "refactor"];
+/// Category prefixes a model may still put before `/` despite the prompt;
+/// stripped so auto-named work is always a plain slug.
+const CATEGORY_PREFIXES: [&str; 7] = [
+    "feature", "feat", "fix", "bugfix", "chore", "docs", "refactor",
+];
 /// How many words of its own (see `content_words`) a prompt needs to name
 /// work from.
 const MIN_PROSE_WORDS: usize = 2;
@@ -86,33 +88,29 @@ const GENERIC: &[&str] = &[
 /// and `archiving`).
 const STEM_CHARS: usize = 5;
 
-const INSTRUCTIONS: &str = "Name a software task as a git branch. Pick the prefix by intent: \
-fix for bugs and crashes, feature for new behaviour, docs for documentation, refactor for \
-restructuring code, chore for maintenance. The slug names the specific thing being changed in \
-2 to 5 lowercase kebab-case words, never a generic word alone. Examples: \"the login page \
-rejects valid passwords\" -> fix / login-rejects-valid-passwords; \"let users export reports \
-as CSV\" -> feature / csv-report-export.";
+const INSTRUCTIONS: &str = "Name a software task as a short slug: 2 to 5 lowercase kebab-case \
+words naming the specific thing being changed, with no category prefix (no fix/, chore/, \
+feature/, etc.) and never a generic word alone. Examples: \"the login page rejects valid \
+passwords\" -> login-rejects-valid-passwords; \"let users export reports as CSV\" -> \
+csv-report-export.";
 
-const JSON_INSTRUCTIONS: &str = "Name a software task as a git branch. Reply with ONLY a single \
-JSON object and nothing else: {\"prefix\":\"...\",\"slug\":\"...\"}. Prefix must be one of: \
-feature, fix, chore, docs, refactor (fix for bugs/crashes, feature for new behaviour, docs for \
-documentation, refactor for restructuring, chore for maintenance). Slug is 2 to 5 lowercase \
-kebab-case words naming the specific thing being changed, never a generic word alone. Examples: \
-\"the login page rejects valid passwords\" -> {\"prefix\":\"fix\",\"slug\":\"login-rejects-valid-passwords\"}; \
-\"let users export reports as CSV\" -> {\"prefix\":\"feature\",\"slug\":\"csv-report-export\"}.";
+const JSON_INSTRUCTIONS: &str = "Name a software task as a short slug. Reply with ONLY a single \
+JSON object and nothing else: {\"slug\":\"...\"}. Slug is 2 to 5 lowercase kebab-case words \
+naming the specific thing being changed, with no category prefix (no fix/, chore/, feature/, \
+etc.) and never a generic word alone. Examples: \"the login page rejects valid passwords\" -> \
+{\"slug\":\"login-rejects-valid-passwords\"}; \"let users export reports as CSV\" -> \
+{\"slug\":\"csv-report-export\"}.";
 
 /// The structured output `fm respond --schema` must produce, as
-/// `fm schema object --name WorkName --string prefix … --string slug …`
-/// writes it.
+/// `fm schema object --name WorkName --string slug …` writes it.
 const FM_SCHEMA: &str = r#"{
   "title": "WorkName",
   "type": "object",
   "additionalProperties": false,
-  "required": ["prefix", "slug"],
-  "x-order": ["prefix", "slug"],
+  "required": ["slug"],
+  "x-order": ["slug"],
   "properties": {
-    "prefix": {"type": "string", "description": "one of: feature, fix, chore, docs, refactor"},
-    "slug": {"type": "string", "description": "2 to 5 lowercase kebab-case words naming the specific change"}
+    "slug": {"type": "string", "description": "2 to 5 lowercase kebab-case words naming the specific change, with no category prefix"}
   }
 }"#;
 
@@ -296,14 +294,14 @@ fn same_word(a: &str, b: &str) -> bool {
     n >= 3 && a.chars().take(n).eq(b.chars().take(n))
 }
 
-/// Whether `name`'s slug shows the model read `text`: one of its words,
-/// other than prefixes, `FILLER` and `GENERIC` words, is a word of `text`.
+/// Whether `name` shows the model read `text`: one of its words, other
+/// than `FILLER` and `GENERIC` words, is a word of `text`.
 fn grounded(name: &str, text: &str) -> bool {
     let slug = name.rsplit('/').next().unwrap_or(name);
     let said: Vec<String> = words(text).collect();
     content_words(slug)
         .iter()
-        .filter(|w| !GENERIC.contains(&w.as_str()) && !PREFIXES.contains(&w.as_str()))
+        .filter(|w| !GENERIC.contains(&w.as_str()))
         .any(|w| said.iter().any(|s| same_word(w, s)))
 }
 
@@ -615,35 +613,34 @@ fn parse_pi(answer: &str) -> Option<String> {
     (end > start).then(|| parse(&answer[start..=end])).flatten()
 }
 
-/// The work name in `fm`'s JSON answer, cleaned up: a known prefix
-/// (`feature` otherwise) and a lowercase kebab-case slug, or None when
-/// there is no usable slug.
+/// The work name in `fm`'s JSON answer, cleaned up: a lowercase kebab-case
+/// slug with no category prefix, or None when there is no usable slug.
 fn parse(answer: &str) -> Option<String> {
     let v: Value = serde_json::from_str(answer.trim()).ok()?;
     parse_value(&v)
 }
 
-/// Extract and validate `prefix` and `slug` from a parsed JSON object.
+/// Extract and validate `slug` from a parsed JSON object.
 fn parse_value(v: &Value) -> Option<String> {
-    let prefix = v["prefix"]
-        .as_str()
-        .map(|p| p.trim().to_ascii_lowercase())
-        .unwrap_or_default();
-    let prefix = PREFIXES
-        .iter()
-        .find(|p| **p == prefix)
-        .copied()
-        .unwrap_or("feature");
-    let slug = slug(v["slug"].as_str()?);
-    if slug.is_empty() {
+    let name = slug(strip_category_prefix(v["slug"].as_str()?));
+    if name.is_empty() {
         return None;
     }
-    let name = if prefix == "feature" {
-        slug
-    } else {
-        format!("{prefix}/{slug}")
-    };
     name_problem(&name).is_none().then_some(name)
+}
+
+/// Drop a leading `category/` prefix (such as `fix/` or `chore/`) if a model
+/// included one anyway.
+fn strip_category_prefix(text: &str) -> &str {
+    let trimmed = text.trim();
+    if let Some((head, rest)) = trimmed.split_once('/')
+        && CATEGORY_PREFIXES
+            .iter()
+            .any(|p| head.trim().eq_ignore_ascii_case(p))
+    {
+        return rest;
+    }
+    trimmed
 }
 
 /// `text` as a slug: lowercase ASCII words joined by single dashes, cut at
@@ -682,26 +679,35 @@ mod tests {
     #[test]
     fn answers_become_names() {
         assert_eq!(
-            parse(r#"{"prefix": "fix", "slug": "archive-during-check-crash"}"#).as_deref(),
-            Some("fix/archive-during-check-crash")
+            parse(r#"{"slug": "archive-during-check-crash"}"#).as_deref(),
+            Some("archive-during-check-crash")
         );
-        // Key order varies; feature work is named by its slug alone.
+        // Any stray prefix field is ignored.
+        assert_eq!(
+            parse(r#"{"prefix": "fix", "slug": "archive-during-check-crash"}"#).as_deref(),
+            Some("archive-during-check-crash")
+        );
         assert_eq!(
             parse(r#"{"slug": "dark-mode-toggle", "prefix": "feature"}"#).as_deref(),
             Some("dark-mode-toggle")
         );
         assert_eq!(
-            parse(r#"{"prefix": "Docs", "slug": "README Linux install"}"#).as_deref(),
-            Some("docs/readme-linux-install")
+            parse(r#"{"slug": "README Linux install"}"#).as_deref(),
+            Some("readme-linux-install")
         );
-        // An unknown prefix falls back to feature.
+        // A leading category prefix inside `slug` is stripped.
         assert_eq!(
-            parse(r#"{"prefix": "bugfix", "slug": "x"}"#).as_deref(),
-            Some("x")
+            parse(r#"{"slug": "fix/archive-crash"}"#).as_deref(),
+            Some("archive-crash")
         );
         assert_eq!(
-            parse(r#"{"prefix": "fix", "slug": "a/b.c--d_e"}"#).as_deref(),
-            Some("fix/a-b-c-d-e")
+            parse(r#"{"slug": "Chore/bump-deps"}"#).as_deref(),
+            Some("bump-deps")
+        );
+        // Non-category slashes still normalize to dashes.
+        assert_eq!(
+            parse(r#"{"slug": "a/b.c--d_e"}"#).as_deref(),
+            Some("a-b-c-d-e")
         );
     }
 
@@ -709,7 +715,8 @@ mod tests {
     fn unusable_answers_give_no_name() {
         assert_eq!(parse("not json"), None);
         assert_eq!(parse(r#"{"prefix": "fix"}"#), None);
-        assert_eq!(parse(r#"{"prefix": "fix", "slug": "!!! ---"}"#), None);
+        assert_eq!(parse(r#"{"slug": "!!! ---"}"#), None);
+        assert_eq!(parse(r#"{"slug": "fix/"}"#), None);
     }
 
     #[test]
@@ -754,7 +761,7 @@ mod tests {
     fn claude_envelope_answers_become_names() {
         assert_eq!(
             parse_claude(
-                r#"{"is_error": false, "structured_output": {"prefix": "feature", "slug": "dashboard-horizontal-layout"}, "result": "ignored"}"#
+                r#"{"is_error": false, "structured_output": {"slug": "dashboard-horizontal-layout"}, "result": "ignored"}"#
             )
             .as_deref(),
             Some("dashboard-horizontal-layout")
@@ -764,29 +771,25 @@ mod tests {
                 r#"{"is_error": false, "structured_output": {"prefix": "fix", "slug": "archive-crash"}}"#
             )
             .as_deref(),
-            Some("fix/archive-crash")
+            Some("archive-crash")
         );
         // Falls back to `result` when `structured_output` is absent, including
         // fenced JSON.
         assert_eq!(
-            parse_claude(
-                r#"{"is_error": false, "result": "{\"prefix\": \"chore\", \"slug\": \"bump-deps\"}"}"#
-            )
-            .as_deref(),
-            Some("chore/bump-deps")
+            parse_claude(r#"{"is_error": false, "result": "{\"slug\": \"bump-deps\"}"}"#)
+                .as_deref(),
+            Some("bump-deps")
         );
         assert_eq!(
             parse_claude(
                 r#"{"is_error": false, "result": "```json\n{\"prefix\": \"fix\", \"slug\": \"autoname-timeout\"}\n```"}"#
             )
             .as_deref(),
-            Some("fix/autoname-timeout")
+            Some("autoname-timeout")
         );
         // Errors are rejected even if other fields are present.
         assert_eq!(
-            parse_claude(
-                r#"{"is_error": true, "structured_output": {"prefix": "fix", "slug": "auth-error"}}"#
-            ),
+            parse_claude(r#"{"is_error": true, "structured_output": {"slug": "auth-error"}}"#),
             None
         );
         assert_eq!(parse_claude("not json"), None);
@@ -836,19 +839,19 @@ mod tests {
     fn names_must_echo_the_text_not_the_instructions() {
         let slack =
             "- read this: https://example.slack.com/archives/C08\n- /agent-kit:issue-create";
-        assert!(!grounded("fix/crash-fix", slack));
-        assert!(!grounded("fix/login-timeout-issue", "hello"));
-        assert!(!grounded("fix/csv-report-export", "the tab picker hangs"));
-        assert!(grounded("fix/tab-picker-hangs", "the tab picker hangs"));
-        assert!(grounded("fix/picker-freeze", "the tab picker hangs"));
+        assert!(!grounded("crash-fix", slack));
+        assert!(!grounded("login-timeout-issue", "hello"));
+        assert!(!grounded("csv-report-export", "the tab picker hangs"));
+        assert!(grounded("tab-picker-hangs", "the tab picker hangs"));
+        assert!(grounded("picker-freeze", "the tab picker hangs"));
         assert!(grounded(
-            "fix/archive-during-check",
+            "archive-during-check",
             "archiving while a check runs"
         ));
-        assert!(grounded("fix/hang-on-archive", "it hangs"));
+        assert!(grounded("hang-on-archive", "it hangs"));
         // A crash the text names is the text's own word.
-        assert!(grounded("fix/archive-crash", "a crash on archive"));
-        assert!(!grounded("fix/crash", "a crash on archive"));
+        assert!(grounded("archive-crash", "a crash on archive"));
+        assert!(!grounded("crash", "a crash on archive"));
     }
 
     #[test]
@@ -1013,17 +1016,17 @@ mod tests {
     #[test]
     fn parse_pi_handles_bare_and_fenced_json() {
         assert_eq!(
-            parse_pi(r#"{"prefix":"fix","slug":"session-launch-delay"}"#).as_deref(),
-            Some("fix/session-launch-delay")
+            parse_pi(r#"{"slug":"session-launch-delay"}"#).as_deref(),
+            Some("session-launch-delay")
         );
         assert_eq!(
-            parse_pi("```json\n{\"prefix\": \"feature\", \"slug\": \"dark-mode\"}\n```").as_deref(),
+            parse_pi("```json\n{\"slug\": \"dark-mode\"}\n```").as_deref(),
             Some("dark-mode")
         );
         assert_eq!(
             parse_pi("Here is the name: {\"prefix\":\"docs\",\"slug\":\"install-guide\"} done.")
                 .as_deref(),
-            Some("docs/install-guide")
+            Some("install-guide")
         );
         assert_eq!(parse_pi("no json here"), None);
     }
@@ -1033,14 +1036,14 @@ mod tests {
         // claude failed, pi succeeded -> keep pi's name AND warn about claude.
         let (name, warns) = combine_fallback(
             Some("API Error: 503".into()),
-            Ok(Some("fix/session-delay".into())),
+            Ok(Some("session-delay".into())),
         );
-        assert_eq!(name.as_deref(), Some("fix/session-delay"));
+        assert_eq!(name.as_deref(), Some("session-delay"));
         assert_eq!(warns, ["claude autoname failed (used pi): API Error: 503"]);
 
         // claude ungrounded (no error), pi succeeded -> no warning.
-        let (name, warns) = combine_fallback(None, Ok(Some("fix/session-delay".into())));
-        assert_eq!(name.as_deref(), Some("fix/session-delay"));
+        let (name, warns) = combine_fallback(None, Ok(Some("session-delay".into())));
+        assert_eq!(name.as_deref(), Some("session-delay"));
         assert_eq!(warns, [] as [String; 0]);
 
         // claude failed, pi ungrounded -> warn about claude.
