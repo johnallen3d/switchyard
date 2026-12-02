@@ -13,8 +13,8 @@
 //! with live agent status), `list_projects` (`hosts::catalog`), `spawn_task`
 //! (`launch_text`), `read_task` (`transcript`), `message_task`
 //! (`actions::message`), `message_parent` (`notices::send`, to the agent that
-//! spawned the caller's task), `stop_task` (a plain archive, never
-//! force-archive), `resume_task` (`actions::act("resume", ...)` for an
+//! spawned the caller's task), `stop_task` (a plain archive cascading to open
+//! clean children, never force-archive), `resume_task` (`actions::act("resume", ...)` for an
 //! archived task), `search_threads` (`atuin::search` mapped to Switchyard
 //! tasks), and `read_thread` (`atuin::show_thread` normalized transcript).
 //! They name a task `PROJECT/NAME`, as the pickers label it.
@@ -85,7 +85,7 @@ working in a Git worktree of a catalog project on one of John's hosts. Tasks are
 list_tasks shows the open ones with live status (working, idle, blocked on a prompt, scheduled to resume itself by a timer or background job, at wake_at when known, ...). \
 list_projects shows the catalog projects you can spawn into; \
 spawn_task starts a task with a first prompt; read_task shows what its agent has been saying; \
-message_task types text into its tab; stop_task archives it (refused while it has uncommitted changes; accepts an optional handoff summary); \
+message_task types text into its tab; stop_task archives it and its open clean child tasks (refused while it has uncommitted changes; accepts an optional handoff summary); \
 resume_task reopens an archived task (by PROJECT/NAME or by session_id + store). \
 search_threads searches past agent transcripts in Atuin Threads (keeping personal and work stores separate) and maps hits back to Switchyard tasks; \
 read_thread reads a specific Atuin thread's normalized transcript (requiring an explicit store). \
@@ -568,7 +568,8 @@ fn stop_task_tool(task: &Value) -> Value {
     let string_list = json!({ "type": "array", "items": { "type": "string" } });
     json!({
         "name": "stop_task",
-        "description": "Archive a task: close its tab and (for worktree projects) remove its worktree \
+        "description": "Archive a task and cascade plain-archive to its open child tasks \
+    (keeping dirty children and reporting them): close its tab and (for worktree projects) remove its worktree \
     (refused while a worktree has uncommitted changes or owns an active system-config deployment layer). For worktree = false in-place projects, \
     closes the tab and marks the task archived without checking Git status or removing the folder. \
     Pass optional handoff or structured brief to record your final summary directly in this call \
@@ -1171,7 +1172,7 @@ fn stop_task(args: &Value, endpoint: &Endpoint) -> Result<Value, String> {
         &task,
         handoff,
         final_brief.as_ref(),
-        |host, session, window| actions::act("archive", host, session, window),
+        |host, session, window| actions::archive_family("archive", host, session, window),
         |t, text| {
             if let Err(e) = set_handoff(t, text) {
                 crate::log(&format!("stop_task: handoff save failed: {e}"));

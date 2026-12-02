@@ -1395,18 +1395,35 @@ pub fn archive_family(
     if crate::server::remote_url().is_some() {
         return crate::server::remote_archive_family(action, host, session, window);
     }
-    let mut outcome = run_action(action, host, session, window);
+    let mut seen = std::collections::HashSet::new();
+    let outcome = archive_family_with(
+        action, host, session, window, &mut seen, load_tasks, run_action,
+    );
+    crate::server::refresh();
+    outcome
+}
+
+fn archive_family_with(
+    action: &str,
+    host: &str,
+    session: &str,
+    window: &str,
+    seen: &mut std::collections::HashSet<String>,
+    mut load: impl FnMut() -> Result<Vec<serde_json::Value>, String>,
+    mut run: impl FnMut(&str, &str, &str, &str) -> Result<String, String>,
+) -> Result<String, String> {
+    let mut outcome = run(action, host, session, window);
     if outcome.is_ok() {
-        let mut seen = std::collections::HashSet::from([window.to_string()]);
+        seen.insert(window.to_string());
         let mut queue = vec![window.to_string()];
         let (mut archived, mut kept) = (0, Vec::new());
         while let Some(parent) = queue.pop() {
-            let Ok(tasks) = load_tasks() else { break };
+            let Ok(tasks) = load() else { break };
             for (h, s, w) in open_children(&tasks, &parent) {
                 if !seen.insert(w.clone()) {
                     continue;
                 }
-                match run_action("archive", &h, &s, &w) {
+                match run("archive", &h, &s, &w) {
                     Ok(_) => {
                         archived += 1;
                         queue.push(w);
@@ -1425,13 +1442,15 @@ pub fn archive_family(
             }
         }
     }
-    crate::server::refresh();
     outcome
 }
 
 /// Each open task in `tasks` spawned from the tab `window`, as host,
 /// session and window.
 fn open_children(tasks: &[serde_json::Value], window: &str) -> Vec<(String, String, String)> {
+    if window.is_empty() {
+        return Vec::new();
+    }
     let s = |t: &serde_json::Value, k: &str| t[k].as_str().unwrap_or("").to_string();
     tasks
         .iter()
@@ -1772,27 +1791,17 @@ pub fn auto_archivable(t: &serde_json::Value, now: u64) -> bool {
 }
 
 /// Archive each task in reconciled `tasks` that `auto_archivable` picks, as
-/// the tab picker's archive does (it still refuses uncommitted changes, and
-/// the task ends as "merged"), and remove each orphan worktree that
-/// `orphans::auto_removable` picks and no Rex pane on its host sits in, the
-/// same way (`wt remove` without `--force`). Returns each outcome, for the
+/// the tab picker's archive does (it still refuses uncommitted changes, the
+/// task ends as "merged", and open `parent_window` descendants are
+/// plain-archived while keeping dirty ones), and remove each orphan worktree
+/// that `orphans::auto_removable` picks and no Rex pane on its host sits in,
+/// the same way (`wt remove` without `--force`). Returns each outcome, for the
 /// caller to log.
 #[must_use]
 pub fn auto_archive(tasks: &[serde_json::Value]) -> Vec<Result<String, String>> {
     let now = now();
     let s = |t: &serde_json::Value, k: &str| t[k].as_str().unwrap_or("").to_string();
-    let mut outcomes: Vec<Result<String, String>> = tasks
-        .iter()
-        .filter(|t| auto_archivable(t, now))
-        .map(|t| {
-            run_action(
-                "archive",
-                &s(t, "host"),
-                &s(t, "session_id"),
-                &s(t, "window_id"),
-            )
-        })
-        .collect();
+    let mut outcomes = auto_archive_tasks_with(tasks, now, load_tasks, run_action);
     let orphans: Vec<&serde_json::Value> = tasks
         .iter()
         .filter(|t| crate::orphans::auto_removable(t))
@@ -1815,6 +1824,33 @@ pub fn auto_archive(tasks: &[serde_json::Value]) -> Vec<Result<String, String>> 
                     .map(|m| format!("orphan {host}:{worktree}: {m}")),
             ),
         }
+    }
+    outcomes
+}
+
+fn auto_archive_tasks_with(
+    tasks: &[serde_json::Value],
+    now: u64,
+    mut load: impl FnMut() -> Result<Vec<serde_json::Value>, String>,
+    mut run: impl FnMut(&str, &str, &str, &str) -> Result<String, String>,
+) -> Vec<Result<String, String>> {
+    let s = |t: &serde_json::Value, k: &str| t[k].as_str().unwrap_or("").to_string();
+    let mut seen = std::collections::HashSet::new();
+    let mut outcomes = Vec::new();
+    for t in tasks.iter().filter(|t| auto_archivable(t, now)) {
+        let window = s(t, "window_id");
+        if !window.is_empty() && seen.contains(&window) {
+            continue;
+        }
+        outcomes.push(archive_family_with(
+            "archive",
+            &s(t, "host"),
+            &s(t, "session_id"),
+            &window,
+            &mut seen,
+            &mut load,
+            &mut run,
+        ));
     }
     outcomes
 }
@@ -1957,6 +1993,192 @@ mod tests {
             ]
         );
         assert_eq!(open_children(&tasks, "grand"), []);
+        assert_eq!(open_children(&tasks, ""), []);
+    }
+
+    fn archivable_task(win: &str, host: &str, parent: Option<&str>, now: u64) -> serde_json::Value {
+        let mut t = serde_json::json!({
+            "host": host,
+            "session_id": format!("s-{win}"),
+            "window_id": win,
+            "ended_at": null,
+            "worktree": format!("/r/.worktrees/{win}"),
+            "repo": "/r",
+            "dirty_count": 0,
+            "branch_merged": "merged",
+            "branch_head": "abc123def456",
+            "status": "idle",
+            "status_at": now - AUTO_ARCHIVE_IDLE_SECS,
+        });
+        if let Some(p) = parent {
+            t["parent_window"] = p.into();
+        }
+        t
+    }
+
+    #[test]
+    fn auto_archive_cascades_to_open_children_and_keeps_dirty_ones() {
+        let now = 10_000;
+        let open_child = |win: &str, host: &str, parent: &str| {
+            let mut t = archivable_task(win, host, Some(parent), now);
+            t["branch_merged"] = "unmerged".into();
+            t
+        };
+        let mut ended_child = archivable_task("old", "h", Some("lead"), now);
+        ended_child["ended_at"] = 5.into();
+
+        let tasks = vec![
+            archivable_task("lead", "h", None, now),
+            open_child("kid", "h", "lead"),
+            open_child("grand", "m", "kid"),
+            open_child("dirty", "h", "lead"),
+            open_child("under-dirty", "h", "dirty"),
+            ended_child,
+        ];
+        let mut calls = Vec::new();
+        let outcomes = auto_archive_tasks_with(
+            &tasks,
+            now,
+            || Ok(tasks.clone()),
+            |action, host, session, window| {
+                calls.push((
+                    action.to_string(),
+                    host.to_string(),
+                    session.to_string(),
+                    window.to_string(),
+                ));
+                if window == "dirty" {
+                    Err("p/dirty has uncommitted changes".into())
+                } else {
+                    Ok(format!("archived p/{window}"))
+                }
+            },
+        );
+        assert_eq!(
+            outcomes,
+            vec![Ok(
+                "archived p/lead and 2 child tasks; kept p/dirty has uncommitted changes".into()
+            )]
+        );
+        assert_eq!(
+            calls,
+            vec![
+                ("archive".into(), "h".into(), "s-lead".into(), "lead".into()),
+                ("archive".into(), "h".into(), "s-kid".into(), "kid".into()),
+                (
+                    "archive".into(),
+                    "h".into(),
+                    "s-dirty".into(),
+                    "dirty".into()
+                ),
+                (
+                    "archive".into(),
+                    "m".into(),
+                    "s-grand".into(),
+                    "grand".into()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn auto_archive_avoids_double_archiving_auto_archivable_children() {
+        let now = 10_000;
+        let lead = archivable_task("lead", "h", None, now);
+        let kid = archivable_task("kid", "h", Some("lead"), now);
+
+        // Parent before child, both auto-archivable: child is archived once via cascade.
+        let parent_first = vec![lead.clone(), kid.clone()];
+        let mut calls = Vec::new();
+        let outcomes = auto_archive_tasks_with(
+            &parent_first,
+            now,
+            || Ok(parent_first.clone()),
+            |action, _, _, window| {
+                assert_eq!(action, "archive");
+                calls.push(window.to_string());
+                Ok(format!("archived p/{window}"))
+            },
+        );
+        assert_eq!(calls, vec!["lead", "kid"]);
+        assert_eq!(
+            outcomes,
+            vec![Ok("archived p/lead and 1 child task".into())]
+        );
+
+        // Child before parent, both auto-archivable: each is archived once even if load() is stale.
+        let child_first = vec![kid, lead];
+        let mut calls = Vec::new();
+        let outcomes = auto_archive_tasks_with(
+            &child_first,
+            now,
+            || Ok(child_first.clone()),
+            |action, _, _, window| {
+                assert_eq!(action, "archive");
+                calls.push(window.to_string());
+                Ok(format!("archived p/{window}"))
+            },
+        );
+        assert_eq!(calls, vec!["kid", "lead"]);
+        assert_eq!(
+            outcomes,
+            vec![Ok("archived p/kid".into()), Ok("archived p/lead".into())]
+        );
+
+        // Parent fails to archive: an auto-archivable child is still archived on its own.
+        let mut calls = Vec::new();
+        let outcomes = auto_archive_tasks_with(
+            &parent_first,
+            now,
+            || Ok(parent_first.clone()),
+            |_, _, _, window| {
+                calls.push(window.to_string());
+                if window == "lead" {
+                    Err("p/lead became dirty".into())
+                } else {
+                    Ok(format!("archived p/{window}"))
+                }
+            },
+        );
+        assert_eq!(calls, vec!["lead", "kid"]);
+        assert_eq!(
+            outcomes,
+            vec![
+                Err("p/lead became dirty".into()),
+                Ok("archived p/kid".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn archive_family_force_archives_parent_only_and_plain_archives_children() {
+        let tasks = vec![
+            serde_json::json!({"host":"h","session_id":"s","window_id":"lead","ended_at":null}),
+            serde_json::json!({"host":"h","session_id":"s","window_id":"kid","parent_window":"lead","ended_at":null}),
+        ];
+        let mut seen = std::collections::HashSet::new();
+        let mut calls = Vec::new();
+        let msg = archive_family_with(
+            "force-archive",
+            "h",
+            "s",
+            "lead",
+            &mut seen,
+            || Ok(tasks.clone()),
+            |action, _, _, window| {
+                calls.push((action.to_string(), window.to_string()));
+                Ok(format!("archived p/{window}"))
+            },
+        )
+        .unwrap();
+        assert_eq!(msg, "archived p/lead and 1 child task");
+        assert_eq!(
+            calls,
+            vec![
+                ("force-archive".into(), "lead".into()),
+                ("archive".into(), "kid".into()),
+            ]
+        );
     }
 
     #[test]

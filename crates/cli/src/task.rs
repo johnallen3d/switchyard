@@ -39,7 +39,8 @@ starting AGENT_SESSION with PROMPT as its first message or resuming it.
 list checks recorded tasks against their hosts and prints them as JSON
 with live agent status; with --live it only adds the status, without
 checking worktrees or ending tasks. act archives the task in a
-tab (force-archive also throws away uncommitted changes), resumes an
+tab and its open clean child tasks (force-archive also throws away the
+parent's uncommitted changes), resumes an
 ended task's agent session in a new tab and prints it as launch does,
 switches a live or ended task to another harness in the same worktree via
 Atuin Threads and prints HOST<TAB>SESSION_ID<TAB>WINDOW_ID (switch),
@@ -139,6 +140,9 @@ pub fn main(args: &[&str]) -> ExitCode {
                 ("switch", []) => Err("switch takes a HARNESS[:MODEL]".into()),
                 ("move", [target]) => actions::move_host(host, session, window, target),
                 ("move", []) => Err("move takes a HOST or auto".into()),
+                ("archive" | "force-archive", []) => {
+                    actions::archive_family(action, host, session, window)
+                }
                 (_, []) => actions::act(action, host, session, window),
                 _ => Err(format!("{action} takes no extra argument")),
             };
