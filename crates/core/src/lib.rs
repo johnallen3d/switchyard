@@ -7,6 +7,7 @@
 pub mod actions;
 pub mod atuin;
 pub mod autoname;
+pub mod brief;
 pub mod cards;
 pub mod changes;
 pub mod commands;

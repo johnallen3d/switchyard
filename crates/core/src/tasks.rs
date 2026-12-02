@@ -229,7 +229,8 @@ fn task_key(task: &serde_json::Value) -> String {
 }
 
 /// Whether `a` and `b` are the same task: the same host, window and start.
-fn same_task(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+#[must_use]
+pub fn same_task(a: &serde_json::Value, b: &serde_json::Value) -> bool {
     task_key(a) == task_key(b)
 }
 
@@ -278,6 +279,36 @@ fn set_handoff_at(path: &Path, task: &serde_json::Value, handoff: &str) -> Resul
     update_at(path, |tasks| {
         if let Some(entry) = tasks.iter_mut().find(|t| same_task(t, task)) {
             entry["handoff"] = handoff.into();
+        }
+        Ok(())
+    })
+}
+
+/// Record a non-empty `brief` on `task`'s entry in the registry (matched by
+/// `same_task`), leaving every other record untouched.
+///
+/// # Errors
+///
+/// Fails as `update_tasks` does.
+pub fn set_brief(
+    task: &serde_json::Value,
+    brief: &crate::brief::ExecutiveBrief,
+) -> Result<(), String> {
+    set_brief_at(&tasks_path(), task, brief)
+}
+
+fn set_brief_at(
+    path: &Path,
+    task: &serde_json::Value,
+    brief: &crate::brief::ExecutiveBrief,
+) -> Result<(), String> {
+    if brief.is_empty() {
+        return Ok(());
+    }
+    let val = serde_json::to_value(brief).map_err(|e| e.to_string())?;
+    update_at(path, |tasks| {
+        if let Some(entry) = tasks.iter_mut().find(|t| same_task(t, task)) {
+            entry["brief"] = val;
         }
         Ok(())
     })
@@ -1449,8 +1480,9 @@ fn keep_unlinked(task: &mut serde_json::Value, newer: &serde_json::Value) {
     }
 }
 
-/// Copy each task's inbox state and parent linkage from `fresh`, a later read
-/// of the registry (see `by_key`), matching tasks by host, window and start.
+/// Copy each task's inbox state, parent linkage, and fresher `brief` from
+/// `fresh`, a later read of the registry (see `by_key`), matching tasks by
+/// host, window and start.
 fn carry_inbox_state(tasks: &mut [serde_json::Value], fresh: &HashMap<String, &serde_json::Value>) {
     for task in tasks.iter_mut() {
         let Some(newer) = fresh.get(&task_key(task)) else {
@@ -1465,6 +1497,24 @@ fn carry_inbox_state(tasks: &mut [serde_json::Value], fresh: &HashMap<String, &s
                 None => obj.remove(key),
             };
         }
+        carry_brief(obj, newer);
+    }
+}
+
+/// Keep the fresher non-null `brief` between `obj` and `newer` (preferring
+/// `newer` on equal timestamps so concurrent writes in the registry win), for
+/// both open and ended tasks.
+fn carry_brief(obj: &mut serde_json::Map<String, serde_json::Value>, newer: &serde_json::Value) {
+    let Some(nb) = newer.get("brief").filter(|v| !v.is_null()) else {
+        return;
+    };
+    let cur_ts = obj
+        .get("brief")
+        .and_then(|b| b["generated_at"].as_u64())
+        .unwrap_or(0);
+    let new_ts = nb["generated_at"].as_u64().unwrap_or(0);
+    if obj.get("brief").is_none_or(serde_json::Value::is_null) || new_ts >= cur_ts {
+        obj.insert("brief".into(), nb.clone());
     }
 }
 
@@ -2246,5 +2296,43 @@ mod tests {
         }
         assert_eq!(tasks[0]["active_layer"], "feature/home-assistant-skill");
         assert!(tasks[1].get("active_layer").is_none());
+    }
+
+    #[test]
+    fn brief_survives_commit_checked_and_save_record() {
+        use crate::brief::ExecutiveBrief;
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "switchyard-brief-reg-{}-{unique}",
+            std::process::id()
+        ));
+        let path = dir.join("spawn-tasks.json");
+        let open = serde_json::json!({"host":"omarchy","window_id":"w-open","created_at":100,"ended_at":null});
+        let ended = serde_json::json!({"host":"omarchy","window_id":"w-ended","created_at":200,"ended_at":250,"ended_reason":"archived"});
+        save_at(&path, &[open.clone(), ended.clone()], false).unwrap();
+
+        let mk = |msg: &str, ts: u64, src: &str| ExecutiveBrief {
+            behavior_changed: vec![msg.into()],
+            generated_at: ts,
+            source: src.into(),
+            ..Default::default()
+        };
+        set_brief_at(&path, &open, &mk("Settled summary", 300, "settled")).unwrap();
+        set_brief_at(&path, &ended, &mk("Stop summary", 310, "stop_task")).unwrap();
+        set_brief_at(&path, &open, &ExecutiveBrief::default()).unwrap();
+
+        let merged = commit_checked_at(&path, vec![open.clone(), ended.clone()], 400).unwrap();
+        assert_eq!(merged[0]["brief"]["source"], "settled");
+        assert_eq!(merged[1]["brief"]["source"], "stop_task");
+
+        let mut stale_open = open;
+        stale_open["ended_at"] = serde_json::json!(450);
+        save_record_at(&path, &stale_open).unwrap();
+        assert_eq!(load_at(&path).unwrap()[0]["brief"]["source"], "settled");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

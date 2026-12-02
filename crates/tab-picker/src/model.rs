@@ -395,6 +395,8 @@ pub struct Task {
     /// The Rex window of the agent that spawned it (`parent_window`), or
     /// empty: Inbox nests it under that tab.
     pub parent_window: String,
+    /// Structured executive brief persisted on `settled` or `stop_task`.
+    pub brief: Option<switchyard_core::brief::ExecutiveBrief>,
 }
 
 impl Task {
@@ -533,6 +535,13 @@ pub fn parse_tasks(json: &str) -> Result<Vec<Task>, String> {
             wake_at: t["wake_at"].as_u64().unwrap_or(0),
             tab: None,
             parent_window: s(t, "parent_window"),
+            brief: t
+                .get("brief")
+                .filter(|v| !v.is_null())
+                .and_then(|v| {
+                    serde_json::from_value::<switchyard_core::brief::ExecutiveBrief>(v.clone()).ok()
+                })
+                .filter(|b| !b.is_empty()),
         })
         .collect())
 }

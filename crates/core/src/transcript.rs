@@ -35,6 +35,7 @@
 //! `suggestion` when an idle Claude agent's screen shows the prompt it
 //! suggests next (see `suggestion`).
 
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -42,6 +43,14 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+/// One verification command observed in an agent's session log.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckRun {
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passed: Option<bool>,
+}
 
 /// One question from an interactive agent prompt (`agy`'s `ask_question`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -384,6 +393,9 @@ pub fn local(profile: &str, harness: &str, dir: &str, agent_session: &str, pid: 
             if let Some(q) = tail.question {
                 v["last_question"] = json!(q);
             }
+            if !tail.checks.is_empty() {
+                v["checks"] = json!(tail.checks);
+            }
             v
         }
         Err(e) => json!({
@@ -523,6 +535,7 @@ struct Tail {
     wake: Option<(u64, String)>,
     title: Option<String>,
     question: Option<Vec<PromptQuestion>>,
+    checks: Vec<CheckRun>,
 }
 
 fn read(path: &Path, harness: &str, since: u64) -> std::io::Result<Tail> {
@@ -548,6 +561,7 @@ fn read(path: &Path, harness: &str, since: u64) -> std::io::Result<Tail> {
         question: (harness == "agy")
             .then(|| last_agy_question(text))
             .flatten(),
+        checks: checks(text, harness),
     })
 }
 
@@ -1077,6 +1091,316 @@ fn clip(s: &str, max: usize) -> String {
     }
 }
 
+/// Maximum number of deduplicated checks retained per transcript.
+const MAX_CHECKS: usize = 12;
+
+/// Verification commands observed in a session log, deduplicated keeping the
+/// latest outcome per normalized command.
+#[must_use]
+pub fn checks(log: &str, harness: &str) -> Vec<CheckRun> {
+    let raw = match harness {
+        "agy" => agy_checks(log),
+        "pi" => pi_checks(log),
+        _ => claude_checks(log),
+    };
+    dedup_checks(raw)
+}
+
+/// Whether `command` runs a test, lint, format, typecheck, or build check.
+#[must_use]
+pub fn is_verification_command(command: &str) -> bool {
+    command
+        .split(['\n', ';'])
+        .flat_map(|seg| seg.split("&&"))
+        .any(segment_is_verification)
+}
+
+/// Normalize a shell command for display and deduplication in check lists.
+#[must_use]
+pub fn clean_check_command(command: &str) -> String {
+    let collapsed = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut s = collapsed.as_str();
+    if let Some((first, rest)) = s.split_once(" && ")
+        && first.split_whitespace().next() == Some("cd")
+        && is_verification_command(rest)
+    {
+        s = rest.trim();
+    }
+    if let Some((before, pipe_rhs)) = s.rsplit_once(" | ")
+        && matches!(
+            pipe_rhs.split_whitespace().next(),
+            Some("tail" | "head" | "tee" | "cat")
+        )
+        && is_verification_command(before)
+    {
+        s = before.trim_end();
+    }
+    s = s.strip_suffix(" 2>&1").unwrap_or(s).trim();
+    clip(s, 120)
+}
+
+fn segment_is_verification(segment: &str) -> bool {
+    let mut toks = segment
+        .split_whitespace()
+        .skip_while(|t| t.contains('=') && !t.starts_with('-'));
+    let Some(head) = toks.next() else {
+        return false;
+    };
+    let bin = Path::new(head)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(head);
+    let sub = toks.next().unwrap_or("");
+    let sub2 = toks.next().unwrap_or("");
+    match bin {
+        "cargo" => matches!(
+            if sub.starts_with('+') { sub2 } else { sub },
+            "test" | "nextest" | "clippy" | "check" | "fmt" | "build"
+        ),
+        "nix" => sub == "flake" && sub2 == "check",
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            is_check_target(sub) || (sub == "run" && is_check_target(sub2))
+        }
+        "go" => sub == "test",
+        "pytest" => true,
+        "make" | "just" => is_check_target(sub),
+        "mise" => sub == "run" && is_check_target(sub2),
+        _ => false,
+    }
+}
+
+fn is_check_target(name: &str) -> bool {
+    matches!(
+        name,
+        "test" | "tests" | "check" | "checks" | "lint" | "typecheck" | "fmt" | "build" | "ci"
+    )
+}
+
+fn dedup_checks(runs: Vec<CheckRun>) -> Vec<CheckRun> {
+    let mut out: Vec<CheckRun> = Vec::new();
+    for run in runs {
+        if let Some(pos) = out.iter().position(|r| r.command == run.command) {
+            out.remove(pos);
+        }
+        out.push(run);
+    }
+    if out.len() > MAX_CHECKS {
+        out.drain(..out.len() - MAX_CHECKS);
+    }
+    out
+}
+
+fn claude_checks(log: &str) -> Vec<CheckRun> {
+    let mut runs: Vec<(String, CheckRun)> = Vec::new();
+    for line in log.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if v["isSidechain"] == true || v["isMeta"] == true {
+            continue;
+        }
+        let content = &v["message"]["content"];
+        match v["type"].as_str() {
+            Some("assistant") => {
+                for part in content.as_array().into_iter().flatten() {
+                    if part["type"] != "tool_use" || part["name"] != "Bash" {
+                        continue;
+                    }
+                    let cmd = part["input"]["command"].as_str().unwrap_or("");
+                    if !is_verification_command(cmd) {
+                        continue;
+                    }
+                    let id = if part["input"]["run_in_background"] == true {
+                        String::new()
+                    } else {
+                        part["id"].as_str().unwrap_or("").to_string()
+                    };
+                    runs.push((
+                        id,
+                        CheckRun {
+                            command: clean_check_command(cmd),
+                            passed: None,
+                        },
+                    ));
+                }
+            }
+            Some("user") => {
+                for part in content.as_array().into_iter().flatten() {
+                    if part["type"] != "tool_result" {
+                        continue;
+                    }
+                    let id = part["tool_use_id"].as_str().unwrap_or("");
+                    if !id.is_empty()
+                        && let Some((_, run)) = runs.iter_mut().rev().find(|(rid, _)| rid == id)
+                    {
+                        if part["is_error"] == true {
+                            run.passed = Some(false);
+                        } else if !tool_result_text(&part["content"])
+                            .contains("running in background")
+                        {
+                            run.passed = Some(true);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    runs.into_iter().map(|(_, r)| r).collect()
+}
+
+fn pi_checks(log: &str) -> Vec<CheckRun> {
+    let mut runs: Vec<(String, CheckRun)> = Vec::new();
+    for line in log.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if v["type"] != "message" {
+            continue;
+        }
+        let m = &v["message"];
+        match m["role"].as_str() {
+            Some("assistant") => {
+                for part in m["content"].as_array().into_iter().flatten() {
+                    if part["type"] != "toolCall"
+                        || !part["name"]
+                            .as_str()
+                            .is_some_and(|n| n.eq_ignore_ascii_case("bash"))
+                    {
+                        continue;
+                    }
+                    let cmd = part["arguments"]["command"].as_str().unwrap_or("");
+                    if is_verification_command(cmd) {
+                        runs.push((
+                            part["id"].as_str().unwrap_or("").to_string(),
+                            CheckRun {
+                                command: clean_check_command(cmd),
+                                passed: None,
+                            },
+                        ));
+                    }
+                }
+            }
+            Some("toolResult") => {
+                let id = m["toolCallId"].as_str().unwrap_or("");
+                if !id.is_empty()
+                    && let Some((_, run)) = runs.iter_mut().rev().find(|(rid, _)| rid == id)
+                {
+                    run.passed = Some(m["isError"] != true);
+                }
+            }
+            _ => {}
+        }
+    }
+    runs.into_iter().map(|(_, r)| r).collect()
+}
+
+fn agy_checks(log: &str) -> Vec<CheckRun> {
+    let mut runs: Vec<CheckRun> = Vec::new();
+    let mut pending: VecDeque<Option<usize>> = VecDeque::new();
+    for line in log.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        match v["type"].as_str() {
+            Some("USER_INPUT") => pending.clear(),
+            Some("PLANNER_RESPONSE") => {
+                pending.clear();
+                for call in v["tool_calls"].as_array().into_iter().flatten() {
+                    if call["name"] != "run_command" {
+                        continue;
+                    }
+                    let cmd = call["args"]["CommandLine"].as_str().unwrap_or("");
+                    if is_verification_command(cmd) {
+                        pending.push_back(Some(runs.len()));
+                        runs.push(CheckRun {
+                            command: clean_check_command(cmd),
+                            passed: None,
+                        });
+                    } else {
+                        pending.push_back(None);
+                    }
+                }
+            }
+            Some("GENERIC") => match agy_command_outcome(v["content"].as_str().unwrap_or("")) {
+                AgyOutcome::NotCommand => {}
+                AgyOutcome::Unknown => {
+                    let _ = pending.pop_front();
+                }
+                AgyOutcome::Done(passed) => {
+                    if let Some(Some(idx)) = pending.pop_front() {
+                        runs[idx].passed = Some(passed);
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+    runs
+}
+
+enum AgyOutcome {
+    NotCommand,
+    Unknown,
+    Done(bool),
+}
+
+fn strip_agy_headers(text: &str) -> &str {
+    let mut rest = text;
+    loop {
+        let trimmed = rest.trim_start_matches(['\r', '\n']);
+        let line = trimmed.lines().next().unwrap_or("");
+        if line.starts_with("Created At:") || line.starts_with("Completed At:") {
+            rest = &trimmed[line.len()..];
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+fn leading_exit_code(text: &str) -> Option<i32> {
+    let rest = text.strip_prefix("Command exited with code ")?;
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit() && c != '-')
+        .unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
+fn agy_command_outcome(text: &str) -> AgyOutcome {
+    let body = strip_agy_headers(text);
+    if let Some(code) = leading_exit_code(body) {
+        return AgyOutcome::Done(code == 0);
+    }
+    if body.starts_with("Tool is running as a background task") {
+        return AgyOutcome::Unknown;
+    }
+    if body.starts_with("The tool's output was truncated") {
+        if let Some((_, preview)) = body.split_once("Here is a preview")
+            && let Some((_, after_header)) = preview.split_once('\n')
+            && let Some(code) = leading_exit_code(strip_agy_headers(after_header))
+        {
+            return AgyOutcome::Done(code == 0);
+        }
+        return AgyOutcome::Unknown;
+    }
+    if body.starts_with("Command timed out") || body.starts_with("Command failed") {
+        return AgyOutcome::Done(false);
+    }
+    AgyOutcome::NotCommand
+}
+
+fn tool_result_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|p| p["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1563,6 +1887,124 @@ mod tests {
             json!({"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Got it."}),
         );
         assert_eq!(last_agy_question(&answered), None);
+    }
+
+    #[test]
+    fn claude_checks_extract_outcomes_and_dedup_to_latest() {
+        let log = [
+            json!({"type":"assistant","message":{"content":[
+                {"type":"tool_use","id":"t1","name":"Bash","input":{"command":"git status"}},
+                {"type":"tool_use","id":"t2","name":"Bash","input":{"command":"cd /repo && cargo test --workspace 2>&1 | tail -n 20"}}
+            ]}}),
+            json!({"type":"user","message":{"content":[
+                {"type":"tool_result","tool_use_id":"t1","content":"clean"},
+                {"type":"tool_result","tool_use_id":"t2","is_error":true,"content":"1 failed"}
+            ]}}),
+            json!({"type":"assistant","message":{"content":[
+                {"type":"tool_use","id":"t3","name":"Bash","input":{"command":"cargo clippy --workspace --all-targets -- -D warnings"}},
+                {"type":"tool_use","id":"t4","name":"Bash","input":{"command":"cargo test --workspace"}}
+            ]}}),
+            json!({"type":"user","message":{"content":[
+                {"type":"tool_result","tool_use_id":"t3","is_error":false,"content":"ok"},
+                {"type":"tool_result","tool_use_id":"t4","content":"ok"}
+            ]}}),
+            // Sidechain calls are ignored.
+            json!({"type":"assistant","isSidechain":true,"message":{"content":[
+                {"type":"tool_use","id":"t5","name":"Bash","input":{"command":"pytest"}}
+            ]}}),
+        ]
+        .map(|v| v.to_string())
+        .join("\n");
+
+        assert_eq!(
+            checks(&log, "claude"),
+            vec![
+                CheckRun {
+                    command: "cargo clippy --workspace --all-targets -- -D warnings".into(),
+                    passed: Some(true),
+                },
+                CheckRun {
+                    command: "cargo test --workspace".into(),
+                    passed: Some(true),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn pi_checks_extract_tool_call_and_result() {
+        let log = [
+            json!({"type":"message","message":{"role":"assistant","content":[
+                {"type":"toolCall","id":"c1","name":"bash","arguments":{"command":"ls -la"}},
+                {"type":"toolCall","id":"c2","name":"bash","arguments":{"command":"nix flake check"}},
+                {"type":"toolCall","id":"c3","name":"bash","arguments":{"command":"cargo fmt --all -- --check"}}
+            ]}}),
+            json!({"type":"message","message":{"role":"toolResult","toolCallId":"c1","isError":false,"content":[{"type":"text","text":"files"}]}}),
+            json!({"type":"message","message":{"role":"toolResult","toolCallId":"c2","isError":true,"content":[{"type":"text","text":"failed"}]}}),
+            json!({"type":"message","message":{"role":"toolResult","toolCallId":"c3","isError":false,"content":[{"type":"text","text":"ok"}]}}),
+        ]
+        .map(|v| v.to_string())
+        .join("\n");
+
+        assert_eq!(
+            checks(&log, "pi"),
+            vec![
+                CheckRun {
+                    command: "nix flake check".into(),
+                    passed: Some(false),
+                },
+                CheckRun {
+                    command: "cargo fmt --all -- --check".into(),
+                    passed: Some(true),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn agy_checks_handle_headers_background_truncated_and_file_reads() {
+        let log = [
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","tool_calls":[
+                {"name":"run_command","args":{"CommandLine":"git status"}},
+                {"name":"read_file","args":{"Path":"/repo/src/lib.rs"}},
+                {"name":"run_command","args":{"CommandLine":"cargo clippy --workspace"}},
+                {"name":"run_command","args":{"CommandLine":"cargo build --workspace"}},
+                {"name":"run_command","args":{"CommandLine":"cargo test --workspace"}}
+            ]}),
+            json!({"step_index":2,"type":"GENERIC","content":"Created At: 2026-12-02T12:00:00-05:00\nCompleted At: 2026-12-02T12:00:01-05:00\nCommand exited with code 0.\n\nCommand output:\nclean"}),
+            // File body contains "Command exited with code 0." — must NOT match or pop.
+            json!({"step_index":3,"type":"GENERIC","content":"Created At: 2026-12-02T12:00:01-05:00\nCompleted At: 2026-12-02T12:00:01-05:00\nShowing lines 1-10 of 10\n// Command exited with code 0."}),
+            // Background task pops clippy with passed: None.
+            json!({"step_index":4,"type":"GENERIC","content":"Created At: 2026-12-02T12:00:01-05:00\nCompleted At: 2026-12-02T12:00:02-05:00\nTool is running as a background task with task id: bg-1"}),
+            // Truncated output without exit code pops build with passed: None.
+            json!({"step_index":5,"type":"GENERIC","content":"The tool's output was truncated due to being too long."}),
+            // Exit code 101 lands accurately on cargo test, not an earlier command.
+            json!({"step_index":6,"type":"GENERIC","content":"Created At: 2026-12-02T12:00:02-05:00\nCompleted At: 2026-12-02T12:00:05-05:00\nCommand exited with code 101.\n\nCommand output:\ntest failed"}),
+            json!({"step_index":7,"type":"PLANNER_RESPONSE","tool_calls":[
+                {"name":"run_command","args":{"CommandLine":"cargo test --workspace"}}
+            ]}),
+            json!({"step_index":8,"type":"GENERIC","content":"Created At: 2026-12-02T12:01:00-05:00\nCompleted At: 2026-12-02T12:01:05-05:00\nCommand exited with code 0.\n\nCommand output:\nok"}),
+        ]
+        .map(|v| v.to_string())
+        .join("\n");
+
+        assert_eq!(
+            checks(&log, "agy"),
+            vec![
+                CheckRun {
+                    command: "cargo clippy --workspace".into(),
+                    passed: None,
+                },
+                CheckRun {
+                    command: "cargo build --workspace".into(),
+                    passed: None,
+                },
+                CheckRun {
+                    command: "cargo test --workspace".into(),
+                    passed: Some(true),
+                },
+            ]
+        );
     }
 
     fn with_claude_config<T>(root: &Path, f: impl FnOnce() -> T) -> T {

@@ -870,7 +870,7 @@ fn help_float_sections() -> Vec<help::Section> {
             &[
                 ("⌃V", "scroll back"),
                 ("⇧↑ ⇧PgUp", "scroll back from here"),
-                ("⌃L", "the task's diff, then commits, then back"),
+                ("⌃L", "the task's brief, diff, commits, then back"),
                 ("⌃U ⌃D", "scroll back, half a page"),
                 ("⌃Y", "host, session ID and log path to the clipboard"),
                 ("⇥", "message the agent"),
@@ -3535,7 +3535,7 @@ impl App {
             KeyCode::Char('s') if ctrl && self.view == View::Inbox => {
                 self.expanded = !self.expanded;
             }
-            KeyCode::Char('v') if ctrl && self.view == View::Inbox => self.enter_scrollback(None),
+            KeyCode::Char('v') if ctrl && self.can_scrollback() => self.enter_scrollback(None),
             KeyCode::Char('l') if ctrl && self.view == View::Inbox => self.lens = self.lens.next(),
             KeyCode::Char('y') if ctrl && self.view == View::Inbox => self.copy_log(),
             // ctrl-u and ctrl-d scroll the transcript (or the changes) half
@@ -3674,7 +3674,7 @@ impl App {
     /// Scroll the preview back (positive) or forward; `draw_preview` keeps it
     /// within the capture.
     fn scroll_preview(&mut self, delta: isize) {
-        if self.lens == changes::Lens::Transcript {
+        if self.lens == changes::Lens::Transcript && self.preview_want().is_some() {
             self.scroll.0 = self.scroll.0.saturating_add_signed(delta);
         } else {
             self.changes_top.0 = self.changes_top.0.saturating_add_signed(-delta);
@@ -3686,7 +3686,45 @@ impl App {
         self.refilter();
     }
 
-    /// The highlighted agent's transcript (or the changes the lens shows),
+    fn can_scrollback(&self) -> bool {
+        self.view == View::Inbox || self.tabless_brief_pane().is_some()
+    }
+
+    /// Synthetic scrollback pane key for a tabless or archived `Item::Task`
+    /// that has a saved `ExecutiveBrief`, so preview/scrollback work on it too.
+    fn tabless_brief_pane(
+        &self,
+    ) -> Option<(preview::Pane, &switchyard_core::brief::ExecutiveBrief)> {
+        if !matches!(self.view, View::Inbox | View::Archive) || self.preview_want().is_some() {
+            return None;
+        }
+        let Some(Item::Task(k)) = self.selected_item() else {
+            return None;
+        };
+        let task = &self.tasks[k];
+        let brief = task.brief.as_ref().filter(|b| !b.is_empty())?;
+        let pane = preview::Pane {
+            target: "brief".into(),
+            session: task.host.clone(),
+            window: task.window_id.clone(),
+        };
+        Some((pane, brief))
+    }
+
+    /// Saved non-empty executive brief on the currently selected task, if any.
+    fn saved_brief(&self) -> Option<&switchyard_core::brief::ExecutiveBrief> {
+        self.selected_task()
+            .and_then(|t| t.brief.as_ref())
+            .filter(|b| !b.is_empty())
+    }
+
+    /// Whether the highlighted Inbox item is settled (`idle` or `done`).
+    fn selected_is_settled(&self) -> bool {
+        self.selected_item()
+            .is_some_and(|i| matches!(self.flat(i).state, "idle" | "done"))
+    }
+
+    /// The highlighted agent's transcript (or the brief/changes the lens shows),
     /// or in Work the highlighted item's side, as text, wrapped as last
     /// drawn, with its sections.
     fn transcript_text(&mut self) -> Option<(Vec<String>, scrollback::Nav)> {
@@ -3695,10 +3733,21 @@ impl App {
             let link = self.work.selected_link()?;
             return self.work.detail.text(&link, &p, self.now);
         }
-        let pane = self.preview_want()?;
         let width = self.transcript.width;
         if width == 0 {
             return None;
+        }
+        let Some(pane) = self.preview_want() else {
+            let (_, brief) = self.tabless_brief_pane()?;
+            let lines = changes::brief_lines(brief, usize::from(width), self.now, &p);
+            let text = lines.iter().map(scrollback::line_text).collect();
+            return Some((text, scrollback::Nav::default()));
+        };
+        if self.lens == changes::Lens::Brief {
+            let brief = self.saved_brief()?;
+            let lines = changes::brief_lines(brief, usize::from(width), self.now, &p);
+            let text = lines.iter().map(scrollback::line_text).collect();
+            return Some((text, scrollback::Nav::default()));
         }
         if self.lens != changes::Lens::Transcript {
             let ch = self.changes.as_mut().filter(|c| c.pane == pane)?;
@@ -3706,9 +3755,17 @@ impl App {
             let text = lines.iter().map(scrollback::line_text).collect();
             return Some((text, ch.nav()));
         }
+        let settled_brief = self
+            .selected_is_settled()
+            .then(|| self.saved_brief().cloned())
+            .flatten();
         let pv = self.preview.as_mut().filter(|pv| pv.pane == pane)?;
         let lines = pv.lines(width, &p).ok()?;
-        let text = lines.iter().map(scrollback::line_text).collect();
+        let mut text: Vec<String> = lines.iter().map(scrollback::line_text).collect();
+        if let Some(ref brief) = settled_brief {
+            let card = changes::brief_card_lines(brief, usize::from(width), &p);
+            text.extend(card.iter().map(scrollback::line_text));
+        }
         Some((text, pv.nav()))
     }
 
@@ -3743,7 +3800,11 @@ impl App {
         if self.view == View::Work {
             return self.enter_work_scrollback(k);
         }
-        let (Some(pane), Some((lines, nav))) = (self.preview_want(), self.transcript_text()) else {
+        let from_top = self.lens != changes::Lens::Transcript || self.preview_want().is_none();
+        let pane = self
+            .preview_want()
+            .or_else(|| self.tabless_brief_pane().map(|(p, _)| p));
+        let (Some(pane), Some((lines, nav))) = (pane, self.transcript_text()) else {
             self.note = Some(Toast::error("nothing here to scroll through"));
             return;
         };
@@ -3751,7 +3812,7 @@ impl App {
             return;
         }
         let h = self.transcript.height as usize;
-        let back = if self.lens != changes::Lens::Transcript {
+        let back = if from_top {
             lines
                 .len()
                 .saturating_sub(h)
@@ -3808,8 +3869,14 @@ impl App {
             scrollback::Outcome::Stay => sb.sync(lines.len(), height),
             scrollback::Outcome::Exit => self.leave_scrollback(),
             scrollback::Outcome::Copy(from, to) => {
-                let text = if !in_work && self.lens == changes::Lens::Transcript {
-                    self.preview.as_ref().and_then(|pv| pv.source(from, to))
+                let text = if !in_work
+                    && self.lens == changes::Lens::Transcript
+                    && self.preview_want().is_some()
+                {
+                    self.preview
+                        .as_ref()
+                        .and_then(|pv| pv.source(from, to))
+                        .or_else(|| lines.get(from..=to).map(|l| l.join("\n")))
                 } else {
                     lines.get(from..=to).map(|l| l.join("\n"))
                 };
@@ -3858,7 +3925,9 @@ impl App {
     fn leave_scrollback(&mut self) {
         match self.scrollback.take() {
             Some(sb) if sb.pane.target == "work" => self.work.detail.set_top(sb.top),
-            Some(sb) if self.lens != changes::Lens::Transcript => self.changes_top.0 = sb.top,
+            Some(sb) if sb.pane.target == "brief" || self.lens != changes::Lens::Transcript => {
+                self.changes_top.0 = sb.top;
+            }
             _ => {}
         }
         self.scroll.0 = 0;
@@ -4265,17 +4334,25 @@ impl App {
     /// preview alone. The preview stays while John moves, whatever the
     /// row, so the list doesn't change height under him.
     fn preview_split(&self, body: Rect) -> Option<(Rect, Rect)> {
-        if self.view != View::Inbox || self.quick {
+        if self.quick {
             return None;
         }
-        if self.expanded {
+        let show_archive_brief = self.view == View::Archive && self.tabless_brief_pane().is_some();
+        if self.view != View::Inbox && !show_archive_brief {
+            return None;
+        }
+        if self.expanded && self.view == View::Inbox {
             return Some((Rect { height: 0, ..body }, body));
         }
         let replying = self.reply.is_some() || self.question.is_some();
         if body.height < if replying { 12 } else { 15 } {
             return None;
         }
-        let pane = body.height * 4 / 5;
+        let pane = if show_archive_brief {
+            body.height / 2
+        } else {
+            body.height * 4 / 5
+        };
         let [list, _, preview] = Layout::vertical([
             Constraint::Min(0),
             Constraint::Length(1),
@@ -4293,9 +4370,10 @@ impl App {
         let [head, body] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
         let want = self.preview_want();
-        let flat = want
-            .as_ref()
-            .and(self.selected_item())
+        let has_preview = want.is_some() || self.tabless_brief_pane().is_some();
+        let flat = has_preview
+            .then(|| self.selected_item())
+            .flatten()
             .map(|i| self.flat(i));
         let mut spans = vec![Span::styled("── ", Style::new().fg(p.overlay))];
         match &flat {
@@ -4351,22 +4429,27 @@ impl App {
         }
     }
 
-    /// The highlighted agent's transcript, scrolled to its end until John
-    /// scrolls back.
+    /// The highlighted agent's transcript (or brief/changes), scrolled to its
+    /// end until John scrolls back.
     fn draw_transcript(&mut self, f: &mut Frame, screen: Rect) {
         let p = self.p;
         let p = &p;
         let muted = |text: &str| vec![Line::styled(text.to_string(), Style::new().fg(p.muted))];
         let want = self.preview_want();
-        // Scrollback is for one agent's transcript.
+        let tabless = self.tabless_brief_pane().map(|(pane, b)| (pane, b.clone()));
+        let active_pane = want.as_ref().or_else(|| tabless.as_ref().map(|(p, _)| p));
+        // Scrollback is for one agent's preview.
         if self
             .scrollback
             .as_ref()
-            .is_some_and(|sb| Some(&sb.pane) != want.as_ref())
+            .is_some_and(|sb| Some(&sb.pane) != active_pane)
         {
             self.leave_scrollback();
         }
         let Some(pane) = want else {
+            if let Some((pane, brief)) = tabless {
+                return self.draw_brief_pane(f, screen, &pane, Some(&brief), false);
+            }
             let why = match self.selected_item() {
                 Some(Item::Task(_)) => "This task has no tab listed",
                 _ => "Highlight an agent to see what it has been saying",
@@ -4377,6 +4460,10 @@ impl App {
         if self.scroll.1.as_ref() != Some(&pane) {
             self.scroll = (0, Some(pane.clone()));
         }
+        if self.lens == changes::Lens::Brief {
+            let brief = self.saved_brief().cloned();
+            return self.draw_brief_pane(f, screen, &pane, brief.as_ref(), true);
+        }
         if self.lens != changes::Lens::Transcript {
             return self.draw_changes(f, screen, &pane);
         }
@@ -4386,12 +4473,25 @@ impl App {
             ..screen
         };
         self.transcript = text;
+        let settled_brief = self
+            .selected_is_settled()
+            .then(|| self.saved_brief().cloned())
+            .flatten();
         let Some(pv) = self.preview.as_mut().filter(|pv| pv.pane == pane) else {
             return draw::centered(f, screen, muted("Loading the transcript…"));
         };
         match pv.lines(text.width, p) {
             Err(e) => draw::centered(f, screen, muted(e)),
-            Ok(lines) => {
+            Ok(base_lines) => {
+                let combined;
+                let lines: &[Line<'static>] = if let Some(ref brief) = settled_brief {
+                    let mut all = base_lines.to_vec();
+                    all.extend(changes::brief_card_lines(brief, usize::from(text.width), p));
+                    combined = all;
+                    &combined
+                } else {
+                    base_lines
+                };
                 let h = text.height as usize;
                 if let Some(sb) = &mut self.scrollback {
                     return draw_scrollback(f, p, screen, text, lines, sb);
@@ -4407,6 +4507,91 @@ impl App {
                     draw::scrollbar(f, p, screen, skip, lines.len());
                 }
             }
+        }
+    }
+
+    /// Render a saved executive brief under either the `Lens::Brief` strip
+    /// (`show_lenses = true`) or the `Executive Brief` header (tabless/archived
+    /// tasks), scrolled from its top until John scrolls.
+    fn draw_brief_pane(
+        &mut self,
+        f: &mut Frame,
+        area: Rect,
+        pane: &preview::Pane,
+        brief: Option<&switchyard_core::brief::ExecutiveBrief>,
+        show_lenses: bool,
+    ) {
+        let p = self.p;
+        let p = &p;
+        let [head, screen] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+        let text = Rect {
+            width: screen.width.saturating_sub(2),
+            ..screen
+        };
+        self.transcript = text;
+        let key = (pane.clone(), changes::Lens::Brief);
+        if self.changes_top.1.as_ref() != Some(&key) {
+            self.changes_top = (0, Some(key));
+        }
+        let mut spans = Vec::new();
+        if show_lenses {
+            for l in changes::Lens::ALL {
+                let style = if l == changes::Lens::Brief {
+                    Style::new().fg(p.iris).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new().fg(p.muted)
+                };
+                spans.push(Span::styled(l.name(), style));
+                spans.push(Span::raw("  "));
+            }
+        } else {
+            spans.push(Span::styled(
+                "Executive Brief",
+                Style::new().fg(p.iris).add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::raw("  "));
+        }
+        if let Some(b) = brief {
+            let sum = changes::brief_summary(b, self.now);
+            if !sum.is_empty() {
+                let used: usize = spans.iter().map(|s| str_width(&s.content)).sum();
+                let room = (head.width as usize).saturating_sub(used);
+                spans.push(Span::styled(
+                    preview::clip_width(&sum, room),
+                    Style::new().fg(p.subtle),
+                ));
+            }
+        }
+        f.render_widget(Line::from(spans), head);
+        let Some(brief) = brief else {
+            let msg = vec![Line::styled("No brief yet", Style::new().fg(p.muted))];
+            return draw::centered(f, screen, msg);
+        };
+        let lines = changes::brief_lines(brief, usize::from(text.width), self.now, p);
+        self.render_top_lines(f, screen, text, &lines);
+    }
+
+    fn render_top_lines(
+        &mut self,
+        f: &mut Frame,
+        screen: Rect,
+        text: Rect,
+        lines: &[Line<'static>],
+    ) {
+        let p = self.p;
+        if let Some(sb) = &mut self.scrollback {
+            return draw_scrollback(f, &p, screen, text, lines, sb);
+        }
+        let h = text.height as usize;
+        let top = self.changes_top.0.min(lines.len().saturating_sub(h));
+        self.changes_top.0 = top;
+        f.render_widget(
+            Paragraph::new(lines[top..lines.len().min(top + h)].to_vec()),
+            text,
+        );
+        if lines.len() > h {
+            draw::scrollbar(f, &p, screen, top, lines.len());
         }
     }
 
@@ -5922,6 +6107,7 @@ impl App {
                 "⌃L",
                 match self.lens.next() {
                     changes::Lens::Transcript => "show the transcript",
+                    changes::Lens::Brief => "show the brief",
                     changes::Lens::Diff => "show the diff",
                     changes::Lens::Commits => "show the commits",
                 },
@@ -7695,7 +7881,9 @@ mod tests {
         app.key(ctrl('h'));
         assert!(app.view == View::Inbox && app.query == "hl");
         app.key(ctrl('l'));
-        assert!(app.view == View::Inbox && app.lens == changes::Lens::Diff);
+        assert!(app.view == View::Inbox && app.lens == changes::Lens::Brief);
+        app.key(ctrl('l'));
+        assert_eq!(app.lens, changes::Lens::Diff);
         app.key(ctrl('l'));
         assert_eq!(app.lens, changes::Lens::Commits);
         app.key(ctrl('l'));
@@ -10295,5 +10483,96 @@ mod tests {
                 && both_footer.contains("LIVE layer feature/home-assistant-skill on omarchy"),
             "{both_footer}"
         );
+    }
+
+    #[test]
+    fn executive_brief_renders_in_transcript_brief_lens_and_archive() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = App::new((String::new(), String::new()), View::Inbox);
+        app.follow = false;
+        app.now = 1_700_000_120;
+        app.paste(&format!(
+            "{}rows\nS\t-\tomarchy\ts1\tswitchyard\nT\tw1\tdone\tbrief-demo\t~/repo\n",
+            protocol::DATA
+        ));
+        app.paste(&format!(
+            r#"{}tasks
+[{{"host":"omarchy","session_id":"s1","window_id":"w1",
+   "project":"switchyard","name":"brief-demo","branch":"feature/brief",
+   "worktree":"/r","repo":"/r","status":"done","ended_at":null,
+   "brief":{{"files_touched":["crates/core/src/brief.rs (+90 -0)"],
+             "behavior_changed":["Extract executive brief on settled"],
+             "checks_run":["cargo test --workspace (pass)"],
+             "shortcuts_risks":["1 uncommitted file in worktree"],
+             "generated_at":1700000060,"source":"settled"}}}},
+ {{"host":"omarchy","session_id":"s2","window_id":"w-ended",
+   "project":"switchyard","name":"ended-brief","branch":"feature/old",
+   "worktree":"/r2","repo":"/r","ended_at":1700000000,"ended_reason":"archived",
+   "brief":{{"files_touched":["src/lib.rs (+4 -1)"],
+             "behavior_changed":["Archived summary from stop_task"],
+             "generated_at":1700000000,"source":"stop_task"}}}}]"#,
+            protocol::DATA
+        ));
+        app.paste(&format!(
+            r#"{}preview
+-/s1/w1
+{{"harness":"claude","entries":[{{"kind":"assistant","text":"All tests pass, ready to wrap."}}]}}"#,
+            protocol::DATA
+        ));
+
+        let render = |app: &mut App| {
+            let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+            terminal.draw(|f| app.draw(f)).unwrap();
+            let buf = terminal.backend().buffer();
+            (0..30)
+                .map(|y| (0..100).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // 1. Transcript lens shows the Executive Brief card for a settled task.
+        app.selected = app.rows.iter().position(|&i| i == Item::Tab(0));
+        let screen = render(&mut app);
+        assert!(
+            screen.contains("Executive Brief")
+                && screen.contains("Extract executive brief on settled"),
+            "{screen}"
+        );
+        assert!(screen.contains("cargo test --workspace (pass)"), "{screen}");
+
+        // 2. ctrl-l switches to Lens::Brief with full brief + scrollback text.
+        app.key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
+        assert_eq!(app.lens, changes::Lens::Brief);
+        let brief_screen = render(&mut app);
+        assert!(
+            brief_screen.contains("crates/core/src/brief.rs (+90 -0)"),
+            "{brief_screen}"
+        );
+        assert!(
+            app.transcript_text()
+                .unwrap()
+                .0
+                .iter()
+                .any(|l| l.contains("1 uncommitted file"))
+        );
+
+        // 3. Genuinely ended task in View::Archive renders its saved stop_task brief in preview.
+        app.set_view(View::Archive);
+        app.selected = app.rows.iter().position(|&i| i == Item::Task(1));
+        assert!(
+            app.selected.is_some(),
+            "ended task should appear in Archive"
+        );
+        let archive_screen = render(&mut app);
+        assert!(
+            archive_screen.contains("Executive Brief"),
+            "{archive_screen}"
+        );
+        assert!(
+            archive_screen.contains("Archived summary from stop_task"),
+            "{archive_screen}"
+        );
+        assert!(archive_screen.contains("stop_task"), "{archive_screen}");
     }
 }

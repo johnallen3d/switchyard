@@ -338,6 +338,24 @@ impl State {
         }
     }
 
+    /// Record a freshly computed `brief` on a task in memory so connected
+    /// pickers and MCP callers see it immediately without waiting for the
+    /// next registry poll.
+    pub fn set_brief(&mut self, task: &Value, brief: Value) -> bool {
+        let Some(list) = self.tasks.list.as_mut() else {
+            return false;
+        };
+        if let Some(entry) = list
+            .iter_mut()
+            .find(|t| switchyard_core::tasks::same_task(t, task))
+            && entry.get("brief") != Some(&brief)
+        {
+            entry["brief"] = brief;
+            return true;
+        }
+        false
+    }
+
     /// Record a user-facing alert for connected pickers to show as an error
     /// toast, kept in snapshots for `ALERT_TTL`.
     pub fn set_alert(&mut self, text: &str, now: Instant) -> bool {
@@ -503,7 +521,7 @@ impl Shared {
             (state.due_wakes(), state.due_notices())
         };
         wakes::start(self, jobs);
-        notices::start(notes);
+        notices::start(self, notes);
     }
 }
 

@@ -15,6 +15,7 @@ use std::time::Duration;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
+use switchyard_core::brief::ExecutiveBrief;
 use switchyard_ui::Palette;
 use switchyard_ui::draw::str_width;
 
@@ -31,17 +32,19 @@ pub const REFRESH: Duration = Duration::from_secs(5);
 pub enum Lens {
     #[default]
     Transcript,
+    Brief,
     Diff,
     Commits,
 }
 
 impl Lens {
-    pub const ALL: [Lens; 3] = [Lens::Transcript, Lens::Diff, Lens::Commits];
+    pub const ALL: [Lens; 4] = [Lens::Transcript, Lens::Brief, Lens::Diff, Lens::Commits];
 
     /// The one ctrl-l moves to.
     pub fn next(self) -> Lens {
         match self {
-            Lens::Transcript => Lens::Diff,
+            Lens::Transcript => Lens::Brief,
+            Lens::Brief => Lens::Diff,
             Lens::Diff => Lens::Commits,
             Lens::Commits => Lens::Transcript,
         }
@@ -50,6 +53,7 @@ impl Lens {
     pub fn name(self) -> &'static str {
         match self {
             Lens::Transcript => "Transcript",
+            Lens::Brief => "Brief",
             Lens::Diff => "Diff",
             Lens::Commits => "Commits",
         }
@@ -384,6 +388,150 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
+/// Summary metadata for a brief's header line (e.g. `settled · 2m · 3 files · 2 checks`).
+#[must_use]
+pub fn brief_summary(brief: &ExecutiveBrief, now: u64) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !brief.source.is_empty() {
+        parts.push(brief.source.clone());
+    }
+    if brief.generated_at > 0 && now >= brief.generated_at {
+        parts.push(age(now.saturating_sub(brief.generated_at)));
+    }
+    if !brief.files_touched.is_empty() {
+        parts.push(plural(brief.files_touched.len() as u64, "file"));
+    }
+    if !brief.checks_run.is_empty() {
+        parts.push(plural(brief.checks_run.len() as u64, "check"));
+    }
+    if !brief.shortcuts_risks.is_empty() {
+        parts.push(plural(brief.shortcuts_risks.len() as u64, "risk"));
+    }
+    parts.join(" · ")
+}
+
+/// Full styled rendering of an `ExecutiveBrief` for `Lens::Brief` and tabless
+/// or ended tasks.
+#[must_use]
+pub fn brief_lines(
+    brief: &ExecutiveBrief,
+    width: usize,
+    now: u64,
+    p: &Palette,
+) -> Vec<Line<'static>> {
+    let w = width.max(1);
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let meta = brief_summary(brief, now);
+    if !meta.is_empty() {
+        out.push(Line::styled(meta, Style::new().fg(p.muted)));
+        out.push(Line::default());
+    }
+    render_brief_sections(&mut out, brief, w, p, false);
+    out
+}
+
+/// Compact **Executive Brief** card appended at the bottom of the `Transcript`
+/// lens when a task is settled (`idle` / `done`).
+#[must_use]
+pub fn brief_card_lines(brief: &ExecutiveBrief, width: usize, p: &Palette) -> Vec<Line<'static>> {
+    let w = width.max(1);
+    let mut out: Vec<Line<'static>> = Vec::new();
+    out.push(Line::default());
+    let title = "── Executive Brief ";
+    let used = str_width(title);
+    out.push(Line::from(vec![
+        Span::styled("── ", Style::new().fg(p.overlay)),
+        Span::styled(
+            "Executive Brief ",
+            Style::new().fg(p.iris).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            "─".repeat(w.saturating_sub(used)),
+            Style::new().fg(p.overlay),
+        ),
+    ]));
+    render_brief_sections(&mut out, brief, w, p, true);
+    out
+}
+
+fn render_brief_sections(
+    out: &mut Vec<Line<'static>>,
+    brief: &ExecutiveBrief,
+    width: usize,
+    p: &Palette,
+    compact: bool,
+) {
+    let sections = [
+        (
+            "Behavior changed",
+            &brief.behavior_changed,
+            p.iris,
+            p.text,
+            false,
+        ),
+        (
+            "Files touched",
+            &brief.files_touched,
+            p.iris,
+            p.subtle,
+            false,
+        ),
+        ("Checks run", &brief.checks_run, p.iris, p.text, true),
+        (
+            "Shortcuts & risks",
+            &brief.shortcuts_risks,
+            p.gold,
+            p.gold,
+            false,
+        ),
+    ];
+    let mut first = true;
+    for (title, items, head_color, item_color, is_checks) in sections {
+        if items.is_empty() {
+            continue;
+        }
+        if !first && !compact {
+            out.push(Line::default());
+        }
+        first = false;
+        out.push(Line::styled(
+            title,
+            Style::new().fg(head_color).add_modifier(Modifier::BOLD),
+        ));
+        for item in items {
+            let color = if is_checks && item.ends_with("(pass)") {
+                p.foam
+            } else if is_checks && item.ends_with("(fail)") {
+                p.love
+            } else {
+                item_color
+            };
+            push_wrapped_bullet(out, "• ", item, width, Style::new().fg(color), p);
+        }
+    }
+}
+
+fn push_wrapped_bullet(
+    out: &mut Vec<Line<'static>>,
+    prefix: &str,
+    text: &str,
+    width: usize,
+    style: Style,
+    p: &Palette,
+) {
+    let pw = str_width(prefix);
+    let body_w = width.saturating_sub(pw).max(1);
+    let indent = " ".repeat(pw);
+    for (i, row) in preview::wrap(text, body_w).into_iter().enumerate() {
+        let lead = if i == 0 {
+            Span::styled(prefix.to_string(), Style::new().fg(p.muted))
+        } else {
+            Span::raw(indent.clone())
+        };
+        out.push(Line::from(vec![lead, Span::styled(row, style)]));
+    }
+}
+
 /// Fetch the changes the standalone picker wants (sent on `asks`), once
 /// the highlight settles and every REFRESH after; see `preview::follow`.
 pub fn follow(asks: &Receiver<Option<Pane>>, tx: &Sender<String>) {
@@ -477,6 +625,44 @@ mod tests {
 
     #[test]
     fn ctrl_g_cycles_back_to_the_transcript() {
-        assert_eq!(Lens::Transcript.next().next().next(), Lens::Transcript);
+        assert_eq!(Lens::Transcript.next(), Lens::Brief);
+        assert_eq!(Lens::Brief.next(), Lens::Diff);
+        assert_eq!(Lens::Diff.next(), Lens::Commits);
+        assert_eq!(Lens::Commits.next(), Lens::Transcript);
+    }
+
+    #[test]
+    fn brief_lines_and_card_render_sections() {
+        let p = Palette::load();
+        let brief = ExecutiveBrief {
+            files_touched: vec!["crates/core/src/brief.rs (+120 -0)".into()],
+            behavior_changed: vec!["Attach executive brief on settled".into()],
+            checks_run: vec!["cargo test --workspace (pass)".into()],
+            shortcuts_risks: vec!["1 uncommitted file in worktree".into()],
+            generated_at: 1000,
+            source: "settled".into(),
+        };
+        let rendered: Vec<String> = brief_lines(&brief, 60, 1120, &p).iter().map(text).collect();
+        assert!(rendered[0].contains("settled"));
+        assert!(rendered.iter().any(|l| l == "Behavior changed"));
+        assert!(
+            rendered
+                .iter()
+                .any(|l| l.contains("Attach executive brief on settled"))
+        );
+        assert!(
+            rendered
+                .iter()
+                .any(|l| l.contains("cargo test --workspace (pass)"))
+        );
+        assert!(
+            rendered
+                .iter()
+                .any(|l| l.contains("1 uncommitted file in worktree"))
+        );
+
+        let card: Vec<String> = brief_card_lines(&brief, 50, &p).iter().map(text).collect();
+        assert!(card.iter().any(|l| l.contains("Executive Brief")));
+        assert!(card.iter().any(|l| l.contains("Files touched")));
     }
 }

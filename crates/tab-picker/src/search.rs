@@ -1385,6 +1385,7 @@ mod tests {
             wake_at: 0,
             tab: None,
             parent_window: String::new(),
+            brief: None,
         }
     }
 
