@@ -331,41 +331,43 @@ fn extract_heading_risks(text: &str) -> Vec<String> {
 
 fn extract_markdown_items(text: &str, want_risks: bool, max: usize) -> Vec<String> {
     let lines: Vec<&str> = text.lines().collect();
-    let mut out = Vec::new();
+    let mut out: Vec<String> = Vec::new();
     let mut in_fence = false;
-    let mut in_risk_section = false;
+    let mut section = Section::Behavior;
     let mut in_table = false;
+    let mut skip_deeper_than: Option<usize> = None;
     for (i, raw) in lines.iter().enumerate() {
         let trimmed = raw.trim();
         if trimmed.starts_with("```") {
             in_fence = !in_fence;
             in_table = false;
+            skip_deeper_than = None;
             continue;
         }
         if in_fence || trimmed.is_empty() {
             in_table = false;
             continue;
         }
-        let line = strip_blockquote(trimmed);
+        let (indent, line) = strip_blockquote_indent(raw);
         if line.is_empty() || is_horizontal_rule(line) {
             in_table = false;
+            skip_deeper_than = None;
             continue;
         }
         if is_table_separator(line) {
             in_table = true;
+            skip_deeper_than = None;
             continue;
         }
-        if line.contains('|')
-            && lines
-                .get(i + 1)
-                .is_some_and(|next| is_table_separator(strip_blockquote(next.trim())))
-        {
+        if line.contains('|') && next_is_table_separator(&lines, i) {
             in_table = false;
+            skip_deeper_than = None;
             continue;
         }
         if let Some(heading) = heading_text(line) {
-            in_risk_section = is_risk_heading(heading);
+            section = classify_heading(heading);
             in_table = false;
+            skip_deeper_than = None;
             continue;
         }
         let is_table_data = if in_table && has_unquoted_pipe(line) {
@@ -374,31 +376,139 @@ fn extract_markdown_items(text: &str, want_risks: bool, max: usize) -> Vec<Strin
             in_table = false;
             looks_like_table_row(line)
         };
-        if in_risk_section != want_risks {
+        let target_section = if want_risks {
+            section == Section::Risk
+        } else {
+            section == Section::Behavior
+        };
+        if !target_section {
             continue;
         }
-        let cleaned = if is_table_data {
+        let (is_bullet, cleaned) = if is_table_data {
+            skip_deeper_than = None;
             let Some(row) = format_table_row(line) else {
                 continue;
             };
-            row
+            (false, unwrap_file_links(&row))
         } else {
-            strip_bullet(line).to_string()
+            if let Some(parent_indent) = skip_deeper_than {
+                if indent > parent_indent {
+                    if let Some(prev) = out.last_mut() {
+                        *prev = strip_trailing_colon(prev);
+                    }
+                    continue;
+                }
+                skip_deeper_than = None;
+            }
+            let (is_bullet, body) = strip_bullet_flag(line);
+            (is_bullet, unwrap_file_links(body))
         };
-        let keep = if want_risks {
-            let lower = cleaned.to_ascii_lowercase();
-            !cleaned.is_empty() && !matches!(lower.as_str(), "none" | "none." | "n/a" | "n/a.")
-        } else {
-            !cleaned.is_empty() && !is_generic_boilerplate(&cleaned)
-        };
-        if keep {
-            out.push(clip_markdown(&cleaned, MAX_BULLET_CHARS));
+        let cleaned = cleaned.trim();
+        if !is_table_data && is_lead_in_label(cleaned) {
+            continue;
+        }
+        if should_keep_item(cleaned, want_risks) {
+            out.push(cleaned.to_string());
+            skip_deeper_than = is_bullet.then_some(indent);
             if out.len() >= max {
                 break;
             }
         }
     }
-    out
+    if let Some(last) = out.last_mut() {
+        *last = strip_trailing_colon(last);
+    }
+    out.into_iter()
+        .map(|item| clip_markdown(&item, MAX_BULLET_CHARS))
+        .collect()
+}
+
+fn next_is_table_separator(lines: &[&str], idx: usize) -> bool {
+    lines
+        .get(idx + 1)
+        .is_some_and(|next| is_table_separator(strip_blockquote(next.trim())))
+}
+
+fn should_keep_item(cleaned: &str, want_risks: bool) -> bool {
+    if cleaned.is_empty() {
+        return false;
+    }
+    if want_risks {
+        let lower = cleaned.to_ascii_lowercase();
+        !matches!(lower.as_str(), "none" | "none." | "n/a" | "n/a.")
+    } else {
+        !is_generic_boilerplate(cleaned)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Behavior,
+    Risk,
+    Skip,
+}
+
+fn classify_heading(heading: &str) -> Section {
+    if is_risk_heading(heading) {
+        Section::Risk
+    } else if is_skip_heading(heading) {
+        Section::Skip
+    } else {
+        Section::Behavior
+    }
+}
+
+fn is_skip_heading(heading: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "checks",
+        "checks run",
+        "checks actually run",
+        "verification",
+        "validation",
+        "local validation",
+        "tests",
+        "tests run",
+        "testing",
+        "test results",
+        "commands",
+        "commands run",
+        "files",
+        "files changed",
+        "changed files",
+        "files touched",
+        "modified files",
+        "changed paths",
+        "attribution",
+        "implementation attribution",
+        "handoff",
+        "how to try",
+        "try it",
+        "try the change",
+        "commands to try",
+        "checkout",
+        "checkout & commands",
+        "next steps",
+        "links",
+        "references",
+    ];
+    let lower = heading.trim().trim_end_matches(':').to_ascii_lowercase();
+    if EXACT.contains(&lower.as_str()) {
+        return true;
+    }
+    [
+        "checks run",
+        "checks actually run",
+        "implementation attribution",
+        "changed paths",
+        "files changed",
+        "changed files",
+        "files touched",
+        "how to try",
+        "commands to try",
+        "local validation",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
 }
 
 fn heading_text(line: &str) -> Option<&str> {
@@ -436,6 +546,35 @@ pub fn strip_blockquote(mut line: &str) -> &str {
             return trimmed;
         }
     }
+}
+
+/// Strip leading blockquote `>` prefixes while preserving the remaining
+/// line's indentation column count (spaces = 1, tabs = 4) and trimmed content.
+fn strip_blockquote_indent(mut line: &str) -> (usize, &str) {
+    loop {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix('>') {
+            line = rest.strip_prefix(' ').unwrap_or(rest);
+        } else {
+            break;
+        }
+    }
+    let mut indent = 0usize;
+    let mut byte_idx = 0usize;
+    for (i, ch) in line.char_indices() {
+        match ch {
+            ' ' => {
+                indent += 1;
+                byte_idx = i + 1;
+            }
+            '\t' => {
+                indent += 4;
+                byte_idx = i + 1;
+            }
+            _ => break,
+        }
+    }
+    (indent, line[byte_idx..].trim_end())
 }
 
 /// Whether `line` is a markdown thematic break / horizontal rule (`---`, `***`, `___`).
@@ -547,22 +686,141 @@ pub fn format_table_row(line: &str) -> Option<String> {
     (!cells.is_empty()).then(|| cells.join(" · "))
 }
 
-fn strip_bullet(line: &str) -> &str {
-    let s = line
+fn strip_bullet_flag(line: &str) -> (bool, &str) {
+    if let Some(rest) = line
         .strip_prefix("- ")
         .or_else(|| line.strip_prefix("* "))
         .or_else(|| line.strip_prefix("• "))
-        .unwrap_or(line);
-    // Strip numbered list prefix like "1. " or "2) ".
-    let digits = s.bytes().take_while(u8::is_ascii_digit).count();
-    if digits > 0
-        && let Some(rest) = s[digits..]
-            .strip_prefix(". ")
-            .or_else(|| s[digits..].strip_prefix(") "))
     {
-        return rest.trim();
+        return (true, rest.trim());
     }
-    s.trim()
+    // Strip numbered list prefix like "1. " or "2) ".
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0
+        && let Some(rest) = line[digits..]
+            .strip_prefix(". ")
+            .or_else(|| line[digits..].strip_prefix(") "))
+    {
+        return (true, rest.trim());
+    }
+    (false, line.trim())
+}
+
+/// Replace local `[label](file://...)` markdown links with just `label` while
+/// leaving inline code spans and web links (`http://`/`https://`) untouched.
+#[must_use]
+pub fn unwrap_file_links(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        match bytes[i] {
+            b'\\' => {
+                let end = next_escaped_end(s, i);
+                out.push_str(&s[i..end]);
+                i = end;
+            }
+            b'`' => {
+                if let Some((end, _, _)) = parse_code_span(s, i) {
+                    out.push_str(&s[i..end]);
+                    i = end;
+                } else {
+                    out.push('`');
+                    i += 1;
+                }
+            }
+            b'[' => {
+                if let Some((end, label, url, _)) = parse_link(s, i) {
+                    if url.len() >= 7 && url[..7].eq_ignore_ascii_case("file://") {
+                        out.push_str(label);
+                    } else {
+                        out.push_str(&s[i..end]);
+                    }
+                    i = end;
+                } else {
+                    out.push('[');
+                    i += 1;
+                }
+            }
+            _ => {
+                let Some(ch) = s[i..].chars().next() else {
+                    break;
+                };
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    out
+}
+
+/// Whether `s` is a pure label or short lead-in ending in `:` (such as
+/// `Today:`, `What the helpers found:`, `**These break for sure:**`, or
+/// `**a.rs** & **b.rs**:`) rather than a substantive standalone summary item.
+#[must_use]
+pub fn is_lead_in_label(s: &str) -> bool {
+    let mut segs = Vec::new();
+    tokenize_inline(s.trim(), &mut segs);
+    let mut visible = String::new();
+    for seg in &segs {
+        match *seg {
+            Seg::Space(sp) | Seg::Plain(sp) => visible.push_str(sp),
+            Seg::Code { raw, ticks, .. } => visible.push_str(&raw[ticks..raw.len() - ticks]),
+            Seg::Link { label, .. } => visible.push_str(label),
+            Seg::Open(_) | Seg::Close(_) => {}
+        }
+    }
+    let trimmed = visible.trim();
+    let Some(body) = trimmed.strip_suffix(':') else {
+        return false;
+    };
+    let body = body.trim();
+    if body.is_empty() {
+        return true;
+    }
+    let words = body.split_whitespace().count();
+    if words <= 5 && body.chars().count() <= 45 {
+        return true;
+    }
+    // Styled group header (e.g. `**crates/core/src/a.rs** & **crates/core/src/b.rs**:`):
+    // every non-connector token is inside bold, inline code, or a link.
+    let mut bold_depth = 0usize;
+    let mut saw_styled = false;
+    for seg in &segs {
+        match *seg {
+            Seg::Open("**" | "__" | "***") => bold_depth += 1,
+            Seg::Close("**" | "__" | "***") => {
+                bold_depth = bold_depth.saturating_sub(1);
+            }
+            Seg::Code { .. } | Seg::Link { .. } => saw_styled = true,
+            Seg::Plain(_) if bold_depth > 0 => saw_styled = true,
+            Seg::Plain(text) => {
+                let core = text.trim_matches(|c: char| matches!(c, ':' | ',' | ';' | '(' | ')'));
+                let lower = core.to_ascii_lowercase();
+                if !core.is_empty()
+                    && !matches!(
+                        lower.as_str(),
+                        "&" | "/" | "+" | "-" | "—" | "–" | "and" | "or" | "in" | "for" | "with"
+                    )
+                {
+                    return false;
+                }
+            }
+            Seg::Space(_) | Seg::Open(_) | Seg::Close(_) => {}
+        }
+    }
+    saw_styled
+}
+
+/// Remove a dangling trailing `:` from a standalone summary bullet.
+#[must_use]
+pub fn strip_trailing_colon(s: &str) -> String {
+    let trimmed = s.trim_end();
+    if let Some(stripped) = trimmed.strip_suffix(':') {
+        stripped.trim_end().to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn push_unique(list: &mut Vec<String>, item: String) {
@@ -820,6 +1078,7 @@ fn clip_markdown(s: &str, max: usize) -> String {
     let mut open_delims: Vec<&str> = Vec::new();
     let mut used = 0usize;
     let mut pending_space: Option<&str> = None;
+    let mut last_sentence_end: Option<(usize, usize)> = None;
     let mut idx = 0;
 
     while idx < segs.len() {
@@ -845,7 +1104,16 @@ fn clip_markdown(s: &str, max: usize) -> String {
                 emit_seg(seg, &mut out, &mut open_delims);
             }
             used += group_vis;
+            if open_delims.is_empty() && idx < segs.len() && group_ends_sentence(group) {
+                last_sentence_end = Some((out.len(), used));
+            }
         } else {
+            if let Some((byte_len, sent_vis)) = last_sentence_end
+                && sent_vis * 2 >= max
+            {
+                out.truncate(byte_len);
+                return out;
+            }
             if used == 0 {
                 clip_first_group(group, max, &mut out, &mut open_delims);
             }
@@ -858,6 +1126,36 @@ fn clip_markdown(s: &str, max: usize) -> String {
     }
     out.push('…');
     out
+}
+
+fn group_ends_sentence(group: &[Seg<'_>]) -> bool {
+    let last_content = group
+        .iter()
+        .rev()
+        .find(|s| !matches!(s, Seg::Close(_) | Seg::Open(_)));
+    let Some(Seg::Plain(tail)) = last_content else {
+        return false;
+    };
+    let Some(punct) = tail.chars().next_back() else {
+        return false;
+    };
+    if !matches!(punct, '.' | '!' | '?') || tail.ends_with("..") {
+        return false;
+    }
+    if punct == '.' {
+        let lower = tail.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "e.g." | "i.e." | "etc." | "vs." | "mr." | "mrs." | "ms." | "dr."
+        ) {
+            return false;
+        }
+        let stem = &tail[..tail.len() - 1];
+        if !stem.is_empty() && stem.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+    }
+    true
 }
 
 fn emit_seg<'a>(seg: &Seg<'a>, out: &mut String, open_delims: &mut Vec<&'a str>) {
@@ -1193,6 +1491,108 @@ in **Switchyard** (`crates/core/src/brief.rs`) without truncating.";
         assert_eq!(
             clip_markdown(escaped_utf8, 26),
             "**alpha \\— beta** and [caf\\é](https://example.com/\\é)…"
+        );
+
+        // Prefer a complete sentence boundary in the second half of the budget
+        // over chopping a new sentence mid-clause.
+        let sentences = "\
+`mise run update-bases-list` (`dataops/mise.toml:76-78`) runs `src/common/update_bases_list.py:19`. \
+That script copies global-catalog's root `bases.json` through `gh api`. \
+RWX runs it on a nightly schedule and fails if stale.";
+        assert_eq!(
+            clip_markdown(sentences, MAX_BULLET_CHARS),
+            "`mise run update-bases-list` (`dataops/mise.toml:76-78`) runs `src/common/update_bases_list.py:19`. That script copies global-catalog's root `bases.json` through `gh api`."
+        );
+
+        // Common abbreviations like `e.g.` are not treated as sentence endings.
+        let abbrev =
+            "Updates all configured hosts, e.g. Omarchy, Miller, Drummer, and Mac during rollout.";
+        assert_eq!(
+            clip_markdown(abbrev, 50),
+            "Updates all configured hosts, e.g. Omarchy,…"
+        );
+    }
+
+    #[test]
+    fn extracts_readable_behavior_from_nested_markdown_and_skips_noise_sections() {
+        let transcript = json!({
+            "entries": [
+                {"kind": "user", "text": "Implement status tags"},
+                {
+                    "kind": "assistant",
+                    "text": "\
+Added fast, deterministic status tags (`status_tags`) to MCP `read_task` for [fizzy:1660](https://app.fizzy.do/6284043/cards/1660).
+
+- **[crates/core/src/status_tags.rs](file:///home/johna/dev/src/playground/switchyard/.worktrees/t/crates/core/src/status_tags.rs)** & **[crates/core/src/lib.rs](file:///home/johna/dev/src/playground/switchyard/.worktrees/t/crates/core/src/lib.rs)**:
+  - Added zero-LLM deterministic `status_tags::classify(&task, &log)` returning ordered triage tags (highest urgency first):
+    - `blocked-on-auth` (shared browser `:6901`/CAPTCHA/2FA blockers)
+    - `stuck-in-clippy` (repeated clippy errors)
+- **[crates/server/src/mcp.rs](file:///home/johna/dev/src/playground/switchyard/.worktrees/t/crates/server/src/mcp.rs)**:
+  - Attached `status_tags` to `read_task` and lowered `entries` minimum from `1` to `0`.
+- **[README.md](file:///home/johna/dev/src/playground/switchyard/.worktrees/t/README.md)**:
+  - Documented `status_tags` and `entries: 0` in [README.md](file:///home/johna/dev/src/playground/switchyard/.worktrees/t/README.md).
+
+## Checks run
+- `cargo test --workspace`
+
+## Implementation attribution
+- Branch: `feature/read-task-status-tags`
+
+## Validation gaps
+- Not tested against a live running `switchyard-server`."
+                }
+            ]
+        });
+        let brief = ExecutiveBrief::extract(&transcript, None, None, "settled", 300);
+        assert_eq!(
+            brief.behavior_changed,
+            vec![
+                "Added fast, deterministic status tags (`status_tags`) to MCP `read_task` for [fizzy:1660](https://app.fizzy.do/6284043/cards/1660).",
+                "Added zero-LLM deterministic `status_tags::classify(&task, &log)` returning ordered triage tags (highest urgency first)",
+                "Attached `status_tags` to `read_task` and lowered `entries` minimum from `1` to `0`.",
+                "Documented `status_tags` and `entries: 0` in README.md.",
+            ]
+        );
+        assert_eq!(
+            brief.shortcuts_risks,
+            vec!["Not tested against a live running `switchyard-server`."]
+        );
+    }
+
+    #[test]
+    fn skips_short_lead_ins_and_non_behavior_sections() {
+        let transcript = json!({
+            "entries": [
+                {"kind": "user", "text": "Report findings"},
+                {
+                    "kind": "assistant",
+                    "text": "\
+Done: **Q1 = A.** Supplier keys are unique across all partners.
+
+What the helpers found:
+- `ag_vend` is the real data key.
+- **These break for sure:**
+  - `intake/app/workflows.py` assumes `agvend`.
+
+Today:
+I told her to:
+
+## Changed files
+- `crates/core/src/brief.rs`
+
+## How to try
+- Run `cargo test`"
+                }
+            ]
+        });
+        let brief = ExecutiveBrief::extract(&transcript, None, None, "settled", 301);
+        assert_eq!(
+            brief.behavior_changed,
+            vec![
+                "Done: **Q1 = A.** Supplier keys are unique across all partners.",
+                "`ag_vend` is the real data key.",
+                "`intake/app/workflows.py` assumes `agvend`.",
+            ]
         );
     }
 }

@@ -16,8 +16,8 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
 use switchyard_core::brief::{
-    ExecutiveBrief, format_table_row, is_horizontal_rule, is_table_separator, looks_like_table_row,
-    strip_blockquote,
+    ExecutiveBrief, format_table_row, is_horizontal_rule, is_lead_in_label, is_table_separator,
+    looks_like_table_row, strip_blockquote, strip_trailing_colon, unwrap_file_links,
 };
 use switchyard_ui::Palette;
 use switchyard_ui::draw::str_width;
@@ -495,17 +495,15 @@ fn render_brief_sections(
     let behavior = clean_prose_items(&brief.behavior_changed);
     if !behavior.is_empty() {
         section(out, "Behavior changed", p.iris);
-        for item in &behavior {
-            push_markdown_bullet(
-                out,
-                "• ",
-                Style::new().fg(p.muted),
-                item,
-                width,
-                Style::new().fg(p.text),
-                p,
-            );
-        }
+        push_markdown_bullets(
+            out,
+            "• ",
+            Style::new().fg(p.iris),
+            &behavior,
+            width,
+            Style::new().fg(p.text),
+            p,
+        );
     }
 
     if !brief.checks_run.is_empty() {
@@ -518,23 +516,22 @@ fn render_brief_sections(
     let risks = clean_prose_items(&brief.shortcuts_risks);
     if !risks.is_empty() {
         section(out, "Shortcuts & risks", p.gold);
-        for item in &risks {
-            push_markdown_bullet(
-                out,
-                "• ",
-                Style::new().fg(p.muted),
-                item,
-                width,
-                Style::new().fg(p.gold),
-                p,
-            );
-        }
+        push_markdown_bullets(
+            out,
+            "• ",
+            Style::new().fg(p.gold),
+            &risks,
+            width,
+            Style::new().fg(p.gold),
+            p,
+        );
     }
 }
 
 /// Clean legacy persisted bullets at render time: skip horizontal rules, table
-/// divider rows, and header rows immediately preceding a divider row; reformat
-/// raw pipe-delimited table rows and strip blockquote markers.
+/// divider rows, header rows immediately preceding a divider row, and pure
+/// label/lead-in stubs; unwrap `file://` links, strip dangling trailing colons,
+/// reformat raw pipe-delimited table rows, and strip blockquote markers.
 fn clean_prose_items(items: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(items.len());
     for (i, raw) in items.iter().enumerate() {
@@ -549,12 +546,28 @@ fn clean_prose_items(items: &[String]) -> Vec<String> {
         {
             continue;
         }
-        if looks_like_table_row(line) {
-            if let Some(formatted) = format_table_row(line) {
-                out.push(formatted);
-            }
+        let cleaned = if looks_like_table_row(line) {
+            let Some(formatted) = format_table_row(line) else {
+                continue;
+            };
+            unwrap_file_links(&formatted)
         } else {
-            out.push(line.to_string());
+            let unwrapped = unwrap_file_links(line);
+            if is_lead_in_label(&unwrapped) {
+                continue;
+            }
+            let next_is_url = items.get(i + 1).is_some_and(|next| {
+                let n = strip_blockquote(next.trim());
+                n.starts_with("http://") || n.starts_with("https://")
+            });
+            if next_is_url {
+                unwrapped.trim().to_string()
+            } else {
+                strip_trailing_colon(&unwrapped)
+            }
+        };
+        if !cleaned.is_empty() {
+            out.push(cleaned);
         }
     }
     out
@@ -580,18 +593,28 @@ fn push_prefixed_rows(
     }
 }
 
-fn push_markdown_bullet(
+fn push_markdown_bullets(
     out: &mut Vec<Line<'static>>,
     prefix: &str,
     prefix_style: Style,
-    text: &str,
+    items: &[String],
     width: usize,
     base_style: Style,
     p: &Palette,
 ) {
     let body_w = width.saturating_sub(str_width(prefix)).max(1);
-    let rows = preview::inline_markdown(text, body_w, base_style, p);
-    push_prefixed_rows(out, prefix, prefix_style, rows);
+    let rendered: Vec<Vec<Line<'static>>> = items
+        .iter()
+        .map(|item| preview::inline_markdown(item, body_w, base_style, p))
+        .filter(|rows| !rows.is_empty())
+        .collect();
+    let spaced = rendered.iter().any(|rows| rows.len() > 1);
+    for (i, rows) in rendered.into_iter().enumerate() {
+        if spaced && i > 0 {
+            out.push(Line::default());
+        }
+        push_prefixed_rows(out, prefix, prefix_style, rows);
+    }
 }
 
 fn push_wrapped_spans(
@@ -927,5 +950,44 @@ mod tests {
         assert!(card[1].starts_with("── Executive Brief"));
         assert_eq!(str_width(&card[1]), 26);
         assert!(!card[1].contains("1 check"));
+    }
+
+    #[test]
+    fn brief_cleans_legacy_label_stubs_and_separates_wrapped_bullets() {
+        let p = Palette::load();
+        let brief = ExecutiveBrief {
+            behavior_changed: vec![
+                "Added fast status tags (`status_tags`) to MCP `read_task` for **[fizzy:1660](https://app.fizzy.do/6284043/cards/1660)**.".into(),
+                "**[crates/core/src/status_tags.rs](file:///home/johna/dev/src/playground/switchyard/.worktrees/t/crates/core/src/status_tags.rs)** & **[crates/core/src/lib.rs](file:///home/johna/dev/src/playground/switchyard/.worktrees/t/crates/core/src/lib.rs)**:".into(),
+                "What the helpers found:".into(),
+                "Added zero-LLM deterministic `status_tags::classify(&task, &log)` returning ordered triage tags (highest urgency first):".into(),
+            ],
+            ..Default::default()
+        };
+        let lines = brief_lines(&brief, 56, 0, &p);
+        let rows: Vec<String> = lines.iter().map(text).collect();
+        // Pure file-header and short lead-in stubs are dropped; no raw links/markdown leak.
+        for r in &rows {
+            assert!(!r.contains("file:///"), "{rows:?}");
+            assert!(!r.contains("https://"), "{rows:?}");
+            assert!(!r.contains("**"), "{rows:?}");
+            assert!(!r.contains('`'), "{rows:?}");
+            assert!(!r.contains("status_tags.rs"), "{rows:?}");
+            assert!(!r.contains("What the helpers found"), "{rows:?}");
+        }
+        // Dangling trailing colon is stripped from the kept bullet.
+        assert!(
+            rows.last()
+                .is_some_and(|r| r.ends_with("(highest urgency first)")),
+            "{rows:?}"
+        );
+        // Wrapped bullets have a blank line between them for readability.
+        let bullet_indices: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| r.starts_with("• ").then_some(i))
+            .collect();
+        assert_eq!(bullet_indices.len(), 2, "{rows:?}");
+        assert_eq!(rows[bullet_indices[1] - 1], "", "{rows:?}");
     }
 }

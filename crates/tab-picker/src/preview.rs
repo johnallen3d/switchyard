@@ -499,15 +499,16 @@ fn quote_depth(spans: &[Span<'_>]) -> usize {
     }
 }
 
-/// Drops the ` (destination)` tui-markdown puts after a link's text: a
-/// plain ` (`, the destination in the link style, and `)`.
+/// Drops the ` (destination)` tui-markdown puts after a link's text: ` (` and
+/// `)` in the enclosing inline style around the destination patched with the
+/// link style.
 fn drop_link_targets(spans: &mut Vec<Span<'_>>, link: Style) {
     let mut i = 0;
     while i + 2 < spans.len() {
         if spans[i].content == " ("
-            && spans[i].style == Style::default()
-            && spans[i + 1].style == link
             && spans[i + 2].content == ")"
+            && spans[i].style == spans[i + 2].style
+            && spans[i + 1].style == spans[i].style.patch(link)
         {
             spans.drain(i..i + 3);
         } else {
