@@ -1324,7 +1324,7 @@ fn assignee(item: &OpenItem) -> String {
 }
 
 /// `s` cut to `max` cells, with an ellipsis when cut.
-fn clip(s: &str, max: usize) -> String {
+pub(crate) fn clip(s: &str, max: usize) -> String {
     if str_width(s) <= max {
         return s.to_string();
     }

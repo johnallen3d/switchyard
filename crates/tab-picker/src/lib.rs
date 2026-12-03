@@ -2655,10 +2655,12 @@ impl App {
         };
         let task = self.task_of(item);
         let warn = task.is_some_and(Task::archive_warning);
+        let needs_force = task.is_some_and(Task::archive_needs_force);
         let action = match self.armed {
             Armed::Archive if warn => "ask",
             Armed::Archive => "archive",
-            Armed::Force => "force-archive",
+            Armed::Force if needs_force => "force-archive",
+            Armed::Force => "archive-open-cards",
             Armed::Interrupt => "interrupt",
             Armed::Suspend => "suspend",
             Armed::No => match task {
@@ -6498,20 +6500,91 @@ impl App {
         }
     }
 
+    /// Format a task's unclosed Fizzy cards for the archive confirmation footer,
+    /// returning `(noun, list)` e.g. `("open card", "#1414 \"stop_task…\"")`.
+    fn open_cards_note(cards: &[&model::Link]) -> (&'static str, String) {
+        let all_unverified = cards.iter().all(|c| c.state.is_empty());
+        let noun = match (all_unverified, cards.len()) {
+            (true, 1) => "unverified card",
+            (true, _) => "unverified cards",
+            (false, 1) => "open card",
+            (false, _) => "open cards",
+        };
+        let mut items: Vec<String> = cards
+            .iter()
+            .take(2)
+            .map(|c| {
+                let title = c.title.trim();
+                if title.is_empty() {
+                    format!("#{}", c.reference)
+                } else {
+                    let short = work::clip(title, 36);
+                    format!("#{} \"{short}\"", c.reference)
+                }
+            })
+            .collect();
+        if cards.len() > 2 {
+            items.push(format!("+{}", cards.len() - 2));
+        }
+        (noun, items.join(", "))
+    }
+
+    fn dirty_files_note(t: &Task) -> String {
+        let mut list = t.dirty_files.join(", ");
+        if t.dirty > t.dirty_files.len() as u64 {
+            let _ = write!(list, " +{}", t.dirty - t.dirty_files.len() as u64);
+        }
+        list
+    }
+
+    fn archive_warning_note(t: &Task, open_cards: &[&model::Link]) -> String {
+        let mut parts = Vec::new();
+        if !t.active_layer.is_empty() {
+            parts.push(format!("LIVE LAYER on {}: {}", t.host, t.active_layer));
+        }
+        if t.dirty > 0 {
+            parts.push(format!("uncommitted: {}", Self::dirty_files_note(t)));
+        }
+        if !open_cards.is_empty() {
+            let (noun, list) = Self::open_cards_note(open_cards);
+            parts.push(format!("{noun}: {list}"));
+        }
+        format!(" ({})", parts.join("; "))
+    }
+
+    fn force_warning_note(t: &Task, open_cards: &[&model::Link]) -> String {
+        let mut parts = Vec::new();
+        if t.dirty > 0 {
+            parts.push(format!("throws away {}", Self::dirty_files_note(t)));
+        }
+        if !t.active_layer.is_empty() {
+            if t.dirty > 0 {
+                parts.push(format!(
+                    "deletes LIVE layer {} on {}",
+                    t.active_layer, t.host
+                ));
+            } else {
+                parts.push(format!(
+                    "deletes worktree of LIVE layer {} on {}",
+                    t.active_layer, t.host
+                ));
+            }
+        }
+        if !open_cards.is_empty() {
+            let (noun, list) = Self::open_cards_note(open_cards);
+            parts.push(format!("leaves {noun} {list}"));
+        }
+        format!(" {}", parts.join(" AND "))
+    }
+
     /// The footer while ctrl-x has armed the selected task's archive: what
-    /// Enter will do, and what it throws away.
+    /// Enter will do, and what it throws away or leaves open.
     fn armed_task_spans(&self, t: &Task) -> Vec<Span<'static>> {
         let p = &self.p;
         let mut spans = vec![Span::raw(" ")];
         let key = Style::new().fg(p.love).add_modifier(Modifier::BOLD);
-        let files = || {
-            let mut list = t.dirty_files.join(", ");
-            if t.dirty > t.dirty_files.len() as u64 {
-                let _ = write!(list, " +{}", t.dirty - t.dirty_files.len() as u64);
-            }
-            list
-        };
         let has_layer = !t.active_layer.is_empty();
+        let open_cards = t.open_cards();
         match self.armed {
             Armed::Archive if t.archive_warning() => {
                 spans.push(Span::styled("⏎", key));
@@ -6519,27 +6592,15 @@ impl App {
                     format!(" archive {}", t.label()),
                     Style::new().fg(p.love),
                 ));
-                if has_layer {
-                    let sep = if t.dirty > 0 {
-                        format!(
-                            " (LIVE LAYER on {}: {}; uncommitted: {})",
-                            t.host,
-                            t.active_layer,
-                            files()
-                        )
-                    } else {
-                        format!(" (LIVE LAYER on {}: {})", t.host, t.active_layer)
-                    };
-                    spans.push(Span::styled(
-                        sep,
-                        Style::new().fg(p.love).add_modifier(Modifier::BOLD),
-                    ));
+                let warn_style = if has_layer {
+                    Style::new().fg(p.love).add_modifier(Modifier::BOLD)
                 } else {
-                    spans.push(Span::styled(
-                        format!(" (uncommitted: {})", files()),
-                        Style::new().fg(p.gold),
-                    ));
-                }
+                    Style::new().fg(p.gold)
+                };
+                spans.push(Span::styled(
+                    Self::archive_warning_note(t, &open_cards),
+                    warn_style,
+                ));
                 spans.push(Span::styled(
                     " · other keys cancel",
                     Style::new().fg(p.muted),
@@ -6551,21 +6612,8 @@ impl App {
                     Style::new().fg(p.love).add_modifier(Modifier::BOLD),
                 ));
                 spans.push(Span::styled("⏎", key));
-                let what = match (has_layer, t.dirty > 0) {
-                    (true, true) => format!(
-                        " throws away {} AND deletes LIVE layer {} on {}",
-                        files(),
-                        t.active_layer,
-                        t.host
-                    ),
-                    (true, false) => format!(
-                        " deletes worktree of LIVE layer {} on {}",
-                        t.active_layer, t.host
-                    ),
-                    (false, _) => format!(" throws away {}", files()),
-                };
                 spans.push(Span::styled(
-                    what,
+                    Self::force_warning_note(t, &open_cards),
                     Style::new().fg(p.love).add_modifier(if has_layer {
                         Modifier::BOLD
                     } else {
@@ -7070,7 +7118,7 @@ impl App {
                 self.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
                 return true;
             }
-            "archive" | "force-archive" => {
+            "archive" | "archive-open-cards" | "force-archive" => {
                 let action = pick.action.clone();
                 let host = pick.host.clone();
                 let Some(note) =
@@ -11027,6 +11075,120 @@ mod tests {
             both_footer.contains("flake.nix")
                 && both_footer.contains("LIVE layer feature/home-assistant-skill on omarchy"),
             "{both_footer}"
+        );
+    }
+
+    #[test]
+    fn open_linked_cards_require_archive_confirmation_and_list_cards() {
+        let mut app = inbox();
+        app.paste(&format!(
+            r#"{}tasks
+[{{"host":"omarchy","session_id":"s1","window_id":"w-open",
+   "project":"switchyard","name":"card-open","branch":"feature/card-open",
+   "worktree":"/r/.worktrees/card-open","repo":"/r",
+   "dirty_count":0,"branch_merged":"merged",
+   "links":[{{"kind":"card","system":"fizzy","ref":"1414","url":"https://app.fizzy.do/6284043/cards/1414","title":"stop_task: refuse or warn","state":"open"}}]}},
+ {{"host":"omarchy","session_id":"s1","window_id":"w-closed",
+   "project":"switchyard","name":"card-closed","branch":"feature/card-closed",
+   "worktree":"/r/.worktrees/card-closed","repo":"/r",
+   "dirty_count":0,"branch_merged":"merged",
+   "links":[{{"kind":"card","system":"fizzy","ref":"1684","url":"https://app.fizzy.do/6284043/cards/1684","title":"Done card","state":"closed"}}]}},
+ {{"host":"omarchy","session_id":"s1","window_id":"w-unknown",
+   "project":"switchyard","name":"card-unknown","branch":"feature/card-unknown",
+   "worktree":"/r/.worktrees/card-unknown","repo":"/r",
+   "dirty_count":0,"branch_merged":"merged",
+   "links":[{{"kind":"card","system":"fizzy","ref":"1683","url":"https://app.fizzy.do/6284043/cards/1683","title":"Unverified card"}}]}}]"#,
+            protocol::DATA
+        ));
+
+        // Merged branch with an open card is NOT safe and requires confirmation.
+        assert!(!app.tasks[0].safe(), "open linked card makes task unsafe");
+        assert!(app.tasks[0].archive_warning());
+        assert!(!app.tasks[0].archive_needs_force());
+        // Closed card needs no extra confirmation and counts as safe.
+        assert!(app.tasks[1].safe());
+        assert!(!app.tasks[1].archive_warning());
+        // Unverified card also requires confirmation.
+        assert!(!app.tasks[2].safe());
+        assert!(app.tasks[2].archive_warning());
+
+        let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+
+        // Select the open-card task: first ctrl-x asks and lists the open card.
+        app.selected = app.rows.iter().position(|&i| i == Item::Task(0));
+        app.key(ctrl_x);
+        assert!(app.armed == Armed::Archive);
+        assert!(app.pick().starts_with("ask:"), "{}", app.pick());
+        let first: String = app
+            .armed_task_spans(&app.tasks[0])
+            .into_iter()
+            .map(|s| s.content.into_owned())
+            .collect();
+        assert!(
+            first.contains("open card: #1414 \"stop_task: refuse or warn\""),
+            "{first}"
+        );
+
+        // Second ctrl-x escalates to Armed::Force and dispatches archive-open-cards
+        // (not force-archive, so uncommitted changes are still protected).
+        app.key(ctrl_x);
+        assert!(app.armed == Armed::Force);
+        assert!(
+            app.pick().starts_with("archive-open-cards:"),
+            "{}",
+            app.pick()
+        );
+        let second: String = app
+            .armed_task_spans(&app.tasks[0])
+            .into_iter()
+            .map(|s| s.content.into_owned())
+            .collect();
+        assert!(
+            second.contains("Are you sure?")
+                && second.contains("leaves open card #1414 \"stop_task: refuse or warn\""),
+            "{second}"
+        );
+
+        // When also dirty, confirmation names both and dispatches force-archive.
+        app.tasks[0].dirty = 1;
+        app.tasks[0].dirty_files = vec!["src/lib.rs".into()];
+        assert!(app.pick().starts_with("force-archive:"), "{}", app.pick());
+        let dirty_both: String = app
+            .armed_task_spans(&app.tasks[0])
+            .into_iter()
+            .map(|s| s.content.into_owned())
+            .collect();
+        assert!(
+            dirty_both.contains("throws away src/lib.rs")
+                && dirty_both.contains("leaves open card #1414"),
+            "{dirty_both}"
+        );
+
+        // Closed-card task archives in one confirmation without asking twice.
+        app.armed = Armed::No;
+        app.selected = app.rows.iter().position(|&i| i == Item::Task(1));
+        app.key(ctrl_x);
+        assert!(app.armed == Armed::Archive);
+        assert!(app.pick().starts_with("archive:"), "{}", app.pick());
+
+        // Unverified card labels itself as unverified and escalates to archive-open-cards.
+        app.armed = Armed::No;
+        app.selected = app.rows.iter().position(|&i| i == Item::Task(2));
+        app.key(ctrl_x);
+        let unverified: String = app
+            .armed_task_spans(&app.tasks[2])
+            .into_iter()
+            .map(|s| s.content.into_owned())
+            .collect();
+        assert!(
+            unverified.contains("unverified card: #1683 \"Unverified card\""),
+            "{unverified}"
+        );
+        app.key(ctrl_x);
+        assert!(
+            app.pick().starts_with("archive-open-cards:"),
+            "{}",
+            app.pick()
         );
     }
 

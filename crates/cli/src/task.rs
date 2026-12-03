@@ -114,7 +114,7 @@ pub fn main(args: &[&str]) -> ExitCode {
                 ("switch", []) => Err("switch takes a HARNESS[:MODEL]".into()),
                 ("move", [target]) => actions::move_host(host, session, window, target),
                 ("move", []) => Err("move takes a HOST or auto".into()),
-                ("archive" | "force-archive", []) => {
+                ("archive" | "archive-open-cards" | "force-archive", []) => {
                     actions::archive_family(action, host, session, window)
                 }
                 (_, []) => actions::act(action, host, session, window),

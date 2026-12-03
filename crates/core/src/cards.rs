@@ -38,10 +38,12 @@ const FIZZY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Cache entries no one has asked about in this long are dropped.
 const KEEP_SECS: u64 = 86400;
 
-/// A card as Fizzy reports it, reduced to what the inbox shows.
+/// A card as Fizzy reports it, reduced to what the inbox and archive guard show.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Card {
     pub closed: bool,
+    /// The card's title, or empty when omitted (e.g. older cache entries).
+    pub title: String,
     /// The column's name: `In Progress`, or a pseudo column such as
     /// `Maybe?`, `Not Now` or `Done`.
     pub column: String,
@@ -71,6 +73,7 @@ pub fn parse_card(json: &str) -> Option<Card> {
     }
     Some(Card {
         closed: card["closed"].as_bool().unwrap_or(false),
+        title: card["title"].as_str().unwrap_or("").trim().to_string(),
         column: card["column"]["name"]
             .as_str()
             .unwrap_or("")
@@ -126,12 +129,18 @@ fn save_cache(cache: &Value) {
 }
 
 fn card_to_json(card: &Card) -> Value {
-    json!({"closed": card.closed, "column": card.column, "assignee": card.assignee})
+    json!({
+        "closed": card.closed,
+        "title": card.title,
+        "column": card.column,
+        "assignee": card.assignee,
+    })
 }
 
 fn card_from_json(v: &Value) -> Option<Card> {
     v.is_object().then(|| Card {
         closed: v["closed"].as_bool().unwrap_or(false),
+        title: v["title"].as_str().unwrap_or("").to_string(),
         column: v["column"].as_str().unwrap_or("").to_string(),
         assignee: v["assignee"].as_str().unwrap_or("").to_string(),
     })
@@ -299,6 +308,193 @@ pub fn add_live<S: BuildHasher>(task: &mut Value, cards: &HashMap<String, Card, 
     }
 }
 
+/// One linked Fizzy card that is still open, or whose live state could not be
+/// verified before archiving.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenCard {
+    /// Card number (e.g. `"1414"`).
+    pub number: String,
+    /// Card title from Fizzy (or the link's `title` if available), or empty.
+    pub title: String,
+    /// Column name (e.g. `"Maybe?"`, `"In Progress"`), or empty.
+    pub column: String,
+    /// Card URL, or empty.
+    pub url: String,
+    /// Non-empty when Fizzy could not be queried to verify this card's state.
+    pub error: Option<String>,
+}
+
+impl OpenCard {
+    /// Human-readable one-line summary for refusal messages and warnings,
+    /// e.g. `#1414 ("stop_task: ...", Maybe?)` or `#1414 (could not verify: ...)`.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let mut details = Vec::new();
+        if !self.title.is_empty() {
+            details.push(format!("\"{}\"", self.title));
+        }
+        if let Some(why) = &self.error {
+            details.push(format!("could not verify: {why}"));
+        } else if !self.column.is_empty() {
+            details.push(self.column.clone());
+        }
+        if details.is_empty() {
+            format!("#{}", self.number)
+        } else {
+            format!("#{} ({})", self.number, details.join(", "))
+        }
+    }
+}
+
+/// Outcome of checking a task's linked Fizzy cards before archiving.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpenCardsCheck {
+    /// No linked Fizzy cards, or every linked card is confirmed closed.
+    Clear,
+    /// At least one linked Fizzy card is open or could not be verified.
+    Blocking(Vec<OpenCard>),
+}
+
+impl OpenCardsCheck {
+    /// Comma-separated summaries of every blocking card.
+    #[must_use]
+    pub fn detail_list(&self) -> String {
+        match self {
+            Self::Clear => String::new(),
+            Self::Blocking(cards) => cards
+                .iter()
+                .map(OpenCard::summary)
+                .collect::<Vec<_>>()
+                .join(", "),
+        }
+    }
+
+    /// Whether at least one blocking card is confirmed open.
+    #[must_use]
+    pub fn has_open(&self) -> bool {
+        matches!(self, Self::Blocking(cards) if cards.iter().any(|c| c.error.is_none()))
+    }
+
+    /// Whether at least one blocking card could not be verified.
+    #[must_use]
+    pub fn has_unverified(&self) -> bool {
+        matches!(self, Self::Blocking(cards) if cards.iter().any(|c| c.error.is_some()))
+    }
+}
+
+/// Unique Fizzy card links on `task`, in order: `(cache_key, account, number, url, title)`.
+fn card_links(task: &Value) -> Vec<(String, String, String, String, String)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for link in task["links"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|l| is_card(l))
+    {
+        let k = key(link);
+        if !seen.insert(k.clone()) {
+            continue;
+        }
+        out.push((
+            k,
+            account(link),
+            link["ref"].as_str().unwrap_or("").to_string(),
+            link["url"].as_str().unwrap_or("").to_string(),
+            link["title"].as_str().unwrap_or("").trim().to_string(),
+        ));
+    }
+    out
+}
+
+/// Check every Fizzy card linked to `task` live (bypassing `CARD_TTL_SECS` so
+/// a card closed moments earlier during `/wrap` is seen immediately) and
+/// update the card cache with the fresh answers.
+#[must_use]
+pub fn check_open(task: &Value) -> OpenCardsCheck {
+    let links = card_links(task);
+    if links.is_empty() {
+        return OpenCardsCheck::Clear;
+    }
+    let asks: Vec<_> = links
+        .iter()
+        .map(|(k, account, number, _, _)| {
+            let (k, account, number) = (k.clone(), account.clone(), number.clone());
+            std::thread::spawn(move || (k, show(&account, &number)))
+        })
+        .collect();
+    let answers: Vec<(String, Result<Card, String>)> =
+        asks.into_iter().filter_map(|h| h.join().ok()).collect();
+    for (k, answer) in &answers {
+        if let Err(why) = answer {
+            diagnose(&format!(
+                "card {} lookup failed: {why}",
+                k.replace('\t', "/")
+            ));
+        }
+    }
+    let by_key: HashMap<String, Result<Card, String>> = answers.iter().cloned().collect();
+    let stamp = now();
+    let mut cache = load_cache();
+    let _ = record(&mut cache, answers, stamp);
+    save_cache(&cache);
+    classify_open_cards(&links, &by_key)
+}
+
+fn classify_open_cards(
+    links: &[(String, String, String, String, String)],
+    answers: &HashMap<String, Result<Card, String>>,
+) -> OpenCardsCheck {
+    let mut blocking = Vec::new();
+    for (k, _, number, url, link_title) in links {
+        match answers.get(k) {
+            Some(Ok(card)) if card.closed => {}
+            Some(Ok(card)) => blocking.push(OpenCard {
+                number: number.clone(),
+                title: if card.title.is_empty() {
+                    link_title.clone()
+                } else {
+                    card.title.clone()
+                },
+                column: card.column.clone(),
+                url: url.clone(),
+                error: None,
+            }),
+            Some(Err(why)) => blocking.push(OpenCard {
+                number: number.clone(),
+                title: link_title.clone(),
+                column: String::new(),
+                url: url.clone(),
+                error: Some(why.clone()),
+            }),
+            None => blocking.push(OpenCard {
+                number: number.clone(),
+                title: link_title.clone(),
+                column: String::new(),
+                url: url.clone(),
+                error: Some("lookup thread failed".into()),
+            }),
+        }
+    }
+    if blocking.is_empty() {
+        OpenCardsCheck::Clear
+    } else {
+        OpenCardsCheck::Blocking(blocking)
+    }
+}
+
+/// Whether reconciled `task` has any linked Fizzy card whose live state is
+/// not confirmed `"closed"` (either `"open"` or unknown).
+#[must_use]
+pub fn has_unclosed_card(task: &Value) -> bool {
+    task["links"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|l| is_card(l))
+        .any(|l| l["state"].as_str() != Some("closed"))
+}
+
 /// Whether the task has cards and Fizzy's latest answer for every one of
 /// them was closed (from the lookup cache, however old). One open card, or
 /// one whose state is unknown (never looked up, or its latest lookup
@@ -337,7 +533,7 @@ mod tests {
 
     #[test]
     fn parse_card_reads_state_column_and_assignees() {
-        let card = parse_card(r#"{"ok":true,"data":{"number":1149,"closed":false,
+        let card = parse_card(r#"{"ok":true,"data":{"number":1149,"title":"  Fix card guard ","closed":false,
             "column":{"id":"x","name":"In Progress"},
             "assignees":[{"name":"John Allen"},{"name":"Ada Lovelace"}],"has_more_assignees":true}}"#)
             .unwrap();
@@ -345,6 +541,7 @@ mod tests {
             card,
             Card {
                 closed: false,
+                title: "Fix card guard".into(),
                 column: "In Progress".into(),
                 assignee: "John, Ada, …".into()
             }
@@ -356,6 +553,7 @@ mod tests {
             card,
             Card {
                 closed: true,
+                title: String::new(),
                 column: "Done".into(),
                 assignee: String::new()
             }
@@ -412,6 +610,7 @@ mod tests {
                 "99\t5".to_string(),
                 Card {
                     closed: true,
+                    title: String::new(),
                     column: "Done".into(),
                     assignee: String::new(),
                 },
@@ -420,6 +619,7 @@ mod tests {
                 "\t6".to_string(),
                 Card {
                     closed: false,
+                    title: String::new(),
                     column: "Maybe?".into(),
                     assignee: "John".into(),
                 },
@@ -446,6 +646,7 @@ mod tests {
     fn open_card() -> Card {
         Card {
             closed: false,
+            title: String::new(),
             column: "Maybe?".into(),
             assignee: String::new(),
         }
@@ -489,6 +690,7 @@ mod tests {
         // A later answer clears the failure.
         let closed = Card {
             closed: true,
+            title: String::new(),
             column: "Done".into(),
             assignee: String::new(),
         };
@@ -508,6 +710,7 @@ mod tests {
         let mut cache = json!({});
         let closed = Card {
             closed: true,
+            title: String::new(),
             column: "Done".into(),
             assignee: String::new(),
         };
@@ -541,5 +744,104 @@ mod tests {
         // Each card is asked about once however many tasks link it.
         let (_, due) = from_cache(&json!({}), [&task("8"), &task("8")], 50);
         assert_eq!(due.len(), 1);
+    }
+
+    #[test]
+    fn classify_open_cards_lists_open_and_unverified_and_clears_when_closed() {
+        let t = json!({"links": [
+            {"kind":"card","system":"fizzy","ref":"1414","url":"https://app.fizzy.do/9/cards/1414","title":"Link title"},
+            {"kind":"card","system":"fizzy","ref":"1683","url":"https://app.fizzy.do/9/cards/1683"},
+            {"kind":"card","system":"fizzy","ref":"1684","url":"https://app.fizzy.do/9/cards/1684"},
+            {"kind":"card","system":"fizzy","ref":"1414","url":"https://app.fizzy.do/9/cards/1414"},
+            {"kind":"pr","system":"github","ref":"o/r#1","url":"p"}
+        ]});
+        let links = card_links(&t);
+        assert_eq!(links.len(), 3, "dedupes cards and skips PRs");
+
+        let all_done = HashMap::from([
+            (
+                "9\t1414".into(),
+                Ok(Card {
+                    closed: true,
+                    title: "Guard stop_task".into(),
+                    column: "Done".into(),
+                    assignee: String::new(),
+                }),
+            ),
+            (
+                "9\t1683".into(),
+                Ok(Card {
+                    closed: true,
+                    title: String::new(),
+                    column: "Done".into(),
+                    assignee: String::new(),
+                }),
+            ),
+            (
+                "9\t1684".into(),
+                Ok(Card {
+                    closed: true,
+                    title: String::new(),
+                    column: "Done".into(),
+                    assignee: String::new(),
+                }),
+            ),
+        ]);
+        assert_eq!(
+            classify_open_cards(&links, &all_done),
+            OpenCardsCheck::Clear
+        );
+
+        let mixed = HashMap::from([
+            (
+                "9\t1414".into(),
+                Ok(Card {
+                    closed: false,
+                    title: "Guard stop_task".into(),
+                    column: "Maybe?".into(),
+                    assignee: String::new(),
+                }),
+            ),
+            ("9\t1683".into(), Err("fizzy: unauthorized".into())),
+            (
+                "9\t1684".into(),
+                Ok(Card {
+                    closed: true,
+                    title: "Done card".into(),
+                    column: "Done".into(),
+                    assignee: String::new(),
+                }),
+            ),
+        ]);
+        let check = classify_open_cards(&links, &mixed);
+        assert!(check.has_open() && check.has_unverified());
+        let detail = check.detail_list();
+        assert!(
+            detail.contains("#1414 (\"Guard stop_task\", Maybe?)"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("#1683 (could not verify: fizzy: unauthorized)"),
+            "{detail}"
+        );
+        assert!(!detail.contains("1684"), "closed card excluded: {detail}");
+    }
+
+    #[test]
+    fn has_unclosed_card_flags_open_or_unknown_only() {
+        assert!(!has_unclosed_card(&json!({})));
+        assert!(!has_unclosed_card(&json!({"links": [
+            {"kind":"pr","system":"github","ref":"o/r#1","state":"open"}
+        ]})));
+        assert!(!has_unclosed_card(&json!({"links": [
+            {"kind":"card","system":"fizzy","ref":"1","state":"closed"}
+        ]})));
+        assert!(has_unclosed_card(&json!({"links": [
+            {"kind":"card","system":"fizzy","ref":"1","state":"closed"},
+            {"kind":"card","system":"fizzy","ref":"2","state":"open"}
+        ]})));
+        assert!(has_unclosed_card(&json!({"links": [
+            {"kind":"card","system":"fizzy","ref":"3"}
+        ]})));
     }
 }

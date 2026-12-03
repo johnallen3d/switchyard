@@ -226,9 +226,20 @@ impl Link {
         }
     }
 
+    /// A Fizzy card link.
+    pub fn is_fizzy_card(&self) -> bool {
+        self.kind == "card" && self.system == "fizzy" && !self.reference.is_empty()
+    }
+
     /// A card Fizzy reports closed.
     pub fn card_closed(&self) -> bool {
         self.kind == "card" && self.state == "closed"
+    }
+
+    /// A Fizzy card link whose live state is not confirmed closed (open or
+    /// unverified).
+    pub fn card_unclosed(&self) -> bool {
+        self.is_fizzy_card() && self.state != "closed"
     }
 }
 
@@ -451,16 +462,28 @@ impl Task {
         )
     }
 
+    /// Linked Fizzy cards that are not confirmed closed (`"open"` or unknown).
+    pub fn open_cards(&self) -> Vec<&Link> {
+        self.links.iter().filter(|l| l.card_unclosed()).collect()
+    }
+
+    /// Whether the task has any linked Fizzy card not confirmed closed.
+    pub fn has_open_cards(&self) -> bool {
+        self.links.iter().any(Link::card_unclosed)
+    }
+
     /// Safe to archive: open (or ended with its worktree left), nothing
-    /// uncommitted, no active deployment layer pinning it, and its work merged
-    /// (a PR GitHub reports merged, or the branch in the default branch) or
-    /// every linked card closed. Known only after the worktree check.
+    /// uncommitted, no active deployment layer pinning it, no unclosed linked
+    /// Fizzy cards, and its work merged (a PR GitHub reports merged, or the
+    /// branch in the default branch) or every linked card closed. Known only
+    /// after the worktree check.
     pub fn safe(&self) -> bool {
         let mut cards = self.links.iter().filter(|l| l.kind == "card").peekable();
         let cards_closed = cards.peek().is_some() && cards.all(Link::card_closed);
         (self.ended.is_none() || self.left)
             && self.dirty == 0
             && self.active_layer.is_empty()
+            && !self.has_open_cards()
             && (self.merged == "merged"
                 || cards_closed
                 || self
@@ -469,9 +492,17 @@ impl Task {
                     .any(|l| l.kind == "pr" && l.state == "merged"))
     }
 
-    /// Whether archiving this task requires an extra "are you sure" force
-    /// confirmation: uncommitted files or an active deployment layer.
+    /// Whether archiving this task requires an extra "are you sure"
+    /// confirmation: uncommitted files, an active deployment layer, or open
+    /// linked Fizzy cards.
     pub fn archive_warning(&self) -> bool {
+        self.dirty > 0 || !self.active_layer.is_empty() || self.has_open_cards()
+    }
+
+    /// Whether confirming the archive warning needs `force-archive` (dirty
+    /// files or an active deployment layer) rather than only allowing open
+    /// linked cards (`archive-open-cards`).
+    pub fn archive_needs_force(&self) -> bool {
         self.dirty > 0 || !self.active_layer.is_empty()
     }
 

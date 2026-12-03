@@ -3,12 +3,17 @@
 //! Runs on the config host, which holds the task registry and reaches every
 //! Rex host; the config's `tab_picker` mode calls it.
 //!
-//! - archive: refuse a worktree with uncommitted changes; otherwise record
-//!   the newest agent session, close the tab, remove the worktree with
+//! - archive: refuse a worktree with uncommitted changes, an active
+//!   `system-config` deployment layer, or open linked Fizzy cards; otherwise
+//!   record the newest agent session, close the tab, remove the worktree with
 //!   Worktrunk, close the project session if that left it empty, and mark
 //!   the task ended.
+//! - archive-open-cards: the same, but allow archiving while linked Fizzy
+//!   cards are open (still refusing uncommitted changes, detached HEADs, and
+//!   active deployment layers) and append a warning naming those cards.
 //! - force-archive: the same, but throw away uncommitted changes
-//!   (`wt remove --force`).
+//!   (`wt remove --force`) and proceed past active deployment layers and open
+//!   linked Fizzy cards with warnings.
 //!
 //!   A clean worktree whose work is merged (its PR, as last seen on
 //!   GitHub, or its branch into the default branch) or whose linked cards
@@ -69,6 +74,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::cards::{self, OpenCardsCheck};
 use crate::deploy_layers::{self, ActiveLayerCheck};
 use crate::hosts::catalog;
 use crate::images::carry_from;
@@ -1663,7 +1669,9 @@ fn run_action(action: &str, host: &str, session: &str, window: &str) -> Result<S
         return resume(host, window);
     }
     let mut tasks = load_tasks()?;
-    let archiving = matches!(action, "archive" | "force-archive");
+    let archiving = matches!(action, "archive" | "archive-open-cards" | "force-archive");
+    let force = action == "force-archive";
+    let allow_open_cards = matches!(action, "archive-open-cards" | "force-archive");
     let i = match action_task(&mut tasks, archiving, host, session, window)? {
         Target::Task(i) => i,
         Target::Folder(cwd) => {
@@ -1683,53 +1691,58 @@ fn run_action(action: &str, host: &str, session: &str, window: &str) -> Result<S
         field("repo"),
     );
 
-    match action {
+    if action == "link" {
         // The task's main work item (see `links::primary`), for the caller
         // to open where John is.
-        "link" => crate::links::primary(&tasks[i])
+        return crate::links::primary(&tasks[i])
             .and_then(|l| l["url"].as_str())
             .map(String::from)
-            .ok_or_else(|| format!("{label} has no linked work item")),
-        // An in-place project (`worktree = false`) has no worktree to check or
-        // remove: capture its session, close the tab, and mark it archived.
-        "archive" | "force-archive" if is_in_place(&tasks[i]) => {
-            end_keeping_worktree(&mut tasks[i], host, session, window)?;
-            Ok(format!("archived {label}"))
+            .ok_or_else(|| format!("{label} has no linked work item"));
+    }
+    if !archiving {
+        return Err(format!("unknown action {action}"));
+    }
+
+    let cards_check = cards::check_open(&tasks[i]);
+    let cards_warning = archive_cards_guard(&label, force, allow_open_cards, &cards_check)?;
+
+    // An in-place project (`worktree = false`) has no worktree to check or
+    // remove: capture its session, close the tab, and mark it archived.
+    if is_in_place(&tasks[i]) {
+        end_keeping_worktree(&mut tasks[i], host, session, window)?;
+        return Ok(format!("archived {label}{cards_warning}"));
+    }
+    // A primary checkout is never removed: close the tab and end the task.
+    if !worktree.is_empty() && worktree.trim_end_matches('/') == repo.trim_end_matches('/') {
+        if !ended {
+            let _ = rex(host, &["window", "close", "-s", session, window]);
         }
-        // A primary checkout is never removed: close the tab and end the task.
-        "archive" | "force-archive"
-            if !worktree.is_empty()
-                && worktree.trim_end_matches('/') == repo.trim_end_matches('/') =>
-        {
-            if !ended {
-                let _ = rex(host, &["window", "close", "-s", session, window]);
-            }
-            kill_if_empty(host, session);
-            tasks[i]["ended_at"] = now().into();
-            tasks[i]["ended_reason"] = "archived".into();
-            save_record(&tasks[i])?;
+        kill_if_empty(host, session);
+        tasks[i]["ended_at"] = now().into();
+        tasks[i]["ended_reason"] = "archived".into();
+        save_record(&tasks[i])?;
+        return Ok(format!(
+            "archived {label}; kept the primary checkout {worktree}{cards_warning}"
+        ));
+    }
+    // Another open task works in the same worktree (spawned on the
+    // same branch): keep it for that task, as for a primary checkout.
+    match worktree_user(&tasks, i) {
+        Some(other) => {
+            end_keeping_worktree(&mut tasks[i], host, session, window)?;
             Ok(format!(
-                "archived {label}; kept the primary checkout {worktree}"
+                "archived {label}; kept {worktree}, which {other} still uses{cards_warning}"
             ))
         }
-        // Another open task works in the same worktree (spawned on the
-        // same branch): keep it for that task, as for a primary checkout.
-        "archive" | "force-archive" => match worktree_user(&tasks, i) {
-            Some(other) => {
-                end_keeping_worktree(&mut tasks[i], host, session, window)?;
-                Ok(format!(
-                    "archived {label}; kept {worktree}, which {other} still uses"
-                ))
-            }
-            None => archive_worktree(
-                &mut tasks[i],
-                action == "force-archive",
-                host,
-                session,
-                window,
-            ),
-        },
-        _ => Err(format!("unknown action {action}")),
+        None => archive_worktree(
+            &mut tasks[i],
+            force,
+            host,
+            session,
+            window,
+            &cards_check,
+            &cards_warning,
+        ),
     }
 }
 
@@ -1780,6 +1793,8 @@ fn archive_worktree(
     host: &str,
     session: &str,
     window: &str,
+    cards_check: &OpenCardsCheck,
+    cards_warning: &str,
 ) -> Result<String, String> {
     let ended = !task["ended_at"].is_null();
     let field = |k: &str| task[k].as_str().unwrap_or("").to_string();
@@ -1815,12 +1830,13 @@ fn archive_worktree(
     };
     let layer_warning = archive_layer_guard(&label, host, &worktree, force, &status, &layer_check)?;
     // Safe to archive: the work is merged (its PR, or the branch
-    // itself) or all its cards closed, nothing is left uncommitted, and no
-    // active deployment layer pins it.
+    // itself) or all its cards closed, nothing is left uncommitted, no
+    // active deployment layer pins it, and no linked Fizzy card is still open.
     let merged = exists
         && out.status.success()
         && status.is_empty()
         && matches!(layer_check, ActiveLayerCheck::None)
+        && matches!(cards_check, OpenCardsCheck::Clear)
         && (branch_merged || crate::links::pr_merged(task) || crate::cards::cards_closed(task));
     if exists && !force && !status.is_empty() {
         return Err(uncommitted_refusal(&label, &status));
@@ -1871,12 +1887,56 @@ fn archive_worktree(
     set_or_remove(task, "suspended_note", None);
     save_record(task)?;
     if failed {
-        return Err(format!("{label}: tab closed{note}{layer_warning}"));
+        return Err(format!(
+            "{label}: tab closed{note}{layer_warning}{cards_warning}"
+        ));
     }
     Ok(format!(
-        "archived {label}{}{note}{layer_warning}",
+        "archived {label}{}{note}{layer_warning}{cards_warning}",
         if merged { " (merged)" } else { "" }
     ))
+}
+
+/// Guard archive against open or unverifiable linked Fizzy cards: refuse
+/// normal archive (`!force && !allow_open_cards`) and list every blocking
+/// card, or return a prominent warning suffix (`"; WARNING: ..."`) when
+/// proceeding past them.
+fn archive_cards_guard(
+    label: &str,
+    force: bool,
+    allow_open_cards: bool,
+    check: &OpenCardsCheck,
+) -> Result<String, String> {
+    let OpenCardsCheck::Blocking(_) = check else {
+        return Ok(String::new());
+    };
+    let list = check.detail_list();
+    let (has_open, has_unverified) = (check.has_open(), check.has_unverified());
+    if force || allow_open_cards {
+        return Ok(match (has_open, has_unverified) {
+            (true, false) => format!("; WARNING: left open linked Fizzy card(s): {list}"),
+            (false, true) => format!("; WARNING: could not verify linked Fizzy card(s): {list}"),
+            _ => format!("; WARNING: linked Fizzy card(s) open or unverified: {list}"),
+        });
+    }
+    Err(match (has_open, has_unverified) {
+        (true, false) => format!(
+            "Archive refused: {label} has open linked Fizzy card(s): {list}. \
+             Close the card(s) before archiving, pass allow_open_cards: true in stop_task \
+             if leaving them open is intentional, or press ⌃X, Enter, Enter in the tab picker \
+             to archive anyway."
+        ),
+        (false, true) => format!(
+            "Archive refused: {label}: could not verify linked Fizzy card(s): {list}. \
+             Check Fizzy before archiving, pass allow_open_cards: true in stop_task, \
+             or press ⌃X, Enter, Enter in the tab picker to archive anyway."
+        ),
+        _ => format!(
+            "Archive refused: {label} has open or unverified linked Fizzy card(s): {list}. \
+             Close or verify the card(s) before archiving, pass allow_open_cards: true in \
+             stop_task, or press ⌃X, Enter, Enter in the tab picker to archive anyway."
+        ),
+    })
 }
 
 /// Guard archive against live `system-config` deployment layers: refuse normal
@@ -1964,6 +2024,7 @@ pub fn auto_archivable(t: &serde_json::Value, now: u64) -> bool {
         && own_worktree
         && t["dirty_count"].as_u64() == Some(0)
         && s("active_layer").is_empty()
+        && !cards::has_unclosed_card(t)
         && landed
         && moved
         && quiet
@@ -2918,6 +2979,82 @@ Question 2/2: Pick many
             archive_layer_guard("system-config/x", "omarchy", wt, true, &[], &bad).unwrap();
         assert!(bad_warn.contains("WARNING:"), "{bad_warn}");
         assert!(bad_warn.contains("malformed JSON"), "{bad_warn}");
+    }
+
+    #[test]
+    fn archive_cards_guard_refuses_normal_and_warns_when_allowed_or_forced() {
+        use crate::cards::OpenCard;
+
+        assert_eq!(
+            archive_cards_guard("switchyard/x", false, false, &OpenCardsCheck::Clear),
+            Ok(String::new())
+        );
+
+        let open = OpenCardsCheck::Blocking(vec![OpenCard {
+            number: "1414".into(),
+            title: "stop_task: refuse or warn".into(),
+            column: "Maybe?".into(),
+            url: "https://app.fizzy.do/6284043/cards/1414".into(),
+            error: None,
+        }]);
+        let err = archive_cards_guard("switchyard/x", false, false, &open).unwrap_err();
+        assert!(err.contains("Archive refused:"), "{err}");
+        assert!(err.contains("#1414"), "{err}");
+        assert!(err.contains("stop_task: refuse or warn"), "{err}");
+        assert!(err.contains("allow_open_cards: true"), "{err}");
+
+        let allowed = archive_cards_guard("switchyard/x", false, true, &open).unwrap();
+        assert!(
+            allowed.contains("WARNING: left open linked Fizzy card(s):"),
+            "{allowed}"
+        );
+        assert!(allowed.contains("#1414"), "{allowed}");
+
+        let forced = archive_cards_guard("switchyard/x", true, false, &open).unwrap();
+        assert!(
+            forced.contains("WARNING: left open linked Fizzy card(s):"),
+            "{forced}"
+        );
+        assert!(forced.contains("#1414"), "{forced}");
+
+        let unverified = OpenCardsCheck::Blocking(vec![OpenCard {
+            number: "1683".into(),
+            title: String::new(),
+            column: String::new(),
+            url: String::new(),
+            error: Some("fizzy: unauthorized".into()),
+        }]);
+        let u_err = archive_cards_guard("switchyard/x", false, false, &unverified).unwrap_err();
+        assert!(u_err.contains("Archive refused:"), "{u_err}");
+        assert!(u_err.contains("could not verify"), "{u_err}");
+        assert!(u_err.contains("#1683"), "{u_err}");
+        let u_warn = archive_cards_guard("switchyard/x", false, true, &unverified).unwrap();
+        assert!(u_warn.contains("WARNING: could not verify"), "{u_warn}");
+    }
+
+    #[test]
+    fn auto_archivable_skips_tasks_with_open_or_unverified_fizzy_cards() {
+        let now = 10_000;
+        let mut t = archivable_task("lead", "h", None, now);
+        assert!(auto_archivable(&t, now));
+
+        t["links"] = serde_json::json!([
+            {"kind":"card","system":"fizzy","ref":"1414","state":"closed"}
+        ]);
+        assert!(auto_archivable(&t, now), "closed card is auto-archivable");
+
+        t["links"] = serde_json::json!([
+            {"kind":"card","system":"fizzy","ref":"1414","state":"open"}
+        ]);
+        assert!(!auto_archivable(&t, now), "open card blocks auto-archive");
+
+        t["links"] = serde_json::json!([
+            {"kind":"card","system":"fizzy","ref":"1414"}
+        ]);
+        assert!(
+            !auto_archivable(&t, now),
+            "unverified card blocks auto-archive"
+        );
     }
 
     #[test]

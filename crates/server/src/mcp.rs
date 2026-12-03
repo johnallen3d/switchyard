@@ -88,7 +88,7 @@ working in a Git worktree of a catalog project on one of John's hosts. Tasks are
 list_tasks shows the open ones with live status (working, idle, blocked on a prompt, scheduled to resume itself by a timer or background job, at wake_at when known, and watchdog retry info when active; pass include_suspended: true to also list explicitly suspended tasks). \
 list_projects shows the catalog projects you can spawn into; \
 spawn_task starts a task with a first prompt; read_task shows fast status_tags (e.g. ready-to-wrap, blocked-on-auth, stuck-in-clippy, needs-decision, suspended) and what its agent has been saying (pass entries: 0 for compact triage without raw transcript entries); \
-message_task types text into its tab; stop_task archives it and its open clean child tasks (refused while it has uncommitted changes; accepts an optional handoff summary); \
+message_task types text into its tab; stop_task archives it and its open clean child tasks (refused while it has uncommitted changes, an active system-config deployment layer, or open linked Fizzy cards unless allow_open_cards is true; accepts an optional handoff summary); \
 suspend_task parks an open task (closing its Rex tab while preserving its worktree, uncommitted files, and agent session for later resume_task); \
 resume_task reopens an archived or suspended task (by PROJECT/NAME or by session_id + store). \
 search_threads searches past agent transcripts in Atuin Threads (keeping personal and work stores separate) and maps hits back to Switchyard tasks; \
@@ -631,8 +631,9 @@ fn stop_task_tool(task: &Value) -> Value {
         "name": "stop_task",
         "description": "Archive a task and cascade plain-archive to its open child tasks \
     (keeping dirty children and reporting them): close its tab and (for worktree projects) remove its worktree \
-    (refused while a worktree has uncommitted changes or owns an active system-config deployment layer). For worktree = false in-place projects, \
-    closes the tab and marks the task archived without checking Git status or removing the folder. \
+    (refused while a worktree has uncommitted changes, owns an active system-config deployment layer, \
+    or has open or unverifiable linked Fizzy cards unless allow_open_cards is true). For worktree = false in-place projects, \
+    closes the tab and marks the task archived without checking Git status or removing the folder (still guarding open linked Fizzy cards). \
     Pass optional handoff or structured brief to record your final summary directly in this call \
     (missing brief fields are auto-filled before archiving).",
         "inputSchema": {
@@ -651,6 +652,11 @@ fn stop_task_tool(task: &Value) -> Value {
                         "checks_run": string_list,
                         "shortcuts_risks": string_list,
                     },
+                },
+                "allow_open_cards": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Allow archiving even when linked Fizzy cards are still open or cannot be verified. Leave false during normal /wrap so forgotten cards are caught; pass true only when leaving cards open is intentional (e.g. a review/research child sharing an open card, or John explicitly asked to archive anyway).",
                 },
             },
             "required": ["task"],
@@ -1256,8 +1262,26 @@ fn build_stop_brief(
     (!merged.is_empty()).then_some(merged)
 }
 
+fn parse_allow_open_cards(args: &Value) -> Result<bool, String> {
+    match args.get("allow_open_cards") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err("allow_open_cards must be a boolean".into()),
+    }
+}
+
+fn stop_task_action(allow_open_cards: bool) -> &'static str {
+    if allow_open_cards {
+        "archive-open-cards"
+    } else {
+        "archive"
+    }
+}
+
 fn stop_task(args: &Value, endpoint: &Endpoint) -> Result<Value, String> {
     let explicit_brief = parse_brief_arg(args)?;
+    let allow_open_cards = parse_allow_open_cards(args)?;
+    let action = stop_task_action(allow_open_cards);
     let handoff = opt_arg(args, "handoff");
     let (task, _) = find_open(str_arg(args, "task")?, endpoint)?;
     let (host, session, window) = tab(&task);
@@ -1269,7 +1293,7 @@ fn stop_task(args: &Value, endpoint: &Endpoint) -> Result<Value, String> {
         &task,
         handoff,
         final_brief.as_ref(),
-        |host, session, window| actions::archive_family("archive", host, session, window),
+        |host, session, window| actions::archive_family(action, host, session, window),
         |t, text| {
             if let Err(e) = set_handoff(t, text) {
                 crate::log(&format!("stop_task: handoff save failed: {e}"));
@@ -3354,6 +3378,17 @@ mod tests {
         );
         assert!(parse_brief_arg(&json!({ "brief": "bad" })).is_err());
         assert!(parse_brief_arg(&json!({ "brief": { "behavior_changed": [123] } })).is_err());
+        assert!(!parse_allow_open_cards(&json!({})).unwrap());
+        assert!(!parse_allow_open_cards(&json!({ "allow_open_cards": false })).unwrap());
+        assert!(parse_allow_open_cards(&json!({ "allow_open_cards": true })).unwrap());
+        assert!(parse_allow_open_cards(&json!({ "allow_open_cards": "yes" })).is_err());
+        assert_eq!(stop_task_action(false), "archive");
+        assert_eq!(stop_task_action(true), "archive-open-cards");
+        let schema = stop_task_tool(&json!({ "type": "string" }));
+        assert_eq!(
+            schema["inputSchema"]["properties"]["allow_open_cards"]["type"],
+            "boolean"
+        );
     }
 
     #[test]
