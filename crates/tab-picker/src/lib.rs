@@ -245,6 +245,9 @@ const SECTIONS: [&str; 11] = [
 /// How long a pin or snooze made here holds over deliveries that don't
 /// have it yet (the registry is saved, but the data was read before).
 const PENDING_TTL: Duration = Duration::from_secs(15);
+/// How long rows hidden by a finished archive stay hidden if a task
+/// unexpectedly remains open in subsequent reads.
+const GONE_TTL: Duration = Duration::from_secs(15);
 /// How long after a Work view launch Inbox waits for its row to highlight.
 const LAUNCHED_TTL: Duration = Duration::from_secs(30);
 
@@ -332,6 +335,48 @@ struct Launching {
     url: String,
     name: String,
     rx: Receiver<Result<(String, String, String), String>>,
+}
+
+/// Rows hidden while a standalone archive or suspend runs in the background,
+/// so a parent and its open descendants leave together instead of exploding
+/// out into the list and disappearing one by one.
+struct Gone {
+    /// The row the action started on.
+    root: Key,
+    /// `root` plus any open descendants hidden alongside it when cascading.
+    keys: HashSet<Key>,
+    /// Whether the action cascades to open descendants (`archive`/`force-archive`).
+    cascade: bool,
+    /// Whether the finished archive kept at least one child (e.g. uncommitted
+    /// changes), so not every key in `keys` will become ended.
+    partial: bool,
+    /// When the background action finished, bounding how long stale entries
+    /// can stay hidden if a task unexpectedly remains open.
+    finished: Option<Instant>,
+}
+
+/// Add every open task in `tasks` spawned from `seeds` (at any depth) to `out`.
+fn collect_open_descendants(
+    tasks: &[Task],
+    seeds: impl IntoIterator<Item = String>,
+    out: &mut HashSet<Key>,
+) {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut todo: Vec<String> = seeds.into_iter().collect();
+    while let Some(w) = todo.pop() {
+        if w.is_empty() || !seen.insert(w.clone()) {
+            continue;
+        }
+        for t in tasks
+            .iter()
+            .filter(|t| t.ended.is_none() && t.parent_window == w && !t.window_id.is_empty())
+        {
+            if t.window_id != w {
+                out.insert((t.session_id.clone(), t.window_id.clone()));
+                todo.push(t.window_id.clone());
+            }
+        }
+    }
 }
 
 /// Which profile's rows to show; ctrl-o cycles through them.
@@ -1129,11 +1174,12 @@ struct App {
     /// A standalone archive running on its own thread, so the picker stays
     /// live meanwhile; its outcome becomes the note.
     archiving: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
-    /// The row a standalone archive is taking away, by its (session, window)
-    /// key: left out of the lists from the moment John asks, so it goes at
-    /// once rather than after the archive. Cleared by the first data that
-    /// arrives once the archive has ended (see `deliver`).
-    gone: Option<Key>,
+    /// The row(s) a standalone archive or suspend is taking away, by their
+    /// (session, window) keys: left out of the lists from the moment John
+    /// asks, so a parent and its open descendants go at once rather than
+    /// exploding out and vanishing one by one. Cleared by the first full read
+    /// once the action has ended and settled (see `deliver`).
+    gone: Option<Gone>,
     usage: usage::Usage,
     /// The Work view (see work.rs).
     work: work::Work,
@@ -1331,6 +1377,13 @@ impl App {
                         app.tasks_load = next;
                         if settled {
                             app.gone = None;
+                        } else if app.archiving.is_some()
+                            && let Some(gone) = &mut app.gone
+                            && gone.cascade
+                        {
+                            let seeds: Vec<String> =
+                                gone.keys.iter().map(|(_, w)| w.clone()).collect();
+                            collect_open_descendants(&app.tasks, seeds, &mut gone.keys);
                         }
                     });
                 }
@@ -1969,6 +2022,9 @@ impl App {
                 .iter()
                 .filter(|t| t.ended.is_none() && t.parent_window == w)
             {
+                if self.is_gone_key(&t.session_id, &t.window_id) {
+                    continue;
+                }
                 // The tab's own status is newer than the task's.
                 let state = match t.tab.map(|i| self.tabs[i].state) {
                     Some(State::Idle) | None => t.state.as_str(),
@@ -6777,44 +6833,93 @@ impl App {
         }
     }
 
-    /// Whether `item` is the row an archive is taking away (see `gone`).
+    /// Whether `(session, window)` is hidden by a running or settling archive
+    /// or suspend (see `gone`).
+    fn is_gone_key(&self, session: &str, window: &str) -> bool {
+        self.gone
+            .as_ref()
+            .is_some_and(|g| g.keys.iter().any(|(s, w)| s == session && w == window))
+    }
+
+    /// Whether `item` is a row an archive or suspend is taking away (see `gone`).
     fn is_gone(&self, item: Item) -> bool {
         self.gone
             .as_ref()
-            .is_some_and(|g| self.key_of(item).as_ref() == Some(g))
+            .is_some_and(|g| self.key_of(item).is_some_and(|k| g.keys.contains(&k)))
     }
 
-    /// Whether `tasks` still list the row an archive took away as open.
+    /// Whether `tasks` still list any row an archive took away as open.
+    /// When an archive kept at least one child (`partial`), only the archived
+    /// root has to settle so kept children reappear once the full read arrives.
     fn gone_open(&self, tasks: &[Task]) -> bool {
-        self.gone.as_ref().is_some_and(|(session, window)| {
+        let Some(gone) = &self.gone else {
+            return false;
+        };
+        if gone.finished.is_some_and(|at| at.elapsed() > GONE_TTL) {
+            return false;
+        }
+        let open = |(session, window): &Key| {
             tasks
                 .iter()
                 .any(|t| t.ended.is_none() && &t.session_id == session && &t.window_id == window)
-        })
+        };
+        if gone.partial {
+            open(&gone.root)
+        } else {
+            gone.keys.iter().any(open)
+        }
     }
 
-    /// Take the highlighted row out of the lists before its archive runs,
-    /// with the highlight moved to the row below it (above, at the end).
-    fn hide_for_archive(&mut self) {
+    /// Clear `gone` if a finished archive somehow never settled within
+    /// `GONE_TTL`, so no row can remain hidden indefinitely.
+    fn expire_gone(&mut self) {
+        if self.archiving.is_none()
+            && self
+                .gone
+                .as_ref()
+                .is_some_and(|g| g.finished.is_some_and(|at| at.elapsed() > GONE_TTL))
+        {
+            self.gone = None;
+            self.refilter();
+        }
+    }
+
+    /// Take the highlighted row (and, when `cascade` is true, its open
+    /// descendants) out of the lists before its archive or suspend runs, with
+    /// the highlight moved to the next remaining row below it (above, at the
+    /// end).
+    fn hide_for_archive(&mut self, cascade: bool) {
         let Some(key) = self.selected_key() else {
             return;
         };
+        let mut keys = HashSet::from([key.clone()]);
+        if cascade {
+            collect_open_descendants(&self.tasks, [key.1.clone()], &mut keys);
+        }
         let at = self.selected.unwrap_or(0);
+        let remaining =
+            |i: &Item| selectable(i) && self.key_of(*i).is_none_or(|k| !keys.contains(&k));
         let below = self
             .rows
             .iter()
             .enumerate()
             .skip(at + 1)
-            .find(|(_, i)| selectable(i));
+            .find(|(_, i)| remaining(i));
         let above = self
             .rows
             .iter()
             .enumerate()
             .take(at)
             .rev()
-            .find(|(_, i)| selectable(i));
+            .find(|(_, i)| remaining(i));
         let want = below.or(above).and_then(|(_, &i)| self.key_of(i));
-        self.gone = Some(key);
+        self.gone = Some(Gone {
+            root: key,
+            keys,
+            cascade,
+            partial: false,
+            finished: None,
+        });
         self.refilter_to(want);
     }
 
@@ -6824,9 +6929,14 @@ impl App {
         match rx.try_recv() {
             Ok(r) => {
                 self.archiving = None;
-                // A failed archive left the row where it was: show it now.
-                // A done one stays hidden until the full read settles it.
-                if r.is_err() {
+                // A failed archive left the row(s) where they were: show them
+                // now. A done one stays hidden until the full read settles it.
+                if let Ok(msg) = &r {
+                    if let Some(gone) = &mut self.gone {
+                        gone.partial = msg.contains("; kept ");
+                        gone.finished = Some(Instant::now());
+                    }
+                } else {
                     self.gone = None;
                     self.refilter();
                 }
@@ -6840,6 +6950,7 @@ impl App {
             Err(TryRecvError::Disconnected) => {
                 self.archiving = None;
                 self.gone = None;
+                self.refilter();
                 if self.note.as_ref().is_some_and(Toast::is_progress) {
                     self.note = Some(Toast::error("archive stopped unexpectedly"));
                 }
@@ -6860,13 +6971,14 @@ impl App {
         }
     }
 
-    /// Run an archive or suspend action on a background thread and hide the row
-    /// while it runs.
+    /// Run an archive or suspend action on a background thread and hide the
+    /// affected row(s) while it runs.
     fn start_background_action(
         &mut self,
         verb: &str,
         label: &str,
         host: &str,
+        cascade: bool,
         run: impl FnOnce() -> Result<String, String> + Send + 'static,
     ) -> Option<Toast> {
         self.armed = Armed::No;
@@ -6877,7 +6989,7 @@ impl App {
             return None;
         }
         let note = Toast::progress(format!("{verb} {label} on {host}…"));
-        self.hide_for_archive();
+        self.hide_for_archive(cascade);
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(run());
@@ -6960,7 +7072,7 @@ impl App {
                 let action = pick.action.clone();
                 let host = pick.host.clone();
                 let Some(note) =
-                    self.start_background_action("Archiving", &label, &host, move || {
+                    self.start_background_action("Archiving", &label, &host, true, move || {
                         standalone::archive(&action, &pick)
                     })
                 else {
@@ -6971,7 +7083,7 @@ impl App {
             "suspend" => {
                 let host = pick.host.clone();
                 let Some(note) =
-                    self.start_background_action("Suspending", &label, &host, move || {
+                    self.start_background_action("Suspending", &label, &host, false, move || {
                         standalone::suspend(&pick)
                     })
                 else {
@@ -7817,6 +7929,7 @@ fn run(term: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
         app.ask_preview();
         app.sync_commands();
         app.expire_note();
+        app.expire_gone();
         let before = app.now;
         app.now = now();
         // A snooze ran out: back to its group.
@@ -9748,7 +9861,7 @@ mod tests {
         };
         assert!(shows(&app));
         // Hidden at once, with the highlight on the row below.
-        app.hide_for_archive();
+        app.hide_for_archive(true);
         assert!(!shows(&app), "{:?}", app.rows);
         assert_eq!(app.selected_item(), Some(Item::Tab(1)));
         // Still hidden while the archive runs, whatever data arrives.
@@ -9783,7 +9896,7 @@ mod tests {
         app.paste("rex-data:rows\nS\t-\tlocal\ts\tdemo\nT\ta\tdone\tclaude\t~/r\nT\tb\tdone\tclaude\t~/r\n");
         app.paste("rex-data:tasks\n[]");
         app.selected = app.rows.iter().position(|&i| i == Item::Tab(0));
-        app.hide_for_archive();
+        app.hide_for_archive(true);
         assert!(!app.rows.contains(&Item::Tab(0)));
         let (tx, rx) = std::sync::mpsc::channel();
         app.archiving = Some(rx);
@@ -9791,6 +9904,261 @@ mod tests {
         app.take_archived();
         assert!(app.gone.is_none());
         assert!(app.rows.contains(&Item::Tab(0)), "{:?}", app.rows);
+    }
+
+    #[test]
+    fn archiving_a_parent_hides_its_whole_family_until_all_settle() {
+        let mut app = App::new((String::new(), String::new()), View::Inbox);
+        app.follow = false;
+        let all_rows = concat!(
+            "rex-data:rows\n",
+            "S\t-\tlocal\ts\tdemo\n",
+            "T\tlead\tdone\tclaude\t~/r\n",
+            "T\tkid1\tdone\tclaude\t~/r\n",
+            "T\tgrand\tworking\tclaude\t~/r\n",
+            "T\tpin-kid\tdone\tclaude\t~/r\n",
+            "T\tother\tdone\tclaude\t~/r\n",
+        );
+        let all_tasks = concat!(
+            "rex-data:tasks\n[",
+            r#"{"session_id":"s","window_id":"lead","name":"lead"},"#,
+            r#"{"session_id":"s","window_id":"kid1","name":"kid1","parent_window":"lead"},"#,
+            r#"{"session_id":"s","window_id":"grand","name":"grand","parent_window":"kid1"},"#,
+            r#"{"session_id":"s","window_id":"pin-kid","name":"pin-kid","parent_window":"lead","pinned":true},"#,
+            r#"{"session_id":"s","window_id":"other","name":"other"}]"#,
+        );
+        app.paste(all_rows);
+        app.paste(all_tasks);
+        let has = |app: &App, win: &str| {
+            app.rows
+                .iter()
+                .any(|&i| app.key_of(i).is_some_and(|(_, w)| w == win))
+        };
+        assert!(has(&app, "lead") && has(&app, "pin-kid") && has(&app, "other"));
+        // Unfold lead so kid1 sits directly beneath it in the list.
+        app.selected = app
+            .rows
+            .iter()
+            .position(|&i| app.key_of(i).is_some_and(|(_, w)| w == "lead"));
+        app.key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert!(has(&app, "kid1"));
+
+        // Archive lead: lead, kid1, grand, and pin-kid vanish immediately and
+        // highlight skips past hidden children onto `other`.
+        app.hide_for_archive(true);
+        for w in ["lead", "kid1", "grand", "pin-kid"] {
+            assert!(!has(&app, w), "{w} should be hidden: {:?}", app.rows);
+        }
+        assert!(has(&app, "other"));
+        assert_eq!(
+            app.selected_key(),
+            Some(("s".to_string(), "other".to_string()))
+        );
+
+        // While archive_family removes windows one by one, children never
+        // explode out into the list (including a newly-discovered descendant).
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.archiving = Some(rx);
+        app.paste(concat!(
+            "rex-data:rows\nS\t-\tlocal\ts\tdemo\n",
+            "T\tkid1\tdone\tclaude\t~/r\nT\tgrand\tworking\tclaude\t~/r\n",
+            "T\tpin-kid\tdone\tclaude\t~/r\nT\tother\tdone\tclaude\t~/r\n",
+        ));
+        app.paste(concat!(
+            "rex-data:tasks\n[",
+            r#"{"session_id":"s","window_id":"lead","name":"lead","ended_at":50,"ended_reason":"archived"},"#,
+            r#"{"session_id":"s","window_id":"kid1","name":"kid1","parent_window":"lead"},"#,
+            r#"{"session_id":"s","window_id":"grand","name":"grand","parent_window":"kid1"},"#,
+            r#"{"session_id":"s","window_id":"pin-kid","name":"pin-kid","parent_window":"lead","pinned":true},"#,
+            r#"{"session_id":"s","window_id":"late-kid","name":"late-kid","parent_window":"kid1"},"#,
+            r#"{"session_id":"s","window_id":"other","name":"other"}]"#,
+        ));
+        for w in ["lead", "kid1", "grand", "pin-kid", "late-kid"] {
+            assert!(!has(&app, w), "{w} leaked into rows: {:?}", app.rows);
+        }
+        assert!(has(&app, "other"));
+
+        // Archive finishes cleanly, but a stale tasks snapshot still lists
+        // `grand` open: everything stays hidden until all keys settle.
+        tx.send(Ok("archived demo/lead and 4 child tasks".into()))
+            .unwrap();
+        app.take_archived();
+        assert!(app.archiving.is_none());
+        app.paste(concat!(
+            "rex-data:tasks\n[",
+            r#"{"session_id":"s","window_id":"lead","name":"lead","ended_at":50,"ended_reason":"archived"},"#,
+            r#"{"session_id":"s","window_id":"kid1","name":"kid1","parent_window":"lead","ended_at":51,"ended_reason":"archived"},"#,
+            r#"{"session_id":"s","window_id":"grand","name":"grand","parent_window":"kid1"},"#,
+            r#"{"session_id":"s","window_id":"pin-kid","name":"pin-kid","parent_window":"lead","ended_at":52,"ended_reason":"archived"},"#,
+            r#"{"session_id":"s","window_id":"late-kid","name":"late-kid","parent_window":"kid1","ended_at":53,"ended_reason":"archived"},"#,
+            r#"{"session_id":"s","window_id":"other","name":"other"}]"#,
+        ));
+        assert!(app.gone.is_some() && !has(&app, "grand"));
+
+        // Full post-archive read shows every hidden task ended: settled.
+        app.paste("rex-data:rows\nS\t-\tlocal\ts\tdemo\nT\tother\tdone\tclaude\t~/r\n");
+        app.paste(concat!(
+            "rex-data:tasks\n[",
+            r#"{"session_id":"s","window_id":"lead","name":"lead","ended_at":50,"ended_reason":"archived"},"#,
+            r#"{"session_id":"s","window_id":"kid1","name":"kid1","parent_window":"lead","ended_at":51,"ended_reason":"archived"},"#,
+            r#"{"session_id":"s","window_id":"grand","name":"grand","parent_window":"kid1","ended_at":52,"ended_reason":"archived"},"#,
+            r#"{"session_id":"s","window_id":"pin-kid","name":"pin-kid","parent_window":"lead","ended_at":53,"ended_reason":"archived"},"#,
+            r#"{"session_id":"s","window_id":"late-kid","name":"late-kid","parent_window":"kid1","ended_at":54,"ended_reason":"archived"},"#,
+            r#"{"session_id":"s","window_id":"other","name":"other"}]"#,
+        ));
+        assert!(app.gone.is_none() && has(&app, "other"));
+    }
+
+    #[test]
+    fn partial_parent_archive_reveals_kept_child_once_parent_settles() {
+        let mut app = App::new((String::new(), String::new()), View::Inbox);
+        app.follow = false;
+        app.paste(concat!(
+            "rex-data:rows\n",
+            "S\t-\tlocal\ts\tdemo\n",
+            "T\tlead\tdone\tclaude\t~/r\n",
+            "T\tclean\tdone\tclaude\t~/r\n",
+            "T\tdirty\tdone\tclaude\t~/r\n",
+            "T\tother\tdone\tclaude\t~/r\n",
+        ));
+        app.paste(
+            r#"rex-data:tasks
+[
+  {"session_id":"s","window_id":"lead","name":"lead"},
+  {"session_id":"s","window_id":"clean","name":"clean","parent_window":"lead"},
+  {"session_id":"s","window_id":"dirty","name":"dirty","parent_window":"lead"},
+  {"session_id":"s","window_id":"other","name":"other"}
+]"#,
+        );
+        let has = |app: &App, win: &str| {
+            app.rows
+                .iter()
+                .any(|&i| app.key_of(i).is_some_and(|(_, w)| w == win))
+        };
+        app.selected = app
+            .rows
+            .iter()
+            .position(|&i| app.key_of(i).is_some_and(|(_, w)| w == "lead"));
+        app.hide_for_archive(true);
+        assert!(!has(&app, "lead") && !has(&app, "clean") && !has(&app, "dirty"));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.archiving = Some(rx);
+        tx.send(Ok(
+            "archived demo/lead and 1 child task; kept demo/dirty has uncommitted changes".into(),
+        ))
+        .unwrap();
+        app.take_archived();
+        assert!(app.gone.as_ref().is_some_and(|g| g.partial));
+
+        // Post-archive full read has lead & clean ended, dirty still open:
+        // settles on root and brings the kept dirty child back into Inbox.
+        app.paste(concat!(
+            "rex-data:rows\n",
+            "S\t-\tlocal\ts\tdemo\n",
+            "T\tdirty\tdone\tclaude\t~/r\n",
+            "T\tother\tdone\tclaude\t~/r\n",
+        ));
+        app.paste(
+            r#"rex-data:tasks
+[
+  {"session_id":"s","window_id":"lead","name":"lead","ended_at":50,"ended_reason":"archived"},
+  {"session_id":"s","window_id":"clean","name":"clean","parent_window":"lead","ended_at":51,"ended_reason":"archived"},
+  {"session_id":"s","window_id":"dirty","name":"dirty","parent_window":"lead"},
+  {"session_id":"s","window_id":"other","name":"other"}
+]"#,
+        );
+        assert!(app.gone.is_none());
+        assert!(!has(&app, "lead"));
+        assert!(!has(&app, "clean"));
+        assert!(has(&app, "dirty"));
+        assert!(has(&app, "other"));
+    }
+
+    #[test]
+    fn failed_parent_archive_and_suspend_behave_distinctly_for_children() {
+        let mut app = App::new((String::new(), String::new()), View::Inbox);
+        app.follow = false;
+        app.paste(concat!(
+            "rex-data:rows\n",
+            "S\t-\tlocal\ts\tdemo\n",
+            "T\tgp\tdone\tclaude\t~/r\n",
+            "T\tlead\tdone\tclaude\t~/r\n",
+            "T\tkid\tworking\tclaude\t~/r\n",
+        ));
+        app.paste(
+            r#"rex-data:tasks
+[
+  {"session_id":"s","window_id":"gp","name":"gp"},
+  {"session_id":"s","window_id":"lead","name":"lead","parent_window":"gp"},
+  {"session_id":"s","window_id":"kid","name":"kid","parent_window":"lead","status":"working"}
+]"#,
+        );
+        let has = |app: &App, win: &str| {
+            app.rows
+                .iter()
+                .any(|&i| app.key_of(i).is_some_and(|(_, w)| w == win))
+        };
+        // Grandparent is initially shown as waiting on its working descendant.
+        assert!(app.kids_working("gp"));
+
+        // Unfold gp and archive lead: hides lead + kid and clears gp's working wait.
+        app.selected = app
+            .rows
+            .iter()
+            .position(|&i| app.key_of(i).is_some_and(|(_, w)| w == "gp"));
+        app.key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        app.selected = app
+            .rows
+            .iter()
+            .position(|&i| app.key_of(i).is_some_and(|(_, w)| w == "lead"));
+        app.hide_for_archive(true);
+        assert!(!has(&app, "lead") && !has(&app, "kid"));
+        assert!(!app.kids_working("gp"));
+
+        // Failed archive restores both lead and kid (and gp's working wait).
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.archiving = Some(rx);
+        tx.send(Err("refused".into())).unwrap();
+        app.take_archived();
+        assert!(app.gone.is_none());
+        assert!(has(&app, "lead"));
+        assert!(app.kids_working("gp"));
+
+        // Suspending lead (`cascade: false`) hides only lead, keeping kid visible.
+        app.selected = app
+            .rows
+            .iter()
+            .position(|&i| app.key_of(i).is_some_and(|(_, w)| w == "lead"));
+        app.hide_for_archive(false);
+        assert!(!has(&app, "lead"));
+        assert!(has(&app, "kid"));
+    }
+
+    #[test]
+    fn expired_gone_clears_when_a_finished_archive_never_settles() {
+        let mut app = App::new((String::new(), String::new()), View::Inbox);
+        app.follow = false;
+        app.paste(concat!(
+            "rex-data:rows\n",
+            "S\t-\tlocal\ts\tdemo\n",
+            "T\ta\tdone\tclaude\t~/r\n",
+            "T\tb\tdone\tclaude\t~/r\n",
+        ));
+        app.paste(
+            r#"rex-data:tasks
+[{"session_id":"s","window_id":"a","name":"a"},{"session_id":"s","window_id":"b","name":"b"}]"#,
+        );
+        app.selected = app.rows.iter().position(|&i| i == Item::Tab(0));
+        app.hide_for_archive(true);
+        app.gone.as_mut().unwrap().finished = Some(
+            Instant::now()
+                .checked_sub(GONE_TTL + Duration::from_secs(1))
+                .unwrap(),
+        );
+        app.expire_gone();
+        assert!(app.gone.is_none());
+        assert!(app.rows.contains(&Item::Tab(0)));
     }
 
     #[test]
