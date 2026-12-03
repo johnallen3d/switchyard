@@ -36,6 +36,7 @@ mod state;
 mod tasks;
 mod wakes;
 mod watch;
+mod watchdog;
 
 use std::collections::HashMap;
 use std::process::Stdio;
@@ -136,9 +137,11 @@ fn serve() -> Result<(), String> {
     let (closed, triggers) = mpsc::channel();
     let (hosts, hosts_changed) = mpsc::channel();
     let (wake, wakes) = mpsc::channel();
+    let (watchdog_tx, watchdog_rx) = mpsc::channel();
     let events = Events {
         closed: closed.clone(),
         hosts,
+        watchdog: watchdog_tx,
     };
     let asks = socket::Asks {
         refresh: closed.clone(),
@@ -165,6 +168,10 @@ fn serve() -> Result<(), String> {
     {
         let shared = shared.clone();
         thread::spawn(move || hostinfo::run(&shared, &wakes));
+    }
+    {
+        let shared = shared.clone();
+        thread::spawn(move || watchdog::run(&shared, &watchdog_rx));
     }
     socket::serve(&listener, &shared, &asks);
     Ok(())

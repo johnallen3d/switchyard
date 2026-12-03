@@ -1386,6 +1386,8 @@ mod tests {
             tab: None,
             parent_window: String::new(),
             brief: None,
+            suspended_note: String::new(),
+            watchdog: None,
         }
     }
 

@@ -18,6 +18,7 @@ pub const USAGE: &str = "usage: switchyard task open HOST DIR
        switchyard task run [--in-place] [--checkpoint] PROFILE PATH NAME HARNESS CLONE_URL [AGENT_SESSION new|resume [PROMPT]]
        switchyard task list [--live]
        switchyard task act archive|force-archive|resume|link|pin HOST SESSION_ID WINDOW_ID
+       switchyard task act suspend HOST SESSION_ID WINDOW_ID [NOTE]
        switchyard task act snooze HOST SESSION_ID WINDOW_ID UNTIL
        switchyard task act message HOST SESSION_ID WINDOW_ID PROMPT_REF
        switchyard task act switch HOST SESSION_ID WINDOW_ID HARNESS
@@ -49,9 +50,10 @@ thread) to another compatible host or `auto` (least busy) and prints
 HOST<TAB>SESSION_ID<TAB>WINDOW_ID (move),
 prints the URL of the task's main work item (link), pins or unpins an
 open task in the inbox (pin), snoozes it until UNTIL, Unix seconds,
-with 0 waking it (snooze), or sends the agent in the tab the text of the
-prompt file PROMPT_REF as if typed there (message; refused while the
-agent waits on a prompt). session-of prints the newest agent session
+with 0 waking it (snooze), suspends an open task by closing its tab while
+preserving its worktree and session (suspend, with optional NOTE), or sends
+the agent in the tab the text of the prompt file PROMPT_REF as if typed there
+(message; refused while the agent waits on a prompt). session-of prints the newest agent session
 for a worktree on this host. convert converts a captured session on this
 host into another harness via Atuin Threads and prints the new session ID.";
 
@@ -102,6 +104,8 @@ pub fn main(args: &[&str]) -> ExitCode {
                     Ok(until) => actions::snooze(window, until),
                     Err(_) => Err(format!("snooze: UNTIL must be Unix seconds, not {until}")),
                 },
+                ("suspend", []) => actions::suspend(host, session, window, None),
+                ("suspend", [note]) => actions::suspend(host, session, window, Some(note)),
                 ("message", [prompt_ref]) => {
                     actions::message_ref(host, session, window, prompt_ref)
                 }

@@ -27,6 +27,8 @@ pub const FAILING_CHECKS: &str = "failing-checks";
 pub const WORKING: &str = "working";
 /// Agent is paused on a timer or background job (`wake`).
 pub const SCHEDULED: &str = "scheduled";
+/// Task is explicitly suspended (tab closed, worktree and session parked).
+pub const SUSPENDED: &str = "suspended";
 /// Settled task with completion evidence and no unresolved failures or blockers.
 pub const READY_TO_WRAP: &str = "ready-to-wrap";
 /// Transcript could not be loaded (e.g., freshly spawned or unreachable host).
@@ -36,6 +38,9 @@ pub const NO_TRANSCRIPT: &str = "no-transcript";
 /// tags (highest-urgency action tags first).
 #[must_use]
 pub fn classify(task: &Value, log: &Value) -> Vec<&'static str> {
+    if task["ended_reason"].as_str() == Some("suspended") {
+        return vec![SUSPENDED];
+    }
     let ctx = Context::from_inputs(task, log);
 
     let blocked_on_auth = ctx.detect_blocked_on_auth();
@@ -994,5 +999,16 @@ mod tests {
             ]
         });
         assert_eq!(classify(&t, &log), vec![READY_TO_WRAP]);
+    }
+
+    #[test]
+    fn suspended_task_classifies_only_as_suspended() {
+        let t = json!({
+            "ended_at": 1_700_000_000,
+            "ended_reason": "suspended",
+            "status": "idle",
+        });
+        let log = json!({ "error": "no live pane" });
+        assert_eq!(classify(&t, &log), vec![SUSPENDED]);
     }
 }

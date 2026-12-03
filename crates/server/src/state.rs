@@ -34,6 +34,7 @@ use switchyard_core::tasks::{TabStatus, apply_live, parse_window_status};
 
 use crate::notices;
 use crate::wakes::{self, Wake};
+use crate::watchdog::{self, StallKind};
 
 /// How long a server-broadcast alert stays in snapshots so newly opened or
 /// reconnecting pickers still see it.
@@ -185,6 +186,8 @@ pub struct State {
     /// The last status seen of each open task with a parent, by window
     /// (see `notices`).
     seen: HashMap<String, String>,
+    /// Per-window auto-resume stall tracking (see `watchdog`).
+    watchdog: watchdog::Tracker,
     alert_seq: u64,
     alert: Option<Alert>,
     seq: u64,
@@ -226,6 +229,8 @@ impl State {
     }
 
     pub fn set_error(&mut self, name: &str, error: String) -> bool {
+        let local = self.info.local.clone();
+        self.watchdog.on_host_error(name, &local);
         let Some(host) = self.host(name) else {
             return false;
         };
@@ -404,6 +409,7 @@ impl State {
             apply_live(&mut list, &self.live());
             wakes::apply(&mut list, &self.waits);
             apply_waiting(&mut list);
+            self.watchdog.apply(&mut list);
             list
         });
         let alert = self
@@ -533,6 +539,118 @@ impl Shared {
         };
         wakes::start(self, jobs);
         notices::start(self, notes);
+    }
+
+    /// Update the watchdog tracker from current tasks and live host status,
+    /// returning jobs ready for out-of-lock transcript inspection.
+    pub fn collect_watchdog_jobs(
+        &self,
+        cfg: &switchyard_core::config::Watchdog,
+        mono_now: Instant,
+        wall_now: u64,
+    ) -> Vec<watchdog::Job> {
+        let mut state = self.lock();
+        state.watchdog.check_sleep_jump(mono_now, wall_now);
+        let Some(raw_list) = state.tasks.list.clone() else {
+            return Vec::new();
+        };
+        let live = state.live();
+        let mut tasks = raw_list;
+        apply_live(&mut tasks, &live);
+        wakes::apply(&mut tasks, &state.waits);
+        apply_waiting(&mut tasks);
+        let errored_hosts: HashSet<String> = state
+            .hosts
+            .iter()
+            .filter(|h| h.error.is_some())
+            .map(|h| h.name.clone())
+            .collect();
+        let local = state.info.local.clone();
+        let (jobs, changed) = state.watchdog.collect_jobs(
+            cfg,
+            &tasks,
+            &live,
+            &errored_hosts,
+            &local,
+            mono_now,
+            wall_now,
+        );
+        if changed {
+            state.publish(mono_now);
+        }
+        jobs
+    }
+
+    /// Re-verify under the lock that `window` is still open and still sitting
+    /// in the same non-working/non-blocked/non-scheduled status before nudging.
+    pub fn watchdog_still_stalled(&self, window: &str, expected_status_at: u64) -> bool {
+        let state = self.lock();
+        let Some(raw_list) = state.tasks.list.as_ref() else {
+            return false;
+        };
+        let live = state.live();
+        let Some(live_status) = live.get(window) else {
+            return false;
+        };
+        if live_status.at != expected_status_at {
+            return false;
+        }
+        let mut tasks = raw_list.clone();
+        apply_live(&mut tasks, &live);
+        wakes::apply(&mut tasks, &state.waits);
+        apply_waiting(&mut tasks);
+        tasks.iter().any(|t| {
+            t["ended_at"].is_null()
+                && t["window_id"].as_str() == Some(window)
+                && matches!(t["status"].as_str(), Some("error" | "idle" | "done"))
+        })
+    }
+
+    pub fn watchdog_mark_healthy(&self, window: &str, status_at: u64) {
+        let mut state = self.lock();
+        state.watchdog.mark_healthy(window, status_at);
+    }
+
+    pub fn watchdog_mark_nudged(
+        &self,
+        window: &str,
+        kind: StallKind,
+        max_retries: u32,
+        mono_now: Instant,
+        wall_now: u64,
+    ) {
+        self.update(|s| {
+            s.watchdog
+                .mark_nudged(window, kind, max_retries, mono_now, wall_now)
+        });
+    }
+
+    pub fn watchdog_mark_send_failed(&self, window: &str, mono_now: Instant) {
+        let mut state = self.lock();
+        state.watchdog.mark_send_failed(window, mono_now);
+    }
+
+    pub fn watchdog_mark_exhausted(
+        &self,
+        window: &str,
+        kind: StallKind,
+        max_retries: u32,
+        alert: &str,
+    ) {
+        self.update(|s| {
+            let changed = s.watchdog.mark_exhausted(window, kind, max_retries);
+            let alerted = if changed {
+                s.set_alert(alert, Instant::now())
+            } else {
+                false
+            };
+            changed || alerted
+        });
+    }
+
+    pub fn watchdog_mark_aborted(&self, window: &str) {
+        let mut state = self.lock();
+        state.watchdog.mark_aborted(window);
     }
 }
 

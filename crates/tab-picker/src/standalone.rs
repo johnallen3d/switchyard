@@ -335,6 +335,15 @@ pub fn snooze(p: &Pick, until: u64) -> Result<String, String> {
     logged("snooze", actions::snooze(&p.window, until))
 }
 
+/// Suspend the pick's open task (closing its tab while preserving worktree and
+/// session); Ok is the outcome to show.
+pub fn suspend(p: &Pick) -> Result<String, String> {
+    logged(
+        "suspend",
+        actions::suspend(&p.host, &p.session, &p.window, None),
+    )
+}
+
 /// Send `text` to the agent in the pick's tab, as if typed there.
 pub fn message(p: &Pick, text: &str) -> Result<String, String> {
     logged(

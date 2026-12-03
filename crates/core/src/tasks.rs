@@ -984,11 +984,15 @@ pub fn is_in_place(task: &serde_json::Value) -> bool {
 }
 
 /// Whether `reconcile_tasks` checks task `t`: it is open, or (for worktree
-/// tasks) ended with only its tab closed or an orphan worktree (see `orphans`).
+/// tasks) ended with only its tab closed, explicitly suspended, or an orphan
+/// worktree (see `orphans`).
 pub(crate) fn checked(t: &serde_json::Value) -> bool {
     t["ended_at"].is_null()
         || (!is_in_place(t)
-            && matches!(t["ended_reason"].as_str(), Some("tab closed" | "orphaned")))
+            && matches!(
+                t["ended_reason"].as_str(),
+                Some("tab closed" | "orphaned" | "suspended")
+            ))
 }
 
 /// A task's `HOST/WINDOW_ID`, which keys a check's worktrees and PRs.
@@ -1461,15 +1465,20 @@ fn commit_checked_at(
             let Some(newer) = newer.get(&task_key(task)) else {
                 continue;
             };
-            // An orphan whose worktree the check found gone is removed,
-            // not still an orphan.
-            let orphan_gone =
-                newer["ended_reason"] == "orphaned" && task["ended_reason"] == "worktree removed";
-            if !newer["ended_at"].is_null() && !orphan_gone {
+            // An orphan or suspended task whose worktree the check found gone
+            // becomes "worktree removed" rather than keeping the old reason.
+            let worktree_gone = matches!(
+                newer["ended_reason"].as_str(),
+                Some("orphaned" | "suspended")
+            ) && task["ended_reason"] == "worktree removed";
+            if !newer["ended_at"].is_null() && !worktree_gone {
                 task["ended_at"] = newer["ended_at"].clone();
                 task["ended_reason"] = newer["ended_reason"].clone();
                 if let Some(handoff) = newer.get("handoff").filter(|v| !v.is_null()) {
                     task["handoff"] = handoff.clone();
+                }
+                if let Some(note) = newer.get("suspended_note").filter(|v| !v.is_null()) {
+                    task["suspended_note"] = note.clone();
                 }
             }
             keep_unlinked(task, newer);
@@ -1482,11 +1491,14 @@ fn commit_checked_at(
             .collect();
         merged.extend(launched);
         // Pruned after the merge, so an old ended task the registry still
-        // has doesn't come back once this check has dropped it.
+        // has doesn't come back once this check has dropped it. Explicitly
+        // suspended tasks stay registered until resumed or archived so their
+        // worktrees never age out into orphans.
         merged.retain(|t| {
-            t["ended_at"]
-                .as_u64()
-                .is_none_or(|ended| stamp.saturating_sub(ended) < ENDED_KEEP_SECS)
+            t["ended_reason"].as_str() == Some("suspended")
+                || t["ended_at"]
+                    .as_u64()
+                    .is_none_or(|ended| stamp.saturating_sub(ended) < ENDED_KEEP_SECS)
         });
         fresh.clone_from(&merged);
         Ok(merged)
@@ -2429,6 +2441,72 @@ mod tests {
         let saved = load_at(&path).unwrap();
         assert_eq!(saved[0]["checkpoint"]["sent_at"], 300);
         assert_eq!(saved[0]["checkpoint_hook"], true);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn suspended_tasks_are_checked_preserved_past_retention_and_not_orphaned() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "switchyard-susp-reg-{}-{unique}",
+            std::process::id()
+        ));
+        let path = dir.join("spawn-tasks.json");
+
+        let suspended = serde_json::json!({
+            "host": "omarchy",
+            "window_id": "w-susp",
+            "project": "switchyard",
+            "name": "parked",
+            "worktree": "/repo/.worktrees/parked",
+            "repo": "/repo",
+            "created_at": 100,
+            "ended_at": 200,
+            "ended_reason": "suspended",
+            "suspended_note": "waiting on API review",
+        });
+        let in_place_suspended = serde_json::json!({
+            "host": "omarchy",
+            "window_id": "w-notes",
+            "in_place": true,
+            "created_at": 100,
+            "ended_at": 200,
+            "ended_reason": "suspended",
+        });
+        assert!(checked(&suspended));
+        assert!(!checked(&in_place_suspended));
+
+        save_at(
+            &path,
+            &[suspended.clone(), in_place_suspended.clone()],
+            false,
+        )
+        .unwrap();
+
+        // Past ENDED_KEEP_SECS (30+ days later), suspended tasks remain in registry
+        // and keep their suspended_note when reconciled.
+        let far_future = 200 + ENDED_KEEP_SECS + 10_000;
+        let merged = commit_checked_at(
+            &path,
+            vec![suspended.clone(), in_place_suspended],
+            far_future,
+        )
+        .unwrap();
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0]["ended_reason"], "suspended");
+        assert_eq!(merged[0]["suspended_note"], "waiting on API review");
+
+        // When a check discovers the worktree was deleted out-of-band, suspended
+        // transitions to "worktree removed".
+        let mut gone = suspended;
+        gone["ended_reason"] = "worktree removed".into();
+        let merged = commit_checked_at(&path, vec![gone], 500).unwrap();
+        let updated = merged.iter().find(|t| t["window_id"] == "w-susp").unwrap();
+        assert_eq!(updated["ended_reason"], "worktree removed");
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

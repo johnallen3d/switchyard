@@ -85,11 +85,12 @@ const THREAD_MAX: usize = atuin::MAX_THREAD_ENTRIES;
 
 const INSTRUCTIONS: &str = "Switchyard runs agent tasks: each is an agent (claude, pi or agy, the Antigravity CLI) in a Rex tab, \
 working in a Git worktree of a catalog project on one of John's hosts. Tasks are named PROJECT/NAME. \
-list_tasks shows the open ones with live status (working, idle, blocked on a prompt, scheduled to resume itself by a timer or background job, at wake_at when known, ...). \
+list_tasks shows the open ones with live status (working, idle, blocked on a prompt, scheduled to resume itself by a timer or background job, at wake_at when known, and watchdog retry info when active; pass include_suspended: true to also list explicitly suspended tasks). \
 list_projects shows the catalog projects you can spawn into; \
-spawn_task starts a task with a first prompt; read_task shows fast status_tags (e.g. ready-to-wrap, blocked-on-auth, stuck-in-clippy, needs-decision) and what its agent has been saying (pass entries: 0 for compact triage without raw transcript entries); \
+spawn_task starts a task with a first prompt; read_task shows fast status_tags (e.g. ready-to-wrap, blocked-on-auth, stuck-in-clippy, needs-decision, suspended) and what its agent has been saying (pass entries: 0 for compact triage without raw transcript entries); \
 message_task types text into its tab; stop_task archives it and its open clean child tasks (refused while it has uncommitted changes; accepts an optional handoff summary); \
-resume_task reopens an archived task (by PROJECT/NAME or by session_id + store). \
+suspend_task parks an open task (closing its Rex tab while preserving its worktree, uncommitted files, and agent session for later resume_task); \
+resume_task reopens an archived or suspended task (by PROJECT/NAME or by session_id + store). \
 search_threads searches past agent transcripts in Atuin Threads (keeping personal and work stores separate) and maps hits back to Switchyard tasks; \
 read_thread reads a specific Atuin thread's normalized transcript (requiring an explicit store). \
 A task spawned with your parent_block or parent_url tells you when its agent stops working (typed into your Rex tab, or POSTed as JSON to parent_url), so wait for that rather than polling; \
@@ -486,8 +487,17 @@ fn tools() -> Value {
     json!([
         {
             "name": "list_tasks",
-            "description": "List the open agent tasks with each agent's live status (including parent_task as PROJECT/NAME when spawned by another open task, or parent_label for callback parents).",
-            "inputSchema": { "type": "object", "properties": {} },
+            "description": "List the open agent tasks with each agent's live status (including parent_task as PROJECT/NAME when spawned by another open task, or parent_label for callback parents, plus watchdog status when active). Pass include_suspended: true to also include explicitly suspended tasks.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "include_suspended": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Include explicitly suspended tasks (with status \"suspended\" and any suspended_note) alongside open tasks.",
+                    },
+                },
+            },
             "annotations": { "readOnlyHint": true },
         },
         {
@@ -558,6 +568,7 @@ fn tools() -> Value {
         },
         message_parent_tool(),
         stop_task_tool(&task),
+        suspend_task_tool(&task),
         search_threads_tool(),
         read_thread_tool(),
         resume_task_tool(),
@@ -648,6 +659,26 @@ fn stop_task_tool(task: &Value) -> Value {
     })
 }
 
+fn suspend_task_tool(task: &Value) -> Value {
+    json!({
+        "name": "suspend_task",
+        "description": "Explicitly suspend an open task: capture its newest agent session, close its Rex tab \
+    (and empty project session), and leave its worktree and any uncommitted files untouched so it can \
+    be parked indefinitely and reopened later with resume_task.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task": task,
+                "note": {
+                    "type": "string",
+                    "description": "Optional parking note explaining why the task is suspended or what it is waiting on.",
+                },
+            },
+            "required": ["task"],
+        },
+    })
+}
+
 fn search_threads_tool() -> Value {
     json!({
         "name": "search_threads",
@@ -690,13 +721,13 @@ fn read_thread_tool() -> Value {
 fn resume_task_tool() -> Value {
     json!({
         "name": "resume_task",
-        "description": "Resume an archived Switchyard task, reopening its worktree and agent session \
+        "description": "Resume an archived or suspended Switchyard task, reopening its worktree and agent session \
     in a Rex tab on its host. Identify the task by PROJECT/NAME (task) or by (session_id + store).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "task": { "type": "string", "description": "Archived Switchyard task as PROJECT/NAME (or unique NAME)." },
-                "session_id": { "type": "string", "description": "Agent session_id of an archived Switchyard task (must be paired with store)." },
+                "task": { "type": "string", "description": "Archived or suspended Switchyard task as PROJECT/NAME (or unique NAME)." },
+                "session_id": { "type": "string", "description": "Agent session_id of an archived or suspended Switchyard task (must be paired with store)." },
                 "store": { "type": "string", "enum": ["personal", "work"], "description": "Explicit Atuin store (personal or work) when resuming by session_id." },
             },
         },
@@ -726,9 +757,23 @@ fn label(task: &Value) -> String {
 fn call(name: &str, args: &Value, caller: &Caller, endpoint: &Endpoint) -> Result<Value, String> {
     match name {
         "list_tasks" => {
+            let include_suspended = args["include_suspended"].as_bool().unwrap_or(false);
             let open = open_tasks(endpoint)?;
-            let tasks: Vec<Value> = open.iter().map(|t| summary(t, &open)).collect();
-            Ok(json!({ "tasks": tasks }))
+            let mut listed: Vec<Value> = open.iter().map(|t| summary(t, &open)).collect();
+            if include_suspended {
+                let snap = endpoint.shared.lock().snapshot(Instant::now());
+                let all = match snap["tasks"].as_array() {
+                    Some(tasks) => tasks.clone(),
+                    None => load_tasks()?,
+                };
+                for task in all
+                    .iter()
+                    .filter(|t| t["ended_reason"].as_str() == Some("suspended"))
+                {
+                    listed.push(summary(task, &open));
+                }
+            }
+            Ok(json!({ "tasks": listed }))
         }
         "list_projects" => Ok(projects_list(&catalog()?, default_harness)),
         "spawn_task" => spawn(args, caller, endpoint),
@@ -752,6 +797,7 @@ fn call(name: &str, args: &Value, caller: &Caller, endpoint: &Endpoint) -> Resul
         }
         "message_parent" => message_parent(args, caller, endpoint),
         "stop_task" => stop_task(args, endpoint),
+        "suspend_task" => suspend_task(args, endpoint),
         "search_threads" => search_threads(args, endpoint),
         "read_thread" => read_thread(args, endpoint),
         "resume_task" => resume_task(args, endpoint),
@@ -836,7 +882,7 @@ fn merge_live_status(mut registry: Vec<Value>, snap_tasks: &[Value]) -> Vec<Valu
             .iter()
             .find(|s| s["ended_at"].is_null() && in_window(s, window))
         {
-            for key in ["status", "status_msg", "status_at", "wake_at"] {
+            for key in ["status", "status_msg", "status_at", "wake_at", "watchdog"] {
                 if let Some(v) = live.get(key).filter(|v| !v.is_null()) {
                     task[key] = v.clone();
                 }
@@ -888,6 +934,13 @@ fn thread_task_summary(task: &Value) -> Value {
             task["status"].as_str().map_or(Value::Null, Value::from),
             Value::Null,
             false,
+        )
+    } else if task["ended_reason"].as_str() == Some("suspended") {
+        (
+            "suspended",
+            Value::from("suspended"),
+            task["ended_at"].as_u64().map_or(Value::Null, Value::from),
+            true,
         )
     } else {
         let orphaned = task["ended_reason"].as_str() == Some("orphaned");
@@ -1272,6 +1325,36 @@ fn stop_task_with(
     })
 }
 
+fn suspend_task(args: &Value, endpoint: &Endpoint) -> Result<Value, String> {
+    let note = opt_arg(args, "note");
+    let (task, _) = find_open(str_arg(args, "task")?, endpoint)?;
+    suspend_task_with(&task, note, actions::suspend, || {
+        let _ = endpoint.asks.refresh.send("mcp");
+    })
+}
+
+fn suspend_task_with(
+    task: &Value,
+    note: Option<&str>,
+    suspend: impl FnOnce(&str, &str, &str, Option<&str>) -> Result<String, String>,
+    refresh: impl FnOnce(),
+) -> Result<Value, String> {
+    let (host, session, window) = tab(task);
+    let result = suspend(host, session, window, note);
+    refresh();
+    result.map(|msg| {
+        let mut out = json!({
+            "task": label(task),
+            "host": host,
+            "message": msg,
+        });
+        if let Some(text) = note {
+            out["note"] = text.into();
+        }
+        out
+    })
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum ParentMessage {
     Plain(String),
@@ -1416,6 +1499,8 @@ fn summary(task: &Value, open: &[Value]) -> Value {
         "status_msg",
         "status_at",
         "wake_at",
+        "watchdog",
+        "suspended_note",
         "created_at",
         "parent_label",
         "links",
@@ -1424,6 +1509,12 @@ fn summary(task: &Value, open: &[Value]) -> Value {
     ] {
         if let Some(v) = task.get(key).filter(|v| !v.is_null()) {
             out[key] = v.clone();
+        }
+    }
+    if task["ended_reason"].as_str() == Some("suspended") {
+        out["status"] = "suspended".into();
+        if let Some(ended) = task.get("ended_at").filter(|v| !v.is_null()) {
+            out["ended_at"] = ended.clone();
         }
     }
     if let Some(parent) = parent_task(task, open) {
@@ -1496,7 +1587,26 @@ fn read_task_with(
     fallback: impl FnOnce() -> Result<Vec<Value>, String>,
     fetch_log: impl FnOnce(&str, &str, &str) -> Value,
 ) -> Result<Value, String> {
-    let (task, open) = find_open_with(wanted_task, open, fallback)?;
+    let (task, open) = match find_task(wanted_task, &open) {
+        Ok(task) => (task, open),
+        Err(open_err) => {
+            let all = fallback()?;
+            let registry_open = open_only(all.clone());
+            if let Ok(task) = find_task(wanted_task, &registry_open) {
+                (task, registry_open)
+            } else {
+                let suspended: Vec<Value> = all
+                    .into_iter()
+                    .filter(|t| t["ended_reason"].as_str() == Some("suspended"))
+                    .collect();
+                let task = find_task(wanted_task, &suspended).map_err(|_| open_err)?;
+                let mut out = summary(&task, &registry_open);
+                out["status_tags"] = json!(status_tags::classify(&task, &json!({})));
+                out["transcript"] = json!([]);
+                return Ok(out);
+            }
+        }
+    };
     let (host, session, window) = tab(&task);
     let mut log = fetch_log(host, session, window);
     let mut out = summary(&task, &open);
@@ -2434,7 +2544,7 @@ mod tests {
     }
 
     #[test]
-    fn lists_ten_tools() {
+    fn lists_eleven_tools() {
         let e = endpoint();
         let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
         let reply = route(&post(&body.to_string()), &e).1.unwrap();
@@ -2450,6 +2560,7 @@ mod tests {
                 "message_task",
                 "message_parent",
                 "stop_task",
+                "suspend_task",
                 "search_threads",
                 "read_thread",
                 "resume_task",
@@ -3333,5 +3444,127 @@ mod tests {
         let mut with_cp = task;
         with_cp["checkpoint"] = json!({ "bullets": ["Built UI"], "sent_at": 555 });
         assert_eq!(summary(&with_cp, &[])["checkpoint"]["sent_at"], 555);
+    }
+
+    #[test]
+    fn suspend_task_and_watchdog_summary() {
+        let task = json!({
+            "host": "omarchy",
+            "session_id": "s-1",
+            "window_id": "w-1",
+            "project": "switchyard",
+            "name": "park-me",
+            "ended_at": null,
+            "watchdog": {
+                "retries": 2,
+                "max_retries": 3,
+                "last_at": 1_700_000_000,
+                "reason": "transient rate-limit/network error",
+                "exhausted": false,
+            }
+        });
+        assert_eq!(summary(&task, &[])["watchdog"]["retries"], 2);
+
+        let mut refreshed = false;
+        let out = suspend_task_with(
+            &task,
+            Some("waiting on review"),
+            |host, session, window, note| {
+                assert_eq!(
+                    (host, session, window, note),
+                    ("omarchy", "s-1", "w-1", Some("waiting on review"))
+                );
+                Ok("suspended switchyard/park-me (worktree preserved)".into())
+            },
+            || refreshed = true,
+        )
+        .unwrap();
+        assert!(refreshed);
+        assert_eq!(out["task"], "switchyard/park-me");
+        assert_eq!(out["note"], "waiting on review");
+    }
+
+    #[test]
+    fn list_and_read_suspended_tasks() {
+        // Suspended task appears in list_tasks only when include_suspended is true,
+        // and read_task returns status "suspended" and ["suspended"] tags without fetching logs.
+        let suspended = json!({
+            "host": "omarchy",
+            "session_id": "s-1",
+            "window_id": "w-1",
+            "project": "switchyard",
+            "name": "park-me",
+            "ended_at": 1_700_000_500,
+            "ended_reason": "suspended",
+            "suspended_note": "waiting on review",
+        });
+        assert_eq!(thread_task_summary(&suspended)["state"], "suspended");
+        assert_eq!(thread_task_summary(&suspended)["resumable"], true);
+
+        let e = endpoint();
+        e.shared
+            .lock()
+            .set_tasks(Ok(vec![suspended.clone()]), true, Instant::now());
+        let list_default = route(
+            &post(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": "list_tasks", "arguments": {} }
+                })
+                .to_string(),
+            ),
+            &e,
+        )
+        .1
+        .unwrap();
+        let default_payload: Value = serde_json::from_str(
+            list_default["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(default_payload["tasks"], json!([]));
+
+        let list_with_susp = route(
+            &post(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": { "name": "list_tasks", "arguments": { "include_suspended": true } }
+                })
+                .to_string(),
+            ),
+            &e,
+        )
+        .1
+        .unwrap();
+        let susp_payload: Value = serde_json::from_str(
+            list_with_susp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(susp_payload["tasks"][0]["task"], "switchyard/park-me");
+        assert_eq!(susp_payload["tasks"][0]["status"], "suspended");
+        assert_eq!(
+            susp_payload["tasks"][0]["suspended_note"],
+            "waiting on review"
+        );
+
+        let read = read_task_with(
+            "switchyard/park-me",
+            20,
+            vec![],
+            || Ok(vec![suspended]),
+            |_, _, _| panic!("should not fetch live pane log for suspended task"),
+        )
+        .unwrap();
+        assert_eq!(read["status"], "suspended");
+        assert_eq!(read["status_tags"], json!(["suspended"]));
+        assert_eq!(read["suspended_note"], "waiting on review");
+        assert_eq!(read["transcript"], json!([]));
     }
 }

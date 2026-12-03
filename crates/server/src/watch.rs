@@ -169,6 +169,8 @@ pub struct Events {
     pub closed: Sender<&'static str>,
     /// Host list changes.
     pub hosts: Sender<()>,
+    /// Row/status updates, for the watchdog.
+    pub watchdog: Sender<()>,
 }
 
 /// Keep `host`'s watcher running until `stop` is set. `host` is `local` for
@@ -301,6 +303,7 @@ fn read_lines(
             Line::Rows(rows) => {
                 shared.update(|s| s.set_rows(host, split_rows(&rows), Instant::now()));
                 shared.check_wakes();
+                let _ = events.watchdog.send(());
             }
             Line::Error(e) => shared.update(|s| s.set_error(host, e)),
             Line::Closed(_) => {

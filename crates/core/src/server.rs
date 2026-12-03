@@ -618,6 +618,27 @@ pub fn remote_snooze(window: &str, until: u64) -> Result<String, String> {
     reply_string(&reply, "result")
 }
 
+/// Run `actions::suspend` through the remote control plane.
+///
+/// # Errors
+///
+/// Fails when the remote control plane can't be reached or suspending fails.
+pub fn remote_suspend(
+    host: &str,
+    session: &str,
+    window: &str,
+    note: Option<&str>,
+) -> Result<String, String> {
+    let reply = remote_rpc(&json!({
+        "cmd": "suspend",
+        "host": host,
+        "session": session,
+        "window": window,
+        "note": note,
+    }))?;
+    reply_string(&reply, "result")
+}
+
 /// Run `actions::message` (with optional source host for pasted uploads)
 /// through the remote control plane.
 ///

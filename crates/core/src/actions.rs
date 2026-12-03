@@ -36,6 +36,11 @@
 //! - snooze (`task act snooze HOST SESSION WINDOW UNTIL`): hide an
 //!   open task in the inbox's Snoozed group until UNTIL, Unix seconds
 //!   (`snoozed_until`); 0 wakes it now.
+//! - suspend (`task act suspend HOST SESSION WINDOW [NOTE]`): park an open
+//!   task without removing its worktree or touching uncommitted files — records
+//!   the newest agent session, closes the Rex tab (and empty project session),
+//!   and marks `ended_reason = "suspended"` (with optional `suspended_note`).
+//!   Resume reopens the tab in the preserved worktree.
 //! - message (`task act message HOST SESSION WINDOW PROMPT_REF`): send
 //!   the prompt file's text to the agent in the tab (see `message`), then
 //!   remove the file.
@@ -1368,6 +1373,7 @@ pub fn act(action: &str, host: &str, session: &str, window: &str) -> Result<Stri
     }
     let result = match action {
         "pin" => pin(window),
+        "suspend" => suspend_local(host, session, window, None),
         _ => run_action(action, host, session, window),
     };
     // Even a failed archive may have changed the registry or closed the
@@ -1377,6 +1383,105 @@ pub fn act(action: &str, host: &str, session: &str, window: &str) -> Result<Stri
         crate::server::refresh();
     }
     result
+}
+
+/// Explicitly suspend the open task in `window` on `host`: capture its newest
+/// agent session, close its Rex tab (and the project session if that left it
+/// empty), leave its worktree and any uncommitted files untouched, and mark it
+/// `"suspended"` (with an optional `note`) so it parks cleanly until resumed.
+///
+/// # Errors
+///
+/// Fails when no open task exists for `window`, the task is already ended or
+/// suspended, or the task registry cannot be read or saved.
+pub fn suspend(
+    host: &str,
+    session: &str,
+    window: &str,
+    note: Option<&str>,
+) -> Result<String, String> {
+    if crate::server::remote_url().is_some() {
+        return crate::server::remote_suspend(host, session, window, note);
+    }
+    let result = suspend_local(host, session, window, note);
+    if result.is_ok() {
+        crate::server::refresh();
+    }
+    result
+}
+
+fn suspend_local(
+    host: &str,
+    session: &str,
+    window: &str,
+    note: Option<&str>,
+) -> Result<String, String> {
+    let tasks = load_tasks()?;
+    suspend_with(
+        &tasks,
+        window,
+        note,
+        now(),
+        newest_session,
+        || {
+            let _ = rex(host, &["window", "close", "-s", session, window]);
+        },
+        || kill_if_empty(host, session),
+        save_record,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn suspend_with(
+    tasks: &[serde_json::Value],
+    window: &str,
+    note: Option<&str>,
+    stamp: u64,
+    find_session: impl FnOnce(&serde_json::Value) -> Option<String>,
+    close_tab: impl FnOnce(),
+    cleanup_session: impl FnOnce(),
+    save: impl FnOnce(&serde_json::Value) -> Result<(), String>,
+) -> Result<String, String> {
+    let Some(existing) = tasks
+        .iter()
+        .find(|t| t["ended_at"].is_null() && in_window(t, window))
+    else {
+        if let Some(ended) = tasks.iter().rev().find(|t| in_window(t, window)) {
+            let label = label_of(ended);
+            let reason = ended["ended_reason"].as_str().unwrap_or("ended");
+            if reason == "suspended" {
+                return Err(format!("{label} is already suspended"));
+            }
+            return Err(format!("{label} is already ended ({reason})"));
+        }
+        return Err("no open task for that tab".into());
+    };
+    let mut task = existing.clone();
+    let label = label_of(&task);
+    if let Some(id) = find_session(&task) {
+        task["agent_session"] = id.into();
+    }
+    close_tab();
+    cleanup_session();
+    task["ended_at"] = stamp.into();
+    task["ended_reason"] = "suspended".into();
+    set_or_remove(&mut task, "snoozed_until", None);
+    let clean_note = note.map(str::trim).filter(|s| !s.is_empty());
+    set_or_remove(
+        &mut task,
+        "suspended_note",
+        clean_note.map(|s| serde_json::Value::String(s.to_string())),
+    );
+    save(&task)?;
+    let has_worktree = !is_in_place(&task)
+        && task["worktree"]
+            .as_str()
+            .is_some_and(|w| !w.trim().is_empty());
+    if has_worktree {
+        Ok(format!("suspended {label} (worktree preserved)"))
+    } else {
+        Ok(format!("suspended {label}"))
+    }
 }
 
 /// Archive (or force-archive) the task in `window` as `act` does, then each
@@ -1593,6 +1698,7 @@ fn end_keeping_worktree_with(
     cleanup_session();
     task["ended_at"] = now().into();
     task["ended_reason"] = "archived".into();
+    set_or_remove(task, "suspended_note", None);
     save(task)
 }
 
@@ -1693,6 +1799,7 @@ fn archive_worktree(
         "archived"
     }
     .into();
+    set_or_remove(task, "suspended_note", None);
     save_record(task)?;
     if failed {
         return Err(format!("{label}: tab closed{note}{layer_warning}"));
@@ -2893,5 +3000,71 @@ Question 2/2: Pick many
         assert_eq!(tasks[0]["parent_label"], "Marvin #42");
         assert_eq!(tasks[0]["notify_parent"], false);
         assert!(tasks[0].get("parent_window").is_none());
+    }
+
+    #[test]
+    fn suspend_parks_open_task_captures_session_and_rejects_already_suspended() {
+        let open = serde_json::json!({
+            "host": "omarchy",
+            "session_id": "s-1",
+            "window_id": "w-1",
+            "project": "switchyard",
+            "name": "half-done",
+            "worktree": "/repo/.worktrees/half-done",
+            "repo": "/repo",
+            "agent_session": "sess-old",
+            "snoozed_until": 9_999,
+            "ended_at": null,
+            "ended_reason": null,
+        });
+        let mut closed = false;
+        let mut cleaned = false;
+        let mut saved: Option<serde_json::Value> = None;
+
+        let msg = suspend_with(
+            std::slice::from_ref(&open),
+            "w-1",
+            Some("  waiting on vendor creds  "),
+            1_234,
+            |_| Some("sess-newest".into()),
+            || closed = true,
+            || cleaned = true,
+            |t| {
+                saved = Some(t.clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(msg, "suspended switchyard/half-done (worktree preserved)");
+        assert!(closed);
+        assert!(cleaned);
+        let saved = saved.unwrap();
+        assert_eq!(saved["ended_at"], 1_234);
+        assert_eq!(saved["ended_reason"], "suspended");
+        assert_eq!(saved["agent_session"], "sess-newest");
+        assert_eq!(saved["suspended_note"], "waiting on vendor creds");
+        assert!(saved.get("snoozed_until").is_none());
+
+        // Auto-archive never touches suspended tasks, even if clean and merged.
+        let mut merged_susp = saved.clone();
+        merged_susp["dirty_count"] = 0.into();
+        merged_susp["branch_merged"] = "merged".into();
+        merged_susp["branch_head"] = "abc123".into();
+        assert!(!auto_archivable(&merged_susp, 20_000));
+
+        // Suspending again gives a clear error.
+        let err = suspend_with(
+            std::slice::from_ref(&saved),
+            "w-1",
+            None,
+            1_500,
+            |_| None,
+            || {},
+            || {},
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(err.contains("already suspended"), "unexpected error: {err}");
     }
 }

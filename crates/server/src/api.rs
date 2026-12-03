@@ -139,7 +139,7 @@ fn dispatch(cmd: &str, body: &Value, endpoint: &Endpoint) -> Result<Value, Strin
             Ok(json!({ "host": host, "session": session }))
         }
         "launch" => rpc_launch(body, endpoint),
-        "act" | "archive_family" | "snooze" | "interrupt" | "switch" | "move" => {
+        "act" | "archive_family" | "snooze" | "suspend" | "interrupt" | "switch" | "move" => {
             rpc_action(cmd, body, endpoint)
         }
         "message" => rpc_message(body),
@@ -189,6 +189,14 @@ fn rpc_action(cmd: &str, body: &Value, endpoint: &Endpoint) -> Result<Value, Str
                 .as_u64()
                 .ok_or("missing integer field until")?;
             (actions::snooze(window, until)?, true)
+        }
+        "suspend" => {
+            let (host, session, window) = tab_fields(body)?;
+            let note = opt_str(body, "note");
+            let started = Instant::now();
+            let res = actions::suspend(host, session, window, note);
+            log_rpc_action("suspend", "suspend", host, window, started, &res);
+            (res?, true)
         }
         "interrupt" => {
             let (host, session, window) = tab_fields(body)?;

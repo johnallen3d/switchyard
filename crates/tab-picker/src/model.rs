@@ -345,6 +345,17 @@ pub fn chooser_links(links: &[Link]) -> Vec<Link> {
     out
 }
 
+/// Server watchdog auto-resume telemetry attached to an open task when retries
+/// are active or exhausted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WatchdogInfo {
+    pub retries: u32,
+    pub max_retries: u32,
+    pub last_at: u64,
+    pub reason: String,
+    pub exhausted: bool,
+}
+
 pub struct Task {
     /// The registry's host label (`hostname -s`).
     pub host: String,
@@ -397,6 +408,10 @@ pub struct Task {
     pub parent_window: String,
     /// Structured executive brief persisted on `settled` or `stop_task`.
     pub brief: Option<switchyard_core::brief::ExecutiveBrief>,
+    /// Optional parking note recorded when explicitly suspended.
+    pub suspended_note: String,
+    /// Watchdog auto-resume telemetry for an open task, when active.
+    pub watchdog: Option<WatchdogInfo>,
 }
 
 impl Task {
@@ -463,6 +478,11 @@ impl Task {
     /// An orphan worktree (see core's `orphans`) that is still there.
     pub fn is_orphan(&self) -> bool {
         self.ended.as_deref() == Some("orphaned") && self.left
+    }
+
+    /// Explicitly suspended (tab closed, worktree and session parked).
+    pub fn is_suspended(&self) -> bool {
+        self.ended.as_deref() == Some("suspended")
     }
 
     /// Open and pinned.
@@ -542,8 +562,29 @@ pub fn parse_tasks(json: &str) -> Result<Vec<Task>, String> {
                     serde_json::from_value::<switchyard_core::brief::ExecutiveBrief>(v.clone()).ok()
                 })
                 .filter(|b| !b.is_empty()),
+            suspended_note: s(t, "suspended_note"),
+            watchdog: parse_watchdog(&t["watchdog"]),
         })
         .collect())
+}
+
+fn parse_watchdog(v: &serde_json::Value) -> Option<WatchdogInfo> {
+    if !v.is_object() {
+        return None;
+    }
+    let retries = u32::try_from(v["retries"].as_u64().unwrap_or(0)).unwrap_or(u32::MAX);
+    let max_retries = u32::try_from(v["max_retries"].as_u64().unwrap_or(0)).unwrap_or(u32::MAX);
+    let exhausted = v["exhausted"].as_bool().unwrap_or(false);
+    if retries == 0 && !exhausted {
+        return None;
+    }
+    Some(WatchdogInfo {
+        retries,
+        max_retries,
+        last_at: v["last_at"].as_u64().unwrap_or(0),
+        reason: v["reason"].as_str().unwrap_or("").to_string(),
+        exhausted,
+    })
 }
 
 /// A task's links, PRs first, then issues, cards and commits.

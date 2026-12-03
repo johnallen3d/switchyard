@@ -31,6 +31,9 @@ pub struct Config {
     pub mcp: Mcp,
     /// `[inbox]`: what the tab picker's Inbox leaves out.
     pub inbox: Inbox,
+    /// `[watchdog]`: automatic recovery of non-interactive stalls in
+    /// `switchyard-server`.
+    pub watchdog: Watchdog,
     /// `[harnesses]`: each profile group's default `HARNESS[:MODEL]` for
     /// new work (see `naming::default_harness`).
     pub harnesses: HashMap<String, String>,
@@ -76,6 +79,36 @@ impl Default for Mcp {
         Mcp {
             enabled: None,
             port: 7391,
+        }
+    }
+}
+
+/// `[watchdog]`: `switchyard-server` auto-resume settings for non-interactive
+/// stalls (transient SSH/network drops, rate limits, host sleep). Never nudges
+/// tasks blocked on human input, auth, decisions, or already ready to wrap.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Watchdog {
+    /// Whether the server watchdog is active. Defaults to `true`.
+    pub enabled: bool,
+    /// How long (in seconds) a non-interactive stall must persist before the
+    /// watchdog nudges the task, giving the harness's own retry loop time first.
+    pub stall_secs: u64,
+    /// Base cooldown (in seconds) between watchdog nudges on the same task;
+    /// doubles on each subsequent retry (capped at 30 minutes).
+    pub cooldown_secs: u64,
+    /// Maximum automatic resume nudges per stall episode before pausing and
+    /// alerting the user.
+    pub max_retries: u32,
+}
+
+impl Default for Watchdog {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            stall_secs: 120,
+            cooldown_secs: 180,
+            max_retries: 3,
         }
     }
 }
@@ -346,5 +379,29 @@ mod tests {
         assert_eq!(cfg.projects[1].clone_url, "");
         assert_eq!(cfg.projects[1].tracker, "");
         assert_eq!(cfg.projects[1].hosts, ["omarchy"]);
+    }
+
+    #[test]
+    fn watchdog_defaults_and_overrides_parse() {
+        let defaults: Config = toml::from_str("").unwrap();
+        assert!(defaults.watchdog.enabled);
+        assert_eq!(defaults.watchdog.stall_secs, 120);
+        assert_eq!(defaults.watchdog.cooldown_secs, 180);
+        assert_eq!(defaults.watchdog.max_retries, 3);
+
+        let custom: Config = toml::from_str(
+            r"
+            [watchdog]
+            enabled = false
+            stall_secs = 90
+            cooldown_secs = 240
+            max_retries = 5
+            ",
+        )
+        .unwrap();
+        assert!(!custom.watchdog.enabled);
+        assert_eq!(custom.watchdog.stall_secs, 90);
+        assert_eq!(custom.watchdog.cooldown_secs, 240);
+        assert_eq!(custom.watchdog.max_retries, 5);
     }
 }

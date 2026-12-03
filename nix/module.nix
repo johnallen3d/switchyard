@@ -141,6 +141,46 @@ in {
               };
             };
           };
+          watchdog = mkOption {
+            default = {};
+            description = ''
+              switchyard-server watchdog auto-resume settings for non-interactive
+              stalls (transient SSH/network drops, rate limits, host sleep).
+            '';
+            type = types.submodule {
+              options = {
+                enabled = mkOption {
+                  type = types.bool;
+                  default = true;
+                  description = "Enable automatic watchdog resume for non-interactive stalls.";
+                };
+                stall_secs = mkOption {
+                  type = types.ints.unsigned;
+                  default = 120;
+                  description = ''
+                    Seconds a non-interactive stall must persist before the
+                    watchdog sends a resume nudge.
+                  '';
+                };
+                cooldown_secs = mkOption {
+                  type = types.ints.unsigned;
+                  default = 180;
+                  description = ''
+                    Base backoff in seconds between retries on the same task
+                    (doubles each attempt, capped at 1800s).
+                  '';
+                };
+                max_retries = mkOption {
+                  type = types.ints.unsigned;
+                  default = 3;
+                  description = ''
+                    Maximum watchdog nudges per stall episode before pausing and
+                    alerting.
+                  '';
+                };
+              };
+            };
+          };
           hosts = mkOption {
             type = types.listOf types.str;
             default = [];

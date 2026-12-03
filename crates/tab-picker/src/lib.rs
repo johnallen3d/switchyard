@@ -150,9 +150,9 @@ use std::sync::mpsc::{self as chan, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use model::{
-    Link, Session, State, Tab, Task, Tone, age, badges, chooser_links, failed_hosts, home_repo,
-    in_folders, in_raw_folders, link, now, parse_rows, parse_tasks, resolve_folders, urgency,
-    work_dir,
+    Link, Session, State, Tab, Task, Tone, WatchdogInfo, age, badges, chooser_links, failed_hosts,
+    home_repo, in_folders, in_raw_folders, link, now, parse_rows, parse_tasks, resolve_folders,
+    urgency, work_dir,
 };
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher};
@@ -184,6 +184,7 @@ const ICON_SESSION: &str = "\u{f0bdf}"; // nf-md-console_line
 const ICON_INBOX: &str = "\u{f0e27}"; // nf-md-inbox_full
 const ICON_PIN: &str = "\u{f0403}"; // nf-md-pin
 const ICON_SNOOZE: &str = "\u{f04b2}"; // nf-md-sleep
+const ICON_SUSPEND: &str = "\u{f03e4}"; // nf-md-pause
 
 pub(crate) use switchyard_ui::draw::cells;
 
@@ -224,10 +225,21 @@ pub(crate) fn backdrop(f: &mut Frame, p: &Palette) {
 
 /// Inbox's sections, in order: Pinned, agents by status (the empty string is
 /// no known status), the tabs with no agent (quick float only), Snoozed
-/// (which takes the scheduled agents too), then Orphans: worktrees no task
-/// owns (see core's `orphans`), not in the quick float.
-const SECTIONS: [&str; 10] = [
-    "pinned", "blocked", "error", "done", "working", "idle", "", "tabs", "snoozed", "orphaned",
+/// (which takes the scheduled agents too), Suspended (parked worktree tasks,
+/// not in the quick float), then Orphans: worktrees no task owns (see core's
+/// `orphans`), not in the quick float.
+const SECTIONS: [&str; 11] = [
+    "pinned",
+    "blocked",
+    "error",
+    "done",
+    "working",
+    "idle",
+    "",
+    "tabs",
+    "snoozed",
+    "suspended",
+    "orphaned",
 ];
 
 /// How long a pin or snooze made here holds over deliveries that don't
@@ -355,6 +367,8 @@ enum Armed {
     Force,
     /// ctrl-c on a working agent: Enter presses Escape in its tab.
     Interrupt,
+    /// ctrl-f on an open task: Enter suspends it (closes tab, keeps worktree).
+    Suspend,
 }
 
 impl Armed {
@@ -383,10 +397,10 @@ struct Hits {
     dir: Vec<usize>,
 }
 
-/// Whether a row heads Inbox's bottom groups, Snoozed and Orphans, which
-/// wrapping passes over and the free space goes above.
+/// Whether a row heads Inbox's bottom groups (Snoozed, Suspended, Orphans),
+/// which wrapping passes over and the free space goes above.
 fn bottom_heading(r: &Item) -> bool {
-    matches!(r, Item::Status("snoozed" | "orphaned"))
+    matches!(r, Item::Status("snoozed" | "suspended" | "orphaned"))
 }
 
 /// Session and status rows are headers, not picks.
@@ -395,6 +409,7 @@ fn selectable(r: &Item) -> bool {
 }
 
 /// A row as the flat views draw it.
+#[derive(Default)]
 struct Flat<'a> {
     project: &'a str,
     name: &'a str,
@@ -417,6 +432,8 @@ struct Flat<'a> {
     /// Shown as `working` because a task it spawned, or one of theirs, is
     /// working while it waits at its prompt (see `kids_working`).
     waiting: bool,
+    /// Active or exhausted server watchdog telemetry for an open task.
+    watchdog: Option<&'a WatchdogInfo>,
 }
 
 type Key = (String, String);
@@ -1709,7 +1726,13 @@ impl App {
             Armed::No => true,
             Armed::Archive | Armed::Force => self.armable(),
             Armed::Interrupt => self.interruptible(),
+            Armed::Suspend => self.suspendable(),
         }
+    }
+
+    /// Whether the highlighted row is an open task that ctrl-f can suspend.
+    fn suspendable(&self) -> bool {
+        self.selected_task().is_some_and(|t| t.ended.is_none())
     }
 
     /// The tab whose agent to preview: the highlighted agent's, in Inbox.
@@ -1798,6 +1821,14 @@ impl App {
     fn tabless(&self) -> impl Iterator<Item = Item> + '_ {
         (0..self.tasks.len())
             .filter(|&k| self.tasks[k].ended.is_none() && self.tasks[k].tab.is_none())
+            .map(Item::Task)
+    }
+
+    /// Explicitly suspended tasks, for Inbox's Suspended group; none in the
+    /// quick float.
+    fn suspended_tasks(&self) -> impl Iterator<Item = Item> + '_ {
+        (0..self.tasks.len())
+            .filter(|&k| !self.quick && self.tasks[k].is_suspended())
             .map(Item::Task)
     }
 
@@ -1986,6 +2017,7 @@ impl App {
                         },
                         alarm: t.wake_at,
                         waiting: false,
+                        watchdog: t.watchdog.as_ref(),
                     },
                     None => Flat {
                         project: &session.label,
@@ -2004,34 +2036,23 @@ impl App {
                         wake: 0,
                         alarm: 0,
                         waiting: false,
+                        watchdog: None,
                     },
                 }
             }
             // Headers aren't flat rows.
-            Item::Status(_) => Flat {
-                project: "",
-                name: "",
-                msg: "",
-                host: "",
-                state: "",
-                ended: None,
-                left: false,
-                work: false,
-                dirty: 0,
-                active_layer: "",
-                since: 0,
-                links: &[],
-                merged: "",
-                wake: 0,
-                alarm: 0,
-                waiting: false,
-            },
+            Item::Status(_) => Flat::default(),
             Item::Task(k) => {
                 let t = &self.tasks[k];
+                let msg = if t.is_suspended() && t.msg.is_empty() && !t.suspended_note.is_empty() {
+                    t.suspended_note.as_str()
+                } else {
+                    t.msg.as_str()
+                };
                 Flat {
                     project: &t.project,
                     name: t.shown_name(),
-                    msg: &t.msg,
+                    msg,
                     host: &t.host,
                     state: &t.state,
                     ended: t.ended.as_deref(),
@@ -2049,6 +2070,7 @@ impl App {
                     },
                     alarm: t.wake_at,
                     waiting: false,
+                    watchdog: t.watchdog.as_ref(),
                 }
             }
         }
@@ -2133,6 +2155,8 @@ impl App {
     fn section(&self, item: Item) -> &'static str {
         if self.task_of(item).is_some_and(Task::is_orphan) {
             "orphaned"
+        } else if self.task_of(item).is_some_and(Task::is_suspended) {
+            "suspended"
         } else if self.is_agent(item) {
             self.agent_group(item)
         } else {
@@ -2151,6 +2175,7 @@ impl App {
         let items: Vec<Item> = (0..self.tabs.len())
             .map(Item::Tab)
             .chain(self.tabless())
+            .chain(self.suspended_tasks())
             .chain(self.orphan_worktrees())
             .collect();
         for item in items {
@@ -2579,6 +2604,7 @@ impl App {
             Armed::Archive => "archive",
             Armed::Force => "force-archive",
             Armed::Interrupt => "interrupt",
+            Armed::Suspend => "suspend",
             Armed::No => match task {
                 Some(t) if t.ended.is_some() => "resume",
                 Some(_) => "task",
@@ -3359,6 +3385,12 @@ impl App {
             self.arm_interrupt();
             return;
         }
+        // ctrl-f in Inbox arms a suspend of an open task (keeps worktree);
+        // Enter runs it.
+        if matches!(k.code, KeyCode::Char('f') if ctrl) && self.view == View::Inbox {
+            self.arm_suspend();
+            return;
+        }
         // standalone_key acts on Enter before it gets here.
         if k.code == KeyCode::Enter {
             self.armed = Armed::No;
@@ -3458,6 +3490,36 @@ impl App {
                 "{label} isn't working: nothing to interrupt"
             ))),
         };
+    }
+
+    /// ctrl-f in Inbox: arm suspending the highlighted open task (closes tab,
+    /// keeps worktree & session); a note says why when it can't. Again disarms.
+    fn arm_suspend(&mut self) {
+        if self.armed == Armed::Suspend {
+            self.armed = Armed::No;
+            return;
+        }
+        self.armed = Armed::No;
+        let Some(task) = self.selected_task() else {
+            self.note = Some(Toast::error("highlight an open task to suspend it"));
+            return;
+        };
+        if task.is_suspended() {
+            self.note = Some(Toast::error(format!(
+                "{} is already suspended; press ⌘⏎ to resume",
+                task.label()
+            )));
+            return;
+        }
+        if task.ended.is_some() {
+            self.note = Some(Toast::error(format!(
+                "{} is not open: nothing to suspend",
+                task.label()
+            )));
+            return;
+        }
+        self.armed = Armed::Suspend;
+        self.note = None;
     }
 
     /// ctrl-y: copy where the highlighted agent's session log is, as
@@ -4102,11 +4164,13 @@ impl App {
         let t = self.flat(item);
         let crumb = u16::from(!self.lineage_of(item).is_empty());
         let titles = cells(titled(t.links).count());
+        let watchdog = u16::from(t.watchdog.is_some());
         if t.msg.is_empty() {
-            return 1 + crumb + titles;
+            return 1 + crumb + titles + watchdog;
         }
         1 + crumb
             + titles
+            + watchdog
             + cells(
                 preview::wrap(t.msg, (width as usize).saturating_sub(2).max(1))
                     .len()
@@ -4131,10 +4195,12 @@ impl App {
         let lineage = self.lineage_of(item);
         let crumb = u16::from(!lineage.is_empty());
         let titles = cells(titled(t.links).count());
-        let [line, crumb_area, titles_area, msg_area] = Layout::vertical([
+        let wd_rows = u16::from(t.watchdog.is_some());
+        let [line, crumb_area, titles_area, wd_area, msg_area] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(crumb),
             Constraint::Length(titles),
+            Constraint::Length(wd_rows),
             Constraint::Min(0),
         ])
         .areas(area);
@@ -4148,6 +4214,26 @@ impl App {
             .map(|l| self.title_line(l, home_repo(t.links), titles_area.width as usize))
             .collect();
         f.render_widget(Paragraph::new(lines), titles_area);
+        if let Some(wd) = t.watchdog {
+            let color = if wd.exhausted { p.love } else { p.foam };
+            let reason = if wd.reason.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", wd.reason)
+            };
+            let text = if wd.exhausted {
+                format!(
+                    "  ↻ watchdog paused after {}/{} retries{reason}",
+                    wd.retries, wd.max_retries
+                )
+            } else {
+                format!(
+                    "  ↻ watchdog auto-resumed ({}/{}){reason}",
+                    wd.retries, wd.max_retries
+                )
+            };
+            f.render_widget(Line::styled(text, Style::new().fg(color)), wd_area);
+        }
         let plain = self.is_plain_tab(item);
         let (glyph, color, verb) = self.status_of(&t, item, tick(self.started));
         let (right, right_w) = match item {
@@ -4451,6 +4537,9 @@ impl App {
                 return self.draw_brief_pane(f, screen, &pane, Some(&brief), false);
             }
             let why = match self.selected_item() {
+                Some(Item::Task(k)) if self.tasks[k].is_suspended() => {
+                    "Suspended — press ⌘⏎ to resume (worktree preserved)"
+                }
                 Some(Item::Task(_)) => "This task has no tab listed",
                 _ => "Highlight an agent to see what it has been saying",
             };
@@ -5068,7 +5157,10 @@ impl App {
             let listed = (0..self.tabs.len())
                 .filter(|&t| self.listed(Item::Tab(t)))
                 .count();
-            let total = listed + self.tabless().count() + self.orphan_worktrees().count();
+            let total = listed
+                + self.tabless().count()
+                + self.suspended_tasks().count()
+                + self.orphan_worktrees().count();
             (total, if total == 1 { "tab" } else { "tabs" })
         };
         if typing || shown != total {
@@ -5259,6 +5351,7 @@ impl App {
             "idle" => ("·", "Idle", p.muted),
             "pinned" => (ICON_PIN, "Pinned", p.iris),
             "snoozed" => (ICON_SNOOZE, "Snoozed", p.muted),
+            "suspended" => (ICON_SUSPEND, "Suspended", p.iris),
             "tabs" => ("·", "Tabs", p.subtle),
             "orphaned" => ("○", "Orphans", p.gold),
             _ => ("?", "No status", p.muted),
@@ -5428,6 +5521,17 @@ impl App {
                     .add_modifier(Modifier::BOLD),
             ));
         }
+        if let Some(wd) = t.watchdog {
+            let color = if wd.exhausted {
+                self.p.love
+            } else {
+                self.p.foam
+            };
+            lead.push(Span::styled(
+                format!("↻{}/{}  ", wd.retries, wd.max_retries),
+                Style::new().fg(color).bg(bg),
+            ));
+        }
         if t.dirty > 0 {
             lead.push(Span::styled(
                 format!("✎{}  ", t.dirty),
@@ -5538,6 +5642,7 @@ impl App {
             // task left its worktree (open) or just its tab; an archived
             // one is boxed away.
             (Some("orphaned"), _) if t.left => ("○", p.gold, "orphan"),
+            (Some("suspended"), _) => ("‖", p.iris, "suspended"),
             (Some(_), _) if t.left => ("○", p.gold, "closed"),
             (Some("merged"), _) => ("✓", p.iris, "merged"),
             (Some("archived" | "force-archived" | "discarded" | "force-discarded"), _) => {
@@ -5599,6 +5704,7 @@ impl App {
         !t.msg.is_empty()
             || t.dirty > 0
             || !t.active_layer.is_empty()
+            || t.watchdog.is_some()
             || !self.project_of(item).0.is_empty()
     }
 
@@ -5763,6 +5869,13 @@ impl App {
             right_badges.push(Span::styled(
                 "⚠ layer ",
                 Style::new().fg(p.love).bg(bg).add_modifier(Modifier::BOLD),
+            ));
+        }
+        if let Some(wd) = t.watchdog {
+            let color = if wd.exhausted { p.love } else { p.foam };
+            right_badges.push(Span::styled(
+                format!("↻{}/{} ", wd.retries, wd.max_retries),
+                Style::new().fg(color).bg(bg),
             ));
         }
         if t.dirty > 0 {
@@ -6072,6 +6185,9 @@ impl App {
         }
         if self.view == View::Inbox && self.interruptible() {
             row.push(("⌃C", "interrupt the agent (asks first)"));
+        }
+        if self.view == View::Inbox && self.suspendable() {
+            row.push(("⌃F", "suspend task (closes tab, keeps worktree)"));
         }
         if self.can_pin() {
             row.push((
@@ -6462,6 +6578,25 @@ impl App {
         ])
     }
 
+    /// The footer while ctrl-f has armed a suspend of the highlighted open
+    /// task.
+    fn armed_suspend_line(&self) -> Line<'static> {
+        let p = &self.p;
+        let key = Style::new().fg(p.iris).add_modifier(Modifier::BOLD);
+        Line::from(vec![
+            Span::raw(" "),
+            Span::styled("⏎", key),
+            Span::styled(
+                format!(" suspend {}", self.selected_label()),
+                Style::new().fg(p.iris),
+            ),
+            Span::styled(
+                ": closes tab, keeps worktree · other keys cancel",
+                Style::new().fg(p.muted),
+            ),
+        ])
+    }
+
     /// Footer key hints (key, what it does), as many as fit.
     fn draw_hints(&self, f: &mut Frame, area: Rect, hints: &[(&str, &str)]) {
         let p = &self.p;
@@ -6544,6 +6679,10 @@ impl App {
         }
         if self.armed == Armed::Interrupt {
             f.render_widget(self.armed_interrupt_line(), area);
+            return;
+        }
+        if self.armed == Armed::Suspend {
+            f.render_widget(self.armed_suspend_line(), area);
             return;
         }
         if let Some(line) = self.armed_pr_line() {
@@ -6721,6 +6860,32 @@ impl App {
         }
     }
 
+    /// Run an archive or suspend action on a background thread and hide the row
+    /// while it runs.
+    fn start_background_action(
+        &mut self,
+        verb: &str,
+        label: &str,
+        host: &str,
+        run: impl FnOnce() -> Result<String, String> + Send + 'static,
+    ) -> Option<Toast> {
+        self.armed = Armed::No;
+        if self.archiving.is_some() {
+            self.note = Some(Toast::error(
+                "one action at a time: wait for the current one to finish",
+            ));
+            return None;
+        }
+        let note = Toast::progress(format!("{verb} {label} on {host}…"));
+        self.hide_for_archive();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(run());
+        });
+        self.archiving = Some(rx);
+        Some(note)
+    }
+
     /// The keys that act: Enter, ctrl-r, ctrl-t, and Enter in the
     /// snooze prompt and reply box; false for other keys.
     fn standalone_key(&mut self, k: KeyEvent, term: &mut DefaultTerminal) -> bool {
@@ -6792,21 +6957,26 @@ impl App {
                 return true;
             }
             "archive" | "force-archive" => {
-                self.armed = Armed::No;
-                if self.archiving.is_some() {
-                    self.note = Some(Toast::error(
-                        "one archive at a time: wait for this one to finish",
-                    ));
+                let action = pick.action.clone();
+                let host = pick.host.clone();
+                let Some(note) =
+                    self.start_background_action("Archiving", &label, &host, move || {
+                        standalone::archive(&action, &pick)
+                    })
+                else {
                     return true;
-                }
-                let note = Toast::progress(format!("Archiving {label} on {}…", pick.host));
-                // The row goes now; the archive takes a moment to run.
-                self.hide_for_archive();
-                let (tx, rx) = std::sync::mpsc::channel();
-                std::thread::spawn(move || {
-                    let _ = tx.send(standalone::archive(&pick.action, &pick));
-                });
-                self.archiving = Some(rx);
+                };
+                note
+            }
+            "suspend" => {
+                let host = pick.host.clone();
+                let Some(note) =
+                    self.start_background_action("Suspending", &label, &host, move || {
+                        standalone::suspend(&pick)
+                    })
+                else {
+                    return true;
+                };
                 note
             }
             "interrupt" => self.interrupt(&pick, &label),
@@ -6849,7 +7019,12 @@ impl App {
             return false;
         }
         if self.query.is_empty() {
-            self.note = Some(Toast::info("⌘⏎ jumps to the highlighted tab"));
+            let hint = if self.selected_task().is_some_and(Task::is_suspended) {
+                "⌘⏎ resumes this suspended task"
+            } else {
+                "⌘⏎ jumps to the highlighted tab"
+            };
+            self.note = Some(Toast::info(hint));
         } else {
             self.clear_search();
         }
@@ -10576,5 +10751,108 @@ mod tests {
             "{archive_screen}"
         );
         assert!(archive_screen.contains("stop_task"), "{archive_screen}");
+    }
+
+    #[test]
+    fn suspended_section_ctrl_f_arming_and_watchdog_indicators_render() {
+        let mut app = App::new((String::new(), String::new()), View::Inbox);
+        app.follow = false;
+        app.now = 1_700_000_200;
+        app.paste(&format!(
+            "{}rows\nS\t-\tomarchy\ts1\tswitchyard\nT\tw-open\tworking\tactive\t~/dev/switchyard\n",
+            protocol::DATA
+        ));
+        let tasks = serde_json::json!([
+            {
+                "host": "omarchy",
+                "session_id": "s1",
+                "window_id": "w-open",
+                "project": "switchyard",
+                "name": "active",
+                "status": "working",
+                "status_msg": "running tests",
+                "ended_at": null,
+                "watchdog": {
+                    "retries": 1,
+                    "max_retries": 3,
+                    "last_at": 1_700_000_000,
+                    "reason": "transient rate-limit/network error",
+                    "exhausted": false
+                }
+            },
+            {
+                "host": "omarchy",
+                "session_id": "s1",
+                "window_id": "w-susp",
+                "project": "switchyard",
+                "name": "parked",
+                "worktree": "/repo/.worktrees/parked",
+                "ended_at": 1_700_000_100,
+                "ended_reason": "suspended",
+                "worktree_left": true,
+                "suspended_note": "waiting on vendor API"
+            }
+        ])
+        .to_string();
+        app.paste(&format!("{}tasks\n{tasks}", protocol::DATA));
+
+        // Inbox shows both the active task and the Suspended section.
+        assert!(app.rows.contains(&Item::Status("suspended")));
+        let open_pos = app.rows.iter().position(|&i| i == Item::Tab(0)).unwrap();
+        let susp_pos = app.rows.iter().position(|&i| i == Item::Task(1)).unwrap();
+        assert!(open_pos < susp_pos);
+
+        // ctrl-f arms suspend on the open task and picks "suspend:...".
+        app.selected = Some(open_pos);
+        app.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        assert!(app.armed == Armed::Suspend);
+        assert!(app.pick().starts_with("suspend:"));
+
+        // Render with armed suspend footer + watchdog indicator in detail header.
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 24)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(screen.contains("suspend switchyard/active"), "{screen}");
+        assert!(screen.contains("↻1/3"), "{screen}");
+        assert!(screen.contains("watchdog auto-resumed (1/3)"), "{screen}");
+        assert!(screen.contains("Suspended"), "{screen}");
+
+        // Second ctrl-f disarms suspend.
+        app.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        assert!(app.armed == Armed::No);
+
+        // Highlighting the suspended task surfaces its note and resume hint,
+        // and ctrl-f refuses to suspend it again.
+        app.selected = Some(susp_pos);
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let susp_screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(
+            susp_screen.contains("waiting on vendor API"),
+            "{susp_screen}"
+        );
+        assert!(
+            susp_screen.contains("Suspended — press ⌘⏎ to resume"),
+            "{susp_screen}"
+        );
+        app.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        assert!(app.armed == Armed::No);
+        assert!(
+            app.note
+                .as_ref()
+                .is_some_and(|n| n.text.contains("already suspended"))
+        );
     }
 }
