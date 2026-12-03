@@ -30,6 +30,7 @@ pub mod review;
 pub mod rex;
 pub mod server;
 pub mod sessions;
+pub mod status_tags;
 pub mod tasks;
 pub mod titles;
 pub mod transcript;

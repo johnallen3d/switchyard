@@ -152,7 +152,7 @@ are refused.
 | `list_tasks`     | Open tasks with live agent status                        |
 | `list_projects`  | Catalog projects that `spawn_task` accepts               |
 | `spawn_task`     | Start a task: catalog project, name, prompt, harness     |
-| `read_task`      | Status and the last transcript entries                   |
+| `read_task`      | Status, fast triage `status_tags`, and transcript entries (`entries: 0` for summary only) |
 | `message_task`   | Type text into the agent's tab (not while it's blocked)  |
 | `message_parent` | From a spawned task: send text to its spawner (Rex tab or callback URL) |
 | `stop_task`      | Archive (refused with uncommitted changes; optional `handoff`) |

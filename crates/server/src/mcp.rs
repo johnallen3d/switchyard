@@ -56,7 +56,7 @@ use switchyard_core::rex::{local_label, now};
 use switchyard_core::tasks::{
     in_window, live_tasks, load_tasks, set_brief, set_checkpoint, set_handoff,
 };
-use switchyard_core::{actions, changes, transcript};
+use switchyard_core::{actions, changes, status_tags, transcript};
 
 use crate::api;
 use crate::notices;
@@ -87,7 +87,7 @@ const INSTRUCTIONS: &str = "Switchyard runs agent tasks: each is an agent (claud
 working in a Git worktree of a catalog project on one of John's hosts. Tasks are named PROJECT/NAME. \
 list_tasks shows the open ones with live status (working, idle, blocked on a prompt, scheduled to resume itself by a timer or background job, at wake_at when known, ...). \
 list_projects shows the catalog projects you can spawn into; \
-spawn_task starts a task with a first prompt; read_task shows what its agent has been saying; \
+spawn_task starts a task with a first prompt; read_task shows fast status_tags (e.g. ready-to-wrap, blocked-on-auth, stuck-in-clippy, needs-decision) and what its agent has been saying (pass entries: 0 for compact triage without raw transcript entries); \
 message_task types text into its tab; stop_task archives it and its open clean child tasks (refused while it has uncommitted changes; accepts an optional handoff summary); \
 resume_task reopens an archived task (by PROJECT/NAME or by session_id + store). \
 search_threads searches past agent transcripts in Atuin Threads (keeping personal and work stores separate) and maps hits back to Switchyard tasks; \
@@ -523,14 +523,24 @@ fn tools() -> Value {
         },
         {
             "name": "read_task",
-            "description": "What a task's agent has been saying: its live status, parent_task/parent_label \
-    when present, and the last entries of its transcript (user and assistant messages, tool calls, \
-    questions). An agent just spawned may have no transcript yet (transcript_error says why).",
+            "description": "What a task's agent has been saying: its live status, fast deterministic \
+    status_tags for coordinator triage (ready-to-wrap, blocked-on-auth, stuck-in-clippy, \
+    needs-decision, blocked-on-prompt, failing-checks, working, scheduled, error, no-transcript), \
+    parent_task/parent_label when present, and the last entries of its transcript (user and \
+    assistant messages, tool calls, questions). Pass entries: 0 to get only the summary and \
+    status_tags without raw transcript entries. An agent just spawned may have no transcript yet \
+    (transcript_error says why).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "task": task,
-                    "entries": { "type": "integer", "minimum": 1, "maximum": READ_MAX, "default": READ_DEFAULT },
+                    "entries": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": READ_MAX,
+                        "default": READ_DEFAULT,
+                        "description": "Recent transcript entries to include (0 for compact summary and status_tags only, without raw transcript entries).",
+                    },
                 },
                 "required": ["task"],
             },
@@ -724,7 +734,7 @@ fn call(name: &str, args: &Value, caller: &Caller, endpoint: &Endpoint) -> Resul
         "spawn_task" => spawn(args, caller, endpoint),
         "read_task" => {
             let wanted = args["entries"].as_u64().map_or(READ_DEFAULT, |n| {
-                usize::try_from(n).unwrap_or(usize::MAX).clamp(1, READ_MAX)
+                usize::try_from(n).unwrap_or(usize::MAX).clamp(0, READ_MAX)
             });
             read_task_with(
                 str_arg(args, "task")?,
@@ -1490,6 +1500,9 @@ fn read_task_with(
     let (host, session, window) = tab(&task);
     let mut log = fetch_log(host, session, window);
     let mut out = summary(&task, &open);
+    // Classify against the full fetched log before slicing `entries`, so
+    // `entries: 0` returns the same status_tags without raw transcript text.
+    out["status_tags"] = json!(status_tags::classify(&task, &log));
     // The task is there even when its log isn't (yet: an agent just
     // spawned writes none until it starts), so a poller still gets
     // its status.
@@ -2172,8 +2185,100 @@ mod tests {
                 read.as_object_mut().unwrap().remove("transcript"),
                 Some(json!([]))
             );
+            assert!(
+                read.as_object_mut()
+                    .unwrap()
+                    .remove("status_tags")
+                    .is_some_and(|v| v.is_array())
+            );
             assert_eq!(&read, item);
         }
+    }
+
+    #[test]
+    fn read_task_classifies_status_tags_and_supports_zero_entries() {
+        let mut child = task_record("switchyard", "triage", "w-triage", None);
+        child["status"] = "idle".into();
+        let open = vec![child];
+
+        let ready = read_task_with(
+            "switchyard/triage",
+            0,
+            open.clone(),
+            || panic!("snapshot hit should not read registry"),
+            |_, _, _| {
+                json!({
+                    "entries": [
+                        { "kind": "user", "text": "Add status tags" },
+                        { "kind": "assistant", "text": "Implemented status tags; all checks pass, ready to wrap." }
+                    ],
+                    "checks": [
+                        { "command": "cargo clippy --workspace --all-targets -- -D warnings", "passed": true },
+                        { "command": "cargo test --workspace", "passed": true }
+                    ]
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(ready["status_tags"], json!(["ready-to-wrap"]));
+        assert_eq!(ready["transcript"], json!([]));
+
+        let clippy = read_task_with(
+            "switchyard/triage",
+            0,
+            open.clone(),
+            || panic!("snapshot hit should not read registry"),
+            |_, _, _| {
+                json!({
+                    "entries": [
+                        { "kind": "user", "text": "Fix warnings" },
+                        { "kind": "assistant", "text": "Clippy still has warnings." }
+                    ],
+                    "checks": [
+                        { "command": "cargo clippy --workspace --all-targets -- -D warnings", "passed": false }
+                    ]
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(clippy["status_tags"], json!(["stuck-in-clippy"]));
+        assert_eq!(clippy["transcript"], json!([]));
+
+        let auth = read_task_with(
+            "switchyard/triage",
+            1,
+            open.clone(),
+            || panic!("snapshot hit should not read registry"),
+            |_, _, _| {
+                json!({
+                    "entries": [
+                        { "kind": "user", "text": "Check portal" },
+                        { "kind": "assistant", "text": "Please log in at https://omarchy.taila14c2.ts.net:6901/ to continue." }
+                    ]
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(auth["status_tags"], json!(["blocked-on-auth"]));
+        assert_eq!(auth["transcript"].as_array().unwrap().len(), 1);
+
+        let decision = read_task_with(
+            "switchyard/triage",
+            0,
+            open,
+            || panic!("snapshot hit should not read registry"),
+            |_, _, _| {
+                json!({
+                    "entries": [
+                        { "kind": "user", "text": "Refactor storage" },
+                        { "kind": "assistant", "text": "Should we keep backward-compatible JSON keys or migrate them?" }
+                    ]
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(decision["status_tags"], json!(["needs-decision"]));
+        assert_eq!(decision["transcript"], json!([]));
     }
 
     #[test]
@@ -2202,6 +2307,7 @@ mod tests {
         assert_eq!(read_fresh["parent_task"], "marvin/lead");
         assert_eq!(read_fresh["transcript"], json!([]));
         assert_eq!(read_fresh["transcript_error"], "no log yet");
+        assert_eq!(read_fresh["status_tags"], json!(["no-transcript"]));
 
         // Ended parent in the registry is not resolved.
         let read_orphan = read_task_with(
@@ -2357,11 +2463,12 @@ mod tests {
                 .contains("parent_task")
         );
         let read_task = tools.iter().find(|t| t["name"] == "read_task").unwrap();
-        assert!(
-            read_task["description"]
-                .as_str()
-                .unwrap()
-                .contains("parent_task")
+        let read_desc = read_task["description"].as_str().unwrap();
+        assert!(read_desc.contains("parent_task"));
+        assert!(read_desc.contains("status_tags"));
+        assert_eq!(
+            read_task["inputSchema"]["properties"]["entries"]["minimum"],
+            0
         );
         let list_projects = tools.iter().find(|t| t["name"] == "list_projects").unwrap();
         assert_eq!(list_projects["annotations"]["readOnlyHint"], true);
