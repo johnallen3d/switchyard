@@ -3014,8 +3014,10 @@ impl App {
     }
 
     /// Open the reply box on the highlighted agent in Inbox, or the question
-    /// card when an `agy` agent is blocked on an `ask_question` prompt. Any
-    /// other blocked prompt is refused: a message would answer it blindly.
+    /// card when the agent is blocked on a prompt its preview could read:
+    /// an `agy` `ask_question` prompt, or the menu on another agent's screen
+    /// (see `transcript::screen_menu`). Any other blocked prompt is refused:
+    /// a message would answer it blindly.
     fn open_reply(&mut self) {
         let Some(item) = self.selected_item() else {
             return;
@@ -3540,7 +3542,7 @@ impl App {
                 None
             }
             "blocked" => Some(Toast::error(format!(
-                "{label} is waiting on a prompt; answer it in its tab"
+                "{label} is waiting on a prompt; Tab answers it"
             ))),
             _ => Some(Toast::error(format!(
                 "{label} isn't working: nothing to interrupt"

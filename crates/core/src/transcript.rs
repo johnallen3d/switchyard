@@ -79,9 +79,10 @@ const BYTES: usize = 256 * 1024;
 /// status kind, program, that program's process ID and the foreground
 /// process's directory; `{}` when no pane reports one. With `"screen":true` in
 /// the args, an idle or done pane also gives the end of its screen as escape
-/// sequences (`screen`), for `suggestion`, and a pane blocked on a `question`
-/// gives the end of its plain screen (`screen`), for answering `agy`'s
-/// `ask_question` prompt.
+/// sequences (`screen`), for `suggestion`, and a blocked pane (unless it is
+/// waiting on a credential) gives the end of its plain screen (`screen`), for
+/// answering `agy`'s `ask_question` prompt or the menu of another agent's
+/// prompt (see `screen_menu`).
 const PANE_SCRIPT: &str = r#"
 local T = "com.superlogical.terminal"
 local urgency = { idle = 1, done = 2, working = 3, error = 4, blocked = 5 }
@@ -113,8 +114,8 @@ for _, w in ipairs((view and view.windows) or {}) do
     if rex.args.screen then
       if r.state == "idle" or r.state == "done" then
         fmt = "vt"
-      elseif r.state == "blocked" and r.kind == "question" then
-        fmt = "plain"
+      elseif r.state == "blocked" and r.kind ~= "auth" then
+        fmt = "text"
       end
     end
     if fmt ~= nil then
@@ -130,7 +131,7 @@ for _, w in ipairs((view and view.windows) or {}) do
       end
     end
     return { block = best.block, state = r.state or "", kind = r.kind or "",
-      app = r.effective_app or r.app or "",
+      msg = r.msg or "", app = r.effective_app or r.app or "",
       pid = (r.owner and r.owner.pid) or fg.pid or 0, cwd = fg.cwd or "", screen = screen }
   end
 end
@@ -147,7 +148,7 @@ pub fn agent_pane(host: &str, session: &str, window: &str) -> Result<Value, Stri
 }
 
 /// The agent pane of a tab on `host`, including the tail of its screen when
-/// idle/done (`vt`) or blocked on a question (`plain`).
+/// idle/done (`vt`) or blocked on a prompt other than a credential (`text`).
 ///
 /// # Errors
 ///
@@ -159,6 +160,116 @@ pub fn pane_with_screen(host: &str, session: &str, window: &str) -> Result<Value
 fn pane_lookup(host: &str, session: &str, window: &str, screen: bool) -> Result<Value, String> {
     let args = json!({ "session": session, "window": window, "screen": screen }).to_string();
     rex_json(host, &["do", "-e", PANE_SCRIPT, "--json", "--args", &args])
+}
+
+/// The menu of a prompt an agent is blocked on, read from the end of its
+/// plain screen, as Claude Code draws a permission or trust prompt: the
+/// options sit together below the last full-width `─` rule, the highlighted
+/// one marked `❯`, each optionally numbered (`1. Yes`), with wrapped or
+/// described options indented further. The text between the rule and the
+/// options (the tool, its command, the question) becomes the question.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenMenu {
+    pub question: String,
+    pub options: Vec<String>,
+    /// The highlighted option.
+    pub cursor: usize,
+}
+
+/// The cursor marker Claude Code draws on a menu's highlighted option.
+const MENU_CURSOR: char = '\u{276f}';
+
+/// How many lines of context above a menu its question keeps.
+const MENU_CONTEXT: usize = 12;
+
+/// The menu at the end of a blocked agent's plain `screen` (see
+/// `ScreenMenu`); `None` when it shows no menu of two or more options.
+#[must_use]
+pub fn screen_menu(screen: &str) -> Option<ScreenMenu> {
+    let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+    let is_rule = |l: &str| l.chars().count() >= 10 && l.chars().all(|c| c == '\u{2500}');
+    let top = lines.iter().rposition(|l| is_rule(l)).map_or(0, |i| i + 1);
+    let region = &lines[top..];
+    let indent = |l: &str| l.chars().take_while(|c| *c == ' ').count();
+    // The highlighted option, and the column its text starts in.
+    let (at, col) = region.iter().enumerate().rev().find_map(|(i, l)| {
+        let rest = l.trim_start().strip_prefix(MENU_CURSOR)?;
+        let gap = rest.chars().take_while(|c| *c == ' ').count();
+        (gap > 0 && !rest.trim().is_empty()).then(|| (i, indent(l) + 1 + gap))
+    })?;
+    let fits = |l: &str| !l.trim().is_empty() && indent(l) >= col;
+    let mut start = at;
+    while start > 0 && fits(region[start - 1]) {
+        start -= 1;
+    }
+    let mut end = at + 1;
+    while end < region.len() && fits(region[end]) {
+        end += 1;
+    }
+    let mut options: Vec<String> = Vec::new();
+    let mut cursor = None;
+    for (i, l) in region.iter().enumerate().take(end).skip(start) {
+        let (text, here) = if i == at {
+            let rest = l.trim_start().strip_prefix(MENU_CURSOR).unwrap_or(l);
+            (rest.trim(), true)
+        } else {
+            (l.trim(), false)
+        };
+        if i == at || indent(l) == col {
+            if here {
+                cursor = Some(options.len());
+            }
+            options.push(text.to_string());
+        } else if let Some(last) = options.last_mut() {
+            last.push(' ');
+            last.push_str(text);
+        }
+    }
+    if options.len() < 2 {
+        return None;
+    }
+    // Numbered options (`1. Yes`) lose their numbers: the card numbers them.
+    let numbered: Option<Vec<String>> = options
+        .iter()
+        .enumerate()
+        .map(|(n, o)| {
+            o.strip_prefix(&format!("{}. ", n + 1))
+                .map(|t| t.trim().to_string())
+        })
+        .collect();
+    let options = numbered.unwrap_or(options);
+    // Claude's tips (`Tip: …`, wrapped onto lines starting lower case) and
+    // its dashed rules around a command aren't part of the question.
+    let mut context: Vec<&str> = Vec::new();
+    let mut tip = false;
+    for l in region[..start].iter().map(|l| l.trim()) {
+        tip = l.starts_with("Tip:") || (tip && l.starts_with(char::is_lowercase));
+        if !tip && !l.is_empty() && !l.chars().all(|c| "\u{254c}\u{2500}".contains(c)) {
+            context.push(l);
+        }
+    }
+    let question = context[context.len().saturating_sub(MENU_CONTEXT)..].join("\n");
+    Some(ScreenMenu {
+        question,
+        options,
+        cursor: cursor?,
+    })
+}
+
+/// The question card's view of `menu` on `pane`: its question falls back to
+/// the status message the agent gave for blocking (such as `trust this
+/// folder`) when the screen shows no text above the options.
+fn menu_question(menu: &ScreenMenu, pane: &Value) -> PromptQuestion {
+    let question = if menu.question.is_empty() {
+        pane["msg"].as_str().unwrap_or("").to_string()
+    } else {
+        menu.question.clone()
+    };
+    PromptQuestion {
+        question,
+        options: menu.options.clone(),
+        multi_select: false,
+    }
 }
 
 /// The prompt Claude Code suggests next, from the end of an idle agent's
@@ -334,6 +445,12 @@ fn fetch_inner(host: &str, session: &str, window: &str) -> Result<Value, String>
             && let Some(q) = last_question
         {
             o.insert("question".into(), q);
+        }
+        if harness != "agy"
+            && pane["state"].as_str() == Some("blocked")
+            && let Some(menu) = pane["screen"].as_str().and_then(screen_menu)
+        {
+            o.insert("question".into(), json!([menu_question(&menu, &pane)]));
         }
     }
     Ok(v)
@@ -2168,6 +2285,83 @@ fn tool_result_text(content: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The end of a Claude Code screen blocked on a Bash permission prompt,
+    /// as Rex's plain format gives it, with one option wrapped.
+    const BASH_PROMPT: &[&str] = &[
+        "\u{276f} Run the probe",
+        "",
+        "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}",
+        " Bash command",
+        " Tip: auto mode handles these prompts for you \u{2014} choose it",
+        " below",
+        " Create and remove probe file",
+        "\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}",
+        " touch a.txt && rm a.txt",
+        "\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}",
+        " Do you want to proceed?",
+        " \u{276f} 1. Yes",
+        "   2. Yes, and don't ask again for touch and rm",
+        "      commands in /tmp/sy-probe",
+        "   3. No",
+        "",
+        " Esc to cancel \u{b7} Tab to amend",
+    ];
+
+    #[test]
+    fn screen_menu_reads_a_numbered_permission_prompt() {
+        let menu = screen_menu(&BASH_PROMPT.join("\n")).expect("menu");
+        assert_eq!(
+            menu.options,
+            [
+                "Yes",
+                "Yes, and don't ask again for touch and rm commands in /tmp/sy-probe",
+                "No",
+            ]
+        );
+        assert_eq!(menu.cursor, 0);
+        assert_eq!(
+            menu.question,
+            "Bash command\nCreate and remove probe file\ntouch a.txt && rm a.txt\nDo you want to proceed?"
+        );
+    }
+
+    #[test]
+    fn screen_menu_reads_an_unnumbered_menu_and_its_cursor() {
+        let screen = [
+            "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}",
+            " Accessing workspace:",
+            "",
+            " /tmp/sy-probe",
+            "",
+            " Security guide",
+            "",
+            "   No, exit",
+            " \u{276f} Yes, I trust this folder",
+            "",
+            " Enter to confirm \u{b7} Esc to cancel",
+        ]
+        .join("\n");
+        let menu = screen_menu(&screen).expect("menu");
+        assert_eq!(menu.options, ["No, exit", "Yes, I trust this folder"]);
+        assert_eq!(menu.cursor, 1);
+        assert_eq!(
+            menu.question,
+            "Accessing workspace:\n/tmp/sy-probe\nSecurity guide"
+        );
+    }
+
+    #[test]
+    fn screen_menu_ignores_an_idle_input_box() {
+        let screen = [
+            "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}",
+            "\u{276f}\u{a0}",
+            "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}",
+            "  ctx 18k/1.0M 2%",
+        ]
+        .join("\n");
+        assert_eq!(screen_menu(&screen), None);
+    }
 
     /// The end of an idle Claude Code screen with `input` in its box.
     fn claude_screen(input: &str) -> String {

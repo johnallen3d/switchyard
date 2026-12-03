@@ -1,7 +1,10 @@
 //! Interactive question card for answering a pending `agy` `ask_question`
-//! prompt directly from Switchyard's Inbox.
+//! prompt, or the menu of another agent's prompt (a Claude permission or
+//! trust prompt, see `transcript::screen_menu`), directly from Switchyard's
+//! Inbox. For a menu, a skip rejects the prompt (Escape) and a write-in
+//! rejects it and sends the text as a message.
 //!
-//! Replaces the reply box while an `agy` agent is blocked on a question:
+//! Replaces the reply box while an agent is blocked on a question:
 //! Tab focuses it, arrows / `j` / `k` / `1`–`9` pick options (`Space` toggles
 //! checkboxes in multi-select), the trailing `Write-in…` row lets John type a
 //! free-text answer, `←`/`→` move between questions in a multi-question prompt,

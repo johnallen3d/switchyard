@@ -1193,6 +1193,10 @@ pub fn answer_question(
                 .map(label_of)
         })
         .unwrap_or_else(|| "the agent".into());
+    let pane = crate::transcript::pane_with_screen(host, session, window)?;
+    if !matches!(pane["app"].as_str(), Some("antigravity" | "agy")) {
+        return answer_menu(host, session, window, &label, &pane, response);
+    }
     let (block, mut screen) = verify_agy_question_pane(host, session, window, &label)?;
     if screen.write_in_open {
         send_keys(host, session, &block, &["escape"])?;
@@ -1229,6 +1233,68 @@ pub fn answer_question(
             Ok(format!("answered {label}"))
         }
     }
+}
+
+/// How long a rejected prompt has to clear before a write-in is typed.
+const MENU_CLEAR_WAIT: Duration = Duration::from_secs(3);
+
+/// Answer the menu of the prompt another agent (Claude, Pi) is blocked on
+/// in `pane` (see `transcript::screen_menu`), as John would in its tab: move
+/// the highlight to the chosen option and press Enter. A skip presses
+/// Escape, which rejects the prompt; a write-in rejects it too, then sends
+/// the text as a message, telling the agent what to do instead.
+fn answer_menu(
+    host: &str,
+    session: &str,
+    window: &str,
+    label: &str,
+    pane: &serde_json::Value,
+    response: &QuestionResponse,
+) -> Result<String, String> {
+    let block = pane["block"]
+        .as_str()
+        .filter(|b| !b.is_empty())
+        .ok_or("no agent in that tab")?;
+    let menu = (pane["state"].as_str() == Some("blocked"))
+        .then(|| {
+            pane["screen"]
+                .as_str()
+                .and_then(crate::transcript::screen_menu)
+        })
+        .flatten()
+        .ok_or_else(|| format!("{label} is no longer waiting on a prompt"))?;
+    let answer = match response {
+        QuestionResponse::Skip => {
+            send_keys(host, session, block, &["escape"])?;
+            return Ok(format!("rejected the prompt for {label}"));
+        }
+        QuestionResponse::Answers { answers } => answers.first().ok_or("no answers to submit")?,
+    };
+    if answer.option_count != menu.options.len() {
+        return Err(format!("{label}'s prompt changed; look again"));
+    }
+    if let Some(text) = answer.write_in.as_deref().filter(|t| !t.trim().is_empty()) {
+        send_keys(host, session, block, &["escape"])?;
+        let deadline = std::time::Instant::now() + MENU_CLEAR_WAIT;
+        while crate::transcript::agent_pane(host, session, window)?["state"].as_str()
+            == Some("blocked")
+        {
+            if std::time::Instant::now() >= deadline {
+                return Err(format!("{label} rejected the prompt but is still blocked"));
+            }
+            std::thread::sleep(QUESTION_STEP_SETTLE);
+        }
+        message_from_hosts(&[&local_label()], host, session, window, text)?;
+        return Ok(format!("rejected the prompt and sent to {label}"));
+    }
+    let &opt = answer.selected.first().ok_or("no option selected")?;
+    if opt >= menu.options.len() {
+        return Err(format!("option {} out of range", opt + 1));
+    }
+    move_cursor(host, session, block, menu.cursor, opt)?;
+    std::thread::sleep(QUESTION_KEY_SETTLE);
+    send_keys(host, session, block, &["enter"])?;
+    Ok(format!("answered {label}: {}", menu.options[opt]))
 }
 
 fn apply_agy_answer(
