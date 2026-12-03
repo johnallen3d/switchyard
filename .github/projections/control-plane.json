@@ -1,0 +1,21 @@
+{
+  "id": "control-plane",
+  "title": "Switchyard control plane",
+  "extractor": {
+    "sources": [
+      ".github/projections/control-plane/extract.py"
+    ],
+    "command": [
+      "python3",
+      ".github/projections/control-plane/extract.py"
+    ]
+  },
+  "renderer": "architecture",
+  "execution": {
+    "determinism": "pure",
+    "scope": [
+      "crates/server/src",
+      "crates/core/src/lib.rs"
+    ]
+  }
+}

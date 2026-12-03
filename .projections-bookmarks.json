@@ -1,0 +1,69 @@
+{
+  "format": "projections.bookmarks",
+  "version": 0,
+  "bookmarks": [
+    {
+      "id": "control-plane-atuin-mcp",
+      "title": "Expose Atuin search/read/resume over MCP (65e5749)",
+      "projectionId": "control-plane",
+      "before": "65e5749~1",
+      "after": "65e5749"
+    },
+    {
+      "id": "control-plane-checkpoint",
+      "title": "Add 70% pre-verification checkpoint hook (a54de54)",
+      "projectionId": "control-plane",
+      "before": "a54de54~1",
+      "after": "a54de54"
+    },
+    {
+      "id": "control-plane-http-api",
+      "title": "Decouple control plane & add HTTP API (7f2fc2e)",
+      "projectionId": "control-plane",
+      "before": "7f2fc2e~1",
+      "after": "7f2fc2e"
+    },
+    {
+      "id": "workspace-brief-module",
+      "title": "Add core::brief and wire server & tab-picker (b588000)",
+      "projectionId": "workspace-modules",
+      "before": "b588000~1",
+      "after": "b588000"
+    },
+    {
+      "id": "workspace-ask-question",
+      "title": "Add tabs::question & Inbox answer wiring (5b0c6ce)",
+      "projectionId": "workspace-modules",
+      "before": "5b0c6ce~1",
+      "after": "5b0c6ce"
+    },
+    {
+      "id": "surfaces-checkpoint-hook",
+      "title": "Add checkpoint params to MCP & CLI task run (a54de54)",
+      "projectionId": "public-surfaces",
+      "before": "a54de54~1",
+      "after": "a54de54"
+    },
+    {
+      "id": "surfaces-atuin-mcp",
+      "title": "Add search_threads, read_thread, resume_task MCP tools (65e5749)",
+      "projectionId": "public-surfaces",
+      "before": "65e5749~1",
+      "after": "65e5749"
+    },
+    {
+      "id": "surfaces-http-control-plane",
+      "title": "Add control_plane Nix options & /api/* HTTP RPC (7f2fc2e)",
+      "projectionId": "public-surfaces",
+      "before": "7f2fc2e~1",
+      "after": "7f2fc2e"
+    },
+    {
+      "id": "ci-clippy-pedantic",
+      "title": "Add rustfmt and clippy pedantic lint job (9a9cf89)",
+      "projectionId": "github-actions-jobs-ci",
+      "before": "9a9cf89~1",
+      "after": "9a9cf89"
+    }
+  ]
+}

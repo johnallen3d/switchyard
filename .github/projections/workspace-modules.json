@@ -1,0 +1,23 @@
+{
+  "id": "workspace-modules",
+  "title": "Workspace crates & modules",
+  "extractor": {
+    "sources": [
+      ".github/projections/workspace-modules/extract.py"
+    ],
+    "command": [
+      "python3",
+      ".github/projections/workspace-modules/extract.py"
+    ]
+  },
+  "renderer": "graph",
+  "execution": {
+    "determinism": "pure",
+    "scope": [
+      "Cargo.toml",
+      "crates",
+      "lua",
+      "nix"
+    ]
+  }
+}

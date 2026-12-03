@@ -1,0 +1,25 @@
+{
+  "id": "public-surfaces",
+  "title": "Public surfaces (MCP, RPC, CLI, Nix)",
+  "extractor": {
+    "sources": [
+      ".github/projections/public-surfaces/extract.py"
+    ],
+    "command": [
+      "python3",
+      ".github/projections/public-surfaces/extract.py"
+    ]
+  },
+  "renderer": "api",
+  "execution": {
+    "determinism": "pure",
+    "scope": [
+      "crates/server/src/mcp.rs",
+      "crates/server/src/api.rs",
+      "crates/server/src/socket.rs",
+      "crates/cli/src/main.rs",
+      "crates/cli/src/task.rs",
+      "nix/module.nix"
+    ]
+  }
+}
