@@ -54,7 +54,7 @@ use switchyard_core::naming::{
 };
 use switchyard_core::rex::{local_label, now};
 use switchyard_core::tasks::{
-    in_window, live_tasks, load_tasks, set_brief, set_checkpoint, set_handoff,
+    in_window, live_tasks, load_tasks, record_nudge, set_brief, set_checkpoint, set_handoff,
 };
 use switchyard_core::{actions, changes, status_tags, transcript};
 
@@ -789,12 +789,7 @@ fn call(name: &str, args: &Value, caller: &Caller, endpoint: &Endpoint) -> Resul
                 transcript::fetch_on,
             )
         }
-        "message_task" => {
-            let text = str_arg(args, "text")?;
-            let (task, _) = find_open(str_arg(args, "task")?, endpoint)?;
-            let (host, session, window) = tab(&task);
-            actions::message(host, session, window, text).map(|msg| json!({ "message": msg }))
-        }
+        "message_task" => message_task(args, endpoint),
         "message_parent" => message_parent(args, caller, endpoint),
         "stop_task" => stop_task(args, endpoint),
         "suspend_task" => suspend_task(args, endpoint),
@@ -1393,6 +1388,54 @@ fn parse_parent_message(args: &Value, sent_at: u64) -> Result<ParentMessage, Str
 
 /// Send text or a 70% pre-verification checkpoint to the agent that spawned
 /// the caller's task, found from the caller's block.
+/// Whether `text` is a pure `/wrap` closeout command rather than a correction
+/// nudge (e.g. `"/wrap"`, `"/wrap no-push"`, `"/wrap and archive"`).
+fn is_wrap_command(text: &str) -> bool {
+    let mut words = text.split_whitespace();
+    let Some(first) = words.next() else {
+        return false;
+    };
+    if !first.eq_ignore_ascii_case("/wrap") {
+        return false;
+    }
+    words.all(|w| {
+        matches!(
+            w.to_ascii_lowercase().as_str(),
+            "no-push" | "--no-push" | "archive" | "and"
+        )
+    })
+}
+
+fn message_task(args: &Value, endpoint: &Endpoint) -> Result<Value, String> {
+    let text = str_arg(args, "text")?;
+    let (task, _) = find_open(str_arg(args, "task")?, endpoint)?;
+    message_task_with(&task, text, actions::message, |t| match record_nudge(t) {
+        Ok(count) if count > 0 => {
+            endpoint.shared.update(|s| s.set_nudge_count(t, count));
+        }
+        Ok(_) => {}
+        Err(e) => crate::log(&format!("message_task: nudge count save failed: {e}")),
+    })
+}
+
+fn message_task_with<F, R>(
+    task: &Value,
+    text: &str,
+    send: F,
+    mut on_nudge: R,
+) -> Result<Value, String>
+where
+    F: FnOnce(&str, &str, &str, &str) -> Result<String, String>,
+    R: FnMut(&Value),
+{
+    let (host, session, window) = tab(task);
+    let msg = send(host, session, window, text)?;
+    if !is_wrap_command(text) {
+        on_nudge(task);
+    }
+    Ok(json!({ "message": msg }))
+}
+
 fn message_parent(args: &Value, caller: &Caller, endpoint: &Endpoint) -> Result<Value, String> {
     let msg = parse_parent_message(args, now())?;
     let pick = |key: &str, header: &Option<String>| {
@@ -3566,5 +3609,68 @@ mod tests {
         assert_eq!(read["status_tags"], json!(["suspended"]));
         assert_eq!(read["suspended_note"], "waiting on review");
         assert_eq!(read["transcript"], json!([]));
+    }
+
+    #[test]
+    fn message_task_counts_corrections_and_ignores_wrap_or_failed_sends() {
+        let task = json!({
+            "host": "omarchy",
+            "session_id": "s-1",
+            "window_id": "w-1",
+            "project": "switchyard",
+            "name": "child",
+        });
+        let mut nudges = 0;
+
+        // Normal correction counts as a nudge.
+        let res = message_task_with(
+            &task,
+            "Fix the clippy warning in usage.rs",
+            |_, _, _, _| Ok("sent".into()),
+            |_| nudges += 1,
+        )
+        .unwrap();
+        assert_eq!(res["message"], "sent");
+        assert_eq!(nudges, 1);
+
+        // Pure /wrap commands do not count as correction nudges.
+        for wrap_cmd in [
+            "/wrap",
+            "  /wrap no-push ",
+            "/WRAP --no-push",
+            "/wrap and archive",
+        ] {
+            assert!(is_wrap_command(wrap_cmd), "{wrap_cmd}");
+            message_task_with(
+                &task,
+                wrap_cmd,
+                |_, _, _, _| Ok("sent".into()),
+                |_| nudges += 1,
+            )
+            .unwrap();
+        }
+        assert_eq!(nudges, 1);
+
+        // Corrections that mention /wrap still count as nudges.
+        assert!(!is_wrap_command("/wrap after fixing the typo"));
+        assert!(!is_wrap_command("Fix the typo then /wrap"));
+        message_task_with(
+            &task,
+            "Fix the typo then /wrap",
+            |_, _, _, _| Ok("sent".into()),
+            |_| nudges += 1,
+        )
+        .unwrap();
+        assert_eq!(nudges, 2);
+
+        // Failed message delivery does not count as a nudge.
+        let err = message_task_with(
+            &task,
+            "Please retry",
+            |_, _, _, _| Err("blocked on prompt".into()),
+            |_| nudges += 1,
+        );
+        assert!(err.is_err());
+        assert_eq!(nudges, 2);
     }
 }

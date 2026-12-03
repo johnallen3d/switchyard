@@ -43,7 +43,8 @@ use crate::naming::{branch_and_slug, harness_spec};
 use crate::rex::{host_bash, local_label, log, rex, sh_quote};
 use crate::sessions::newest_session;
 use crate::tasks::{
-    copy_parent_fields, in_window, is_in_place, load_tasks, repoint_children, update_tasks,
+    copy_parent_fields, copy_telemetry_fields, in_window, is_in_place, load_tasks,
+    repoint_children, update_tasks,
 };
 
 /// Maximum tar payload for untracked files carried across hosts (100 MiB).
@@ -1122,6 +1123,7 @@ fn migrate_registry(
             new["snoozed_until"] = old_task["snoozed_until"].clone();
         }
         copy_parent_fields(old_task, new);
+        copy_telemetry_fields(old_task, new);
         if let Some(head) = dest.resume_head {
             new["resume_head"] = head.into();
         }

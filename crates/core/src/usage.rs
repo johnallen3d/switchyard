@@ -18,7 +18,12 @@ use crate::{config, rex};
 
 pub const PERIOD: u64 = 7 * 86400;
 pub const STALE: u64 = 300;
+pub const STALE_WORKTREE: u64 = 48 * 3600;
 pub const REFRESH: Duration = Duration::from_secs(60);
+
+fn default_stale_worktree_secs() -> u64 {
+    STALE_WORKTREE
+}
 
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(default)]
@@ -27,6 +32,17 @@ pub struct Settings {
     pub sessions: Option<Vec<SessionSource>>,
     pub quotas: Option<Vec<QuotaSource>>,
     pub rates: Vec<Rate>,
+    /// Hours of inactivity before an open idle or suspended worktree counts as
+    /// stale (defaults to 48 when unset).
+    pub stale_worktree_hours: Option<u64>,
+}
+
+impl Settings {
+    #[must_use]
+    pub fn stale_worktree_secs(&self) -> u64 {
+        self.stale_worktree_hours
+            .map_or(STALE_WORKTREE, |h| h.saturating_mul(3600))
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -133,11 +149,59 @@ pub struct Quota {
     pub hosts: Vec<String>,
 }
 
+/// Hands-off task metrics per `(profile, harness, model)` over the rolling
+/// 7-day window: parent-to-child `message_task` correction nudges and
+/// clean-settle rate.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Autonomy {
+    pub profile: String,
+    pub harness: String,
+    pub model: String,
+    /// Parented (or nudged) tasks in the rolling 7-day window.
+    pub tasks: usize,
+    /// Tasks in that window that have settled or ended (clean-settle denominator).
+    pub settled: usize,
+    /// Settled/ended tasks that finished cleanly with zero nudges.
+    pub clean_settles: usize,
+    /// Total parent-to-child `message_task` correction nudges (excluding `/wrap`).
+    pub nudges: u64,
+    /// Tasks that received at least one correction nudge.
+    pub nudged_tasks: usize,
+    pub hosts: Vec<String>,
+}
+
+/// A linked worktree that looks abandoned or stale: an orphan, a closed tab's
+/// leftover worktree, or a suspended/idle worktree past the inactivity
+/// threshold.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaleWorktree {
+    pub profile: String,
+    pub host: String,
+    pub project: String,
+    pub name: String,
+    pub branch: String,
+    pub worktree: String,
+    /// Why it is flagged: `"orphaned"`, `"abandoned"`, `"suspended"`, or `"idle"`.
+    pub reason: String,
+    /// Seconds since last activity (`ended_at`, `status_at`, `settled_at`, or `created_at`).
+    pub age_secs: u64,
+    /// Uncommitted file count from the last reconcile, if known.
+    pub dirty: Option<u64>,
+    /// Merge state from the last reconcile (`"merged"`, `"unmerged"`, `"new"`, or `""`).
+    pub merged: String,
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
     pub fetched: u64,
     pub samples: Vec<Sample>,
     pub quotas: Vec<Quota>,
+    #[serde(default)]
+    pub autonomy: Vec<Autonomy>,
+    #[serde(default)]
+    pub stale_worktrees: Vec<StaleWorktree>,
+    #[serde(default = "default_stale_worktree_secs")]
+    pub stale_after_secs: u64,
     pub warnings: Vec<String>,
 }
 
@@ -149,6 +213,12 @@ pub struct Summary {
     pub fetched: u64,
     pub totals: Vec<Total>,
     pub quotas: Vec<Quota>,
+    #[serde(default)]
+    pub autonomy: Vec<Autonomy>,
+    #[serde(default)]
+    pub stale_worktrees: Vec<StaleWorktree>,
+    #[serde(default = "default_stale_worktree_secs")]
+    pub stale_after_secs: u64,
     pub warnings: Vec<String>,
 }
 
@@ -250,6 +320,7 @@ impl Collector {
     pub fn local(&mut self, settings: &Settings, host: &str, now: u64) -> Snapshot {
         let mut snap = Snapshot {
             fetched: now,
+            stale_after_secs: settings.stale_worktree_secs(),
             ..Snapshot::default()
         };
         let mut seen = Vec::new();
@@ -387,6 +458,9 @@ impl Collector {
         let now = rex::now();
         let host = rex::local_label();
         let config = config::read();
+        let stale_after = config
+            .as_ref()
+            .map_or(STALE_WORKTREE, |c| c.usage.stale_worktree_secs());
         let mut snap = self.local(
             &config.as_ref().map(|c| c.usage.clone()).unwrap_or_default(),
             &host,
@@ -435,9 +509,222 @@ impl Collector {
             }
             Err(e) => snap.warnings.push(e),
         }
+        snap.stale_after_secs = stale_after;
+        if let Some((tasks, checked)) = collect_tasks(&mut snap.warnings) {
+            let (autonomy, stale_worktrees) = summarize_tasks(&tasks, checked, now, stale_after);
+            snap.autonomy = autonomy;
+            snap.stale_worktrees = stale_worktrees;
+        }
         snap.dedup();
         snap
     }
+}
+
+/// Fetch the control-plane task list for autonomy and stale-worktree metrics.
+/// Prefers `switchyard-server`'s reconciled snapshot (which carries live
+/// status and verified `worktree_left` / `dirty_count` / `branch_merged`),
+/// falling back to the local registry on the control-plane host.
+fn collect_tasks(warnings: &mut Vec<String>) -> Option<(Vec<Value>, bool)> {
+    match crate::server::snapshot() {
+        Ok(snap) => {
+            let checked = snap["tasks_checked"].as_bool().unwrap_or(false);
+            if let Some(tasks) = snap["tasks"].as_array() {
+                return Some((tasks.clone(), checked));
+            }
+            if let Some(err) = snap["tasks_error"].as_str().filter(|s| !s.is_empty()) {
+                warnings.push(format!("tasks: {err}"));
+            }
+            None
+        }
+        Err(e) => {
+            if !config::is_control_plane() {
+                warnings.push(format!("tasks: {e}"));
+                return None;
+            }
+            match crate::tasks::load_tasks() {
+                Ok(tasks) => {
+                    warnings.push(
+                        "tasks: switchyard-server unavailable; stale worktree disk state unverified"
+                            .into(),
+                    );
+                    Some((tasks, false))
+                }
+                Err(load_err) => {
+                    warnings.push(format!("tasks: {load_err}"));
+                    None
+                }
+            }
+        }
+    }
+}
+
+fn has_parent(task: &Value) -> bool {
+    !string(task, "parent_window").is_empty() || !string(task, "parent_url").is_empty()
+}
+
+fn is_orphan(task: &Value) -> bool {
+    task["orphan"].as_bool() == Some(true) || task["ended_reason"].as_str() == Some("orphaned")
+}
+
+/// Aggregate rolling 7-day parent-to-child nudge / clean-settle metrics per
+/// `(profile, harness, model)` and list stale or abandoned worktrees from
+/// `tasks`.
+///
+/// When `checked` is true, `tasks` comes from a reconciled server snapshot so
+/// `worktree_left` positively confirms leftover worktrees on disk.
+#[must_use]
+pub fn summarize_tasks(
+    tasks: &[Value],
+    checked: bool,
+    now: u64,
+    stale_after_secs: u64,
+) -> (Vec<Autonomy>, Vec<StaleWorktree>) {
+    let cutoff = now.saturating_sub(PERIOD);
+    let mut autonomy: BTreeMap<(String, String, String), Autonomy> = BTreeMap::new();
+    let mut stale = Vec::new();
+    for t in tasks {
+        record_autonomy(t, cutoff, &mut autonomy);
+        if let Some(w) = stale_worktree(t, checked, now, stale_after_secs) {
+            stale.push(w);
+        }
+    }
+    stale.sort_by(|a, b| {
+        b.age_secs
+            .cmp(&a.age_secs)
+            .then_with(|| a.host.cmp(&b.host))
+            .then_with(|| a.project.cmp(&b.project))
+            .then_with(|| a.branch.cmp(&b.branch))
+    });
+    (autonomy.into_values().collect(), stale)
+}
+
+fn record_autonomy(t: &Value, cutoff: u64, out: &mut BTreeMap<(String, String, String), Autonomy>) {
+    if is_orphan(t) {
+        return;
+    }
+    let harness = string(t, "harness");
+    if harness.is_empty() {
+        return;
+    }
+    let nudges = number(t, "nudge_count");
+    if !has_parent(t) && nudges == 0 {
+        return;
+    }
+    let at = t["ended_at"]
+        .as_u64()
+        .or_else(|| t["settled_at"].as_u64().filter(|&n| n > 0))
+        .or_else(|| t["status_at"].as_u64().filter(|&n| n > 0))
+        .unwrap_or_else(|| number(t, "created_at"));
+    if at < cutoff {
+        return;
+    }
+    let profile = string(t, "profile");
+    let model = string(t, "model");
+    let entry = out
+        .entry((profile.clone(), harness.clone(), model.clone()))
+        .or_insert_with(|| Autonomy {
+            profile,
+            harness,
+            model,
+            ..Autonomy::default()
+        });
+    entry.tasks += 1;
+    entry.nudges = entry.nudges.saturating_add(nudges);
+    if nudges > 0 {
+        entry.nudged_tasks += 1;
+    }
+    let host = string(t, "host");
+    if !host.is_empty() {
+        union(&mut entry.hosts, &[host]);
+    }
+    if t["ended_at"].as_u64().is_some() {
+        match t["ended_reason"].as_str() {
+            Some("suspended") => {}
+            Some("merged" | "archived") => {
+                entry.settled += 1;
+                if nudges == 0 {
+                    entry.clean_settles += 1;
+                }
+            }
+            _ => {
+                entry.settled += 1;
+            }
+        }
+    } else {
+        let status = t["status"].as_str().unwrap_or("");
+        let has_settled = t["settled_at"].as_u64().is_some_and(|n| n > 0)
+            || t["brief"]["source"].as_str() == Some("settled")
+            || matches!(status, "idle" | "done");
+        if !matches!(status, "working" | "scheduled") && has_settled {
+            entry.settled += 1;
+            if nudges == 0 && !matches!(status, "error" | "blocked") {
+                entry.clean_settles += 1;
+            }
+        }
+    }
+}
+
+fn stale_worktree(
+    t: &Value,
+    checked: bool,
+    now: u64,
+    stale_after_secs: u64,
+) -> Option<StaleWorktree> {
+    if t["in_place"].as_bool() == Some(true) {
+        return None;
+    }
+    let worktree = string(t, "worktree");
+    let repo = string(t, "repo");
+    if worktree.is_empty() || worktree.trim_end_matches('/') == repo.trim_end_matches('/') {
+        return None;
+    }
+    let left = t["worktree_left"].as_bool() == Some(true);
+    let (reason, age_secs) = if let Some(ended_at) = t["ended_at"].as_u64() {
+        let last = if ended_at > 0 {
+            ended_at
+        } else {
+            number(t, "created_at")
+        };
+        let age = now.saturating_sub(last);
+        match t["ended_reason"].as_str() {
+            Some("orphaned") if left || !checked => ("orphaned", age),
+            Some("tab closed" | "session closed") if left => ("abandoned", age),
+            Some("suspended") if (left || !checked) && age >= stale_after_secs => {
+                ("suspended", age)
+            }
+            _ => return None,
+        }
+    } else {
+        let status = t["status"].as_str().unwrap_or("");
+        if matches!(status, "working" | "scheduled") {
+            return None;
+        }
+        let last = t["status_at"]
+            .as_u64()
+            .filter(|&n| n > 0)
+            .or_else(|| t["settled_at"].as_u64().filter(|&n| n > 0))
+            .unwrap_or_else(|| number(t, "created_at"));
+        if last == 0 {
+            return None;
+        }
+        let age = now.saturating_sub(last);
+        if age < stale_after_secs {
+            return None;
+        }
+        ("idle", age)
+    };
+    Some(StaleWorktree {
+        profile: string(t, "profile"),
+        host: string(t, "host"),
+        project: string(t, "project"),
+        name: string(t, "name"),
+        branch: string(t, "branch"),
+        worktree,
+        reason: reason.into(),
+        age_secs,
+        dirty: t["dirty_count"].as_u64(),
+        merged: string(t, "branch_merged"),
+    })
 }
 
 /// Add the quotas of each llm-usage file `settings` names to `snap`, or a
@@ -911,6 +1198,9 @@ impl Snapshot {
             fetched: self.fetched,
             totals: self.totals(),
             quotas: self.quotas,
+            autonomy: self.autonomy,
+            stale_worktrees: self.stale_worktrees,
+            stale_after_secs: self.stale_after_secs,
             warnings: self.warnings,
         }
     }
@@ -1238,8 +1528,174 @@ mod tests {
             sessions: Some(vec![source]),
             quotas: Some(vec![]),
             rates: vec![],
+            stale_worktree_hours: None,
         };
         let snap = Collector::default().local(&settings, "test-host", 1_794_338_086);
         assert!(snap.samples.is_empty() && snap.warnings.is_empty());
+    }
+
+    #[test]
+    fn summarize_tasks_computes_nudges_and_clean_settle_rate() {
+        let now = 1_800_000_000_u64;
+        let tasks = vec![
+            // Clean merged child on agy
+            json!({
+                "host": "omarchy", "profile": "personal", "harness": "agy",
+                "model": "gemini-4-neon-high", "parent_window": "w-p",
+                "created_at": now - 3600, "ended_at": now - 1000, "ended_reason": "merged",
+            }),
+            // Nudged merged child on agy (2 nudges)
+            json!({
+                "host": "miller", "profile": "personal", "harness": "agy",
+                "model": "gemini-4-neon-high", "parent_url": "http://127.0.0.1/cb",
+                "created_at": now - 7200, "ended_at": now - 2000, "ended_reason": "merged",
+                "nudge_count": 2,
+            }),
+            // Discarded child on agy (0 nudges, not clean)
+            json!({
+                "host": "omarchy", "profile": "personal", "harness": "agy",
+                "model": "gemini-4-neon-high", "parent_window": "w-p",
+                "created_at": now - 5000, "ended_at": now - 4000, "ended_reason": "discarded",
+            }),
+            // Open working child on agy (not counted in settled yet, but its nudge counts)
+            json!({
+                "host": "omarchy", "profile": "personal", "harness": "agy",
+                "model": "gemini-4-neon-high", "parent_window": "w-p",
+                "created_at": now - 600, "ended_at": null, "status": "working",
+                "nudge_count": 1,
+            }),
+            // Standalone task with no nudges: excluded from child/nudged autonomy
+            json!({
+                "host": "omarchy", "profile": "personal", "harness": "agy",
+                "model": "gemini-4-neon-high",
+                "created_at": now - 3600, "ended_at": now - 1000, "ended_reason": "merged",
+            }),
+            // Standalone task that WAS nudged via message_task: included
+            json!({
+                "host": "drummer", "profile": "work", "harness": "claude", "model": "opus",
+                "created_at": now - 3600, "ended_at": now - 500, "ended_reason": "archived",
+                "nudge_count": 1,
+            }),
+            // Open settled child (done, 0 nudges): clean settle
+            json!({
+                "host": "drummer", "profile": "work", "harness": "claude", "model": "opus",
+                "parent_window": "w-p", "created_at": now - 3600, "ended_at": null,
+                "status": "done", "settled_at": now - 300,
+            }),
+            // Older than 7 days: excluded
+            json!({
+                "host": "omarchy", "profile": "personal", "harness": "agy",
+                "model": "gemini-4-neon-high", "parent_window": "w-p",
+                "created_at": now - PERIOD - 1000, "ended_at": now - PERIOD - 500,
+                "ended_reason": "merged",
+            }),
+            // Orphan: excluded from autonomy
+            json!({
+                "host": "omarchy", "profile": "personal", "orphan": true,
+                "created_at": now - 1000, "ended_at": now - 1000, "ended_reason": "orphaned",
+            }),
+        ];
+
+        let (autonomy, _) = summarize_tasks(&tasks, true, now, STALE_WORKTREE);
+        assert_eq!(autonomy.len(), 2);
+
+        let agy = autonomy.iter().find(|a| a.harness == "agy").unwrap();
+        assert_eq!(agy.tasks, 4);
+        assert_eq!(agy.settled, 3);
+        assert_eq!(agy.clean_settles, 1);
+        assert_eq!(agy.nudges, 3);
+        assert_eq!(agy.nudged_tasks, 2);
+        assert_eq!(agy.hosts, vec!["miller", "omarchy"]);
+
+        let claude = autonomy.iter().find(|a| a.harness == "claude").unwrap();
+        assert_eq!(claude.tasks, 2);
+        assert_eq!(claude.settled, 2);
+        assert_eq!(claude.clean_settles, 1);
+        assert_eq!(claude.nudges, 1);
+        assert_eq!(claude.nudged_tasks, 1);
+    }
+
+    #[test]
+    fn summarize_tasks_flags_abandoned_orphaned_suspended_and_idle_worktrees() {
+        let now = 1_800_000_000_u64;
+        let threshold = 48 * 3600;
+        let tasks = vec![
+            // Abandoned tab-closed worktree still on disk
+            json!({
+                "host": "drummer", "profile": "work", "project": "dataops",
+                "name": "old-branch", "branch": "feature/old-branch",
+                "repo": "/repo", "worktree": "/repo/.worktrees/old-branch",
+                "ended_at": now - 3600, "ended_reason": "tab closed",
+                "worktree_left": true, "dirty_count": 0, "branch_merged": "new",
+            }),
+            // Tab-closed on unreachable host (worktree_left absent while checked=true): skipped
+            json!({
+                "host": "m4-mbp", "profile": "personal", "project": "sys",
+                "name": "unverified", "branch": "feature/unverified",
+                "repo": "/repo", "worktree": "/repo/.worktrees/unverified",
+                "ended_at": now - 90_000, "ended_reason": "tab closed",
+            }),
+            // Orphaned worktree still on disk
+            json!({
+                "host": "omarchy", "profile": "personal", "project": "switchyard",
+                "name": "stray", "branch": "feature/stray",
+                "repo": "/repo", "worktree": "/repo/.worktrees/stray",
+                "orphan": true, "ended_at": now - 10_000, "ended_reason": "orphaned",
+                "worktree_left": true, "dirty_count": 2, "branch_merged": "unmerged",
+            }),
+            // Suspended worktree older than threshold: stale
+            json!({
+                "host": "omarchy", "profile": "personal", "project": "switchyard",
+                "name": "parked-old", "branch": "feature/parked-old",
+                "repo": "/repo", "worktree": "/repo/.worktrees/parked-old",
+                "ended_at": now - threshold - 100, "ended_reason": "suspended",
+                "worktree_left": true, "dirty_count": 1, "branch_merged": "unmerged",
+            }),
+            // Recently suspended worktree: NOT stale yet
+            json!({
+                "host": "omarchy", "profile": "personal", "project": "switchyard",
+                "name": "parked-fresh", "branch": "feature/parked-fresh",
+                "repo": "/repo", "worktree": "/repo/.worktrees/parked-fresh",
+                "ended_at": now - 3600, "ended_reason": "suspended",
+                "worktree_left": true,
+            }),
+            // Open idle worktree older than threshold: stale
+            json!({
+                "host": "miller", "profile": "work", "project": "calc",
+                "name": "forgotten", "branch": "feature/forgotten",
+                "repo": "/repo", "worktree": "/repo/.worktrees/forgotten",
+                "ended_at": null, "status": "idle", "status_at": now - threshold - 500,
+                "dirty_count": 0, "branch_merged": "merged",
+            }),
+            // Open working task older than threshold: NOT stale
+            json!({
+                "host": "miller", "profile": "work", "project": "calc",
+                "name": "active", "branch": "feature/active",
+                "repo": "/repo", "worktree": "/repo/.worktrees/active",
+                "ended_at": null, "status": "working", "status_at": now - threshold - 500,
+            }),
+            // In-place task (e.g. notes): NOT a worktree
+            json!({
+                "host": "omarchy", "profile": "personal", "project": "notes",
+                "name": "daily", "branch": "", "in_place": true,
+                "repo": "/notes", "worktree": "/notes",
+                "ended_at": now - 90_000, "ended_reason": "tab closed", "worktree_left": true,
+            }),
+        ];
+
+        let (_, stale) = summarize_tasks(&tasks, true, now, threshold);
+        assert_eq!(stale.len(), 4);
+        // Sorted oldest-first
+        assert_eq!(stale[0].name, "forgotten");
+        assert_eq!(stale[0].reason, "idle");
+        assert_eq!(stale[0].merged, "merged");
+        assert_eq!(stale[1].name, "parked-old");
+        assert_eq!(stale[1].reason, "suspended");
+        assert_eq!(stale[1].dirty, Some(1));
+        assert_eq!(stale[2].name, "stray");
+        assert_eq!(stale[2].reason, "orphaned");
+        assert_eq!(stale[2].dirty, Some(2));
+        assert_eq!(stale[3].name, "old-branch");
+        assert_eq!(stale[3].reason, "abandoned");
     }
 }

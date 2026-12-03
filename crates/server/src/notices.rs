@@ -308,6 +308,13 @@ pub fn start(shared: &Arc<Shared>, jobs: Vec<Job>) {
                 return;
             };
             let mut recorded_brief = false;
+            if matches!(job.state.as_str(), "idle" | "done") {
+                let stamp = rex::now();
+                if let Err(e) = tasks::record_settled(&job.task, stamp) {
+                    crate::log(&format!("settled: {who}: {e}"));
+                }
+                shared.update(|s| s.set_settled_at(&job.task, stamp));
+            }
             if let Some(ref b) = settled.brief
                 && !b.is_empty()
             {

@@ -78,8 +78,8 @@ use crate::prompts::{discard_prompt, fetch_prompt, parse_prompt_ref};
 use crate::rex::{host_bash, local_label, now, rex, rex_json, sh_quote};
 use crate::sessions::newest_session;
 use crate::tasks::{
-    MERGED_SH, copy_parent_fields, in_window, is_in_place, load_tasks, repoint_children,
-    save_record, update_tasks,
+    MERGED_SH, copy_parent_fields, copy_telemetry_fields, in_window, is_in_place, load_tasks,
+    repoint_children, save_record, update_tasks,
 };
 
 /// The tab's agent pane: the first pane of its tiled layer, which is where
@@ -274,6 +274,9 @@ fn migrate_resumed_record(
             new["links"] = old_task["links"].clone();
         }
         copy_parent_fields(old_task, new);
+        if old_task["harness"] == new["harness"] && old_task["model"] == new["model"] {
+            copy_telemetry_fields(old_task, new);
+        }
         if let Some(head) = resume_head {
             new["resume_head"] = head.into();
         }

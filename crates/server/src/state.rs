@@ -357,6 +357,18 @@ impl State {
         self.set_task_field(task, "checkpoint", checkpoint)
     }
 
+    /// Record an updated parent-to-child `nudge_count` on a task in memory so
+    /// usage snapshots reflect `message_task` corrections immediately.
+    pub fn set_nudge_count(&mut self, task: &Value, count: u64) -> bool {
+        self.set_task_field(task, "nudge_count", count.into())
+    }
+
+    /// Record when a task settled (`working -> idle | done`) in memory so
+    /// usage snapshots reflect clean settles immediately.
+    pub fn set_settled_at(&mut self, task: &Value, stamp: u64) -> bool {
+        self.set_task_field(task, "settled_at", stamp.into())
+    }
+
     fn set_task_field(&mut self, task: &Value, key: &str, value: Value) -> bool {
         let Some(list) = self.tasks.list.as_mut() else {
             return false;

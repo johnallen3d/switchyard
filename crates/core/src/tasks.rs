@@ -344,6 +344,53 @@ fn set_checkpoint_at(
     })
 }
 
+/// Increment `nudge_count` on `task`'s entry in the registry (matched by
+/// `same_task`), leaving every other record untouched. Returns the updated
+/// count (0 if `task` is not in the registry).
+///
+/// # Errors
+///
+/// Fails as `update_tasks` does.
+pub fn record_nudge(task: &serde_json::Value) -> Result<u64, String> {
+    record_nudge_at(&tasks_path(), task)
+}
+
+fn record_nudge_at(path: &Path, task: &serde_json::Value) -> Result<u64, String> {
+    update_at(path, |tasks| {
+        if let Some(entry) = tasks.iter_mut().find(|t| same_task(t, task)) {
+            let next = entry["nudge_count"].as_u64().unwrap_or(0).saturating_add(1);
+            entry["nudge_count"] = next.into();
+            return Ok(next);
+        }
+        Ok(0)
+    })
+}
+
+/// Record `settled_at` on `task`'s entry in the registry (matched by
+/// `same_task`), keeping the latest timestamp and leaving every other record
+/// untouched.
+///
+/// # Errors
+///
+/// Fails as `update_tasks` does.
+pub fn record_settled(task: &serde_json::Value, stamp: u64) -> Result<(), String> {
+    record_settled_at(&tasks_path(), task, stamp)
+}
+
+fn record_settled_at(path: &Path, task: &serde_json::Value, stamp: u64) -> Result<(), String> {
+    if stamp == 0 {
+        return Ok(());
+    }
+    update_at(path, |tasks| {
+        if let Some(entry) = tasks.iter_mut().find(|t| same_task(t, task))
+            && stamp > entry["settled_at"].as_u64().unwrap_or(0)
+        {
+            entry["settled_at"] = stamp.into();
+        }
+        Ok(())
+    })
+}
+
 /// Whether `task` was spawned in `window`. Matched on the window alone:
 /// Rex window IDs are unique across servers, but a host's label
 /// (`hostname -s`) can change under a task when macOS takes its name from
@@ -1423,6 +1470,16 @@ pub(crate) fn copy_parent_fields(old: &serde_json::Value, new: &mut serde_json::
     }
 }
 
+/// Copy recorded usage telemetry (`nudge_count`, `settled_at`) from `old` onto
+/// `new` when preserving the same harness/model across a resume or host move.
+pub(crate) fn copy_telemetry_fields(old: &serde_json::Value, new: &mut serde_json::Value) {
+    for key in ["nudge_count", "settled_at"] {
+        if let Some(n) = old[key].as_u64().filter(|&n| n > 0) {
+            new[key] = n.into();
+        }
+    }
+}
+
 /// Repoint tasks whose `parent_window` was `old_window` to the parent's new
 /// tab (`host`, `session`, `window`). Updates both open and ended children so
 /// an archived child resumed later still re-attaches to its parent.
@@ -1542,6 +1599,25 @@ fn carry_inbox_state(tasks: &mut [serde_json::Value], fresh: &HashMap<String, &s
         }
         carry_brief(obj, newer);
         carry_checkpoint(obj, newer);
+        carry_max_u64(obj, newer, "nudge_count");
+        carry_max_u64(obj, newer, "settled_at");
+    }
+}
+
+/// Keep the larger positive `u64` between `obj` and `newer` so concurrent
+/// reconciles never lose nudge increments or settle timestamps.
+fn carry_max_u64(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    newer: &serde_json::Value,
+    field: &str,
+) {
+    let cur = obj
+        .get(field)
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let next = newer[field].as_u64().unwrap_or(0);
+    if next > cur {
+        obj.insert(field.into(), next.into());
     }
 }
 
@@ -2441,6 +2517,44 @@ mod tests {
         let saved = load_at(&path).unwrap();
         assert_eq!(saved[0]["checkpoint"]["sent_at"], 300);
         assert_eq!(saved[0]["checkpoint_hook"], true);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn nudge_count_and_settled_at_survive_commit_checked_and_save_record() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "switchyard-nudge-reg-{}-{unique}",
+            std::process::id()
+        ));
+        let path = dir.join("spawn-tasks.json");
+        let open = serde_json::json!({
+            "host": "omarchy",
+            "window_id": "w-open",
+            "created_at": 100,
+            "ended_at": null,
+        });
+        save_at(&path, std::slice::from_ref(&open), false).unwrap();
+
+        assert_eq!(record_nudge_at(&path, &open).unwrap(), 1);
+        assert_eq!(record_nudge_at(&path, &open).unwrap(), 2);
+        record_settled_at(&path, &open, 250).unwrap();
+        record_settled_at(&path, &open, 200).unwrap(); // older timestamp ignored
+
+        let merged = commit_checked_at(&path, vec![open.clone()], 400).unwrap();
+        assert_eq!(merged[0]["nudge_count"], 2);
+        assert_eq!(merged[0]["settled_at"], 250);
+
+        let mut stale_open = open;
+        stale_open["ended_at"] = serde_json::json!(450);
+        stale_open["ended_reason"] = serde_json::json!("merged");
+        save_record_at(&path, &stale_open).unwrap();
+        let saved = load_at(&path).unwrap();
+        assert_eq!(saved[0]["nudge_count"], 2);
+        assert_eq!(saved[0]["settled_at"], 250);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -5,7 +5,9 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
-use switchyard_core::usage::{Quota, STALE, Snapshot, Summary, Total, Window};
+use switchyard_core::usage::{
+    Autonomy, Quota, STALE, STALE_WORKTREE, Snapshot, StaleWorktree, Summary, Total, Window,
+};
 use switchyard_ui::{Palette, draw};
 
 #[derive(Default)]
@@ -731,6 +733,611 @@ fn quota_grid(quotas: &[&Quota], p: &Palette, now: u64, width: usize) -> Vec<Lin
     lines
 }
 
+fn clean_rate(clean: usize, settled: usize) -> Option<u64> {
+    if settled == 0 {
+        return None;
+    }
+    let pct = (clean as u128 * 100 * 2 + settled as u128) / (settled as u128 * 2);
+    Some(u64::try_from(pct).unwrap_or(100).min(100))
+}
+
+fn clean_color(pct: u64, p: &Palette) -> Color {
+    if pct >= 85 {
+        p.foam
+    } else if pct >= 60 {
+        p.gold
+    } else {
+        p.love
+    }
+}
+
+fn nudge_rate(nudges: u64, tasks: usize) -> String {
+    if tasks == 0 {
+        return "—".into();
+    }
+    format!("{:.1}", crate::approx(nudges) / crate::approx(tasks as u64))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum AutonomyCol {
+    Model,
+    Harness,
+    Tasks,
+    Nudges,
+    PerTask,
+    Clean,
+    Share,
+}
+
+impl AutonomyCol {
+    fn header(self) -> &'static str {
+        match self {
+            AutonomyCol::Model => "MODEL",
+            AutonomyCol::Harness => "HARNESS",
+            AutonomyCol::Tasks => "TASKS",
+            AutonomyCol::Nudges => "NUDGES",
+            AutonomyCol::PerTask => "NUDGE/T",
+            AutonomyCol::Clean => "CLEAN",
+            AutonomyCol::Share => "",
+        }
+    }
+
+    fn left(self) -> bool {
+        matches!(
+            self,
+            AutonomyCol::Model | AutonomyCol::Harness | AutonomyCol::Share
+        )
+    }
+}
+
+fn autonomy_layout(
+    model: usize,
+    harness: usize,
+    width: usize,
+) -> Option<Vec<(AutonomyCol, usize)>> {
+    const GAP: usize = 2;
+    let total = |cols: &[(AutonomyCol, usize)]| {
+        cols.iter().map(|c| c.1).sum::<usize>() + GAP * cols.len().saturating_sub(1)
+    };
+    let mut cols = vec![
+        (AutonomyCol::Model, model),
+        (AutonomyCol::Tasks, 5),
+        (AutonomyCol::Nudges, 6),
+        (AutonomyCol::Clean, 6),
+    ];
+    let fixed = total(&cols) - model;
+    if fixed + 8 > width {
+        return None;
+    }
+    cols[0].1 = model.min(width - fixed);
+    let try_add =
+        |cols: &mut Vec<(AutonomyCol, usize)>, at: usize, add: &[(AutonomyCol, usize)]| {
+            let mut next = cols.clone();
+            for (i, c) in add.iter().enumerate() {
+                next.insert(at + i, *c);
+            }
+            if total(&next) <= width {
+                *cols = next;
+                true
+            } else {
+                false
+            }
+        };
+    try_add(&mut cols, 1, &[(AutonomyCol::Harness, harness)]);
+    let at = cols.iter().position(|c| c.0 == AutonomyCol::Clean).unwrap() + 1;
+    try_add(&mut cols, at, &[(AutonomyCol::Share, 10)]);
+    let at = cols
+        .iter()
+        .position(|c| c.0 == AutonomyCol::Nudges)
+        .unwrap()
+        + 1;
+    try_add(&mut cols, at, &[(AutonomyCol::PerTask, 7)]);
+    let spare = width.saturating_sub(total(&cols));
+    if let Some(c) = cols.iter_mut().find(|c| c.0 == AutonomyCol::Share) {
+        c.1 += spare.min(10);
+    }
+    Some(cols)
+}
+
+fn autonomy_summary(rows: &[&Autonomy], p: &Palette) -> [Line<'static>; 2] {
+    let tasks: usize = rows.iter().map(|a| a.tasks).sum();
+    let settled: usize = rows.iter().map(|a| a.settled).sum();
+    let clean: usize = rows.iter().map(|a| a.clean_settles).sum();
+    let nudges: u64 = rows.iter().map(|a| a.nudges).sum();
+    let mut summary = vec![
+        bold(tasks.to_string(), p.text),
+        span(
+            if tasks == 1 {
+                " task · "
+            } else {
+                " tasks · "
+            },
+            p.subtle,
+        ),
+    ];
+    if let Some(pct) = clean_rate(clean, settled) {
+        summary.push(bold(format!("{pct}% clean settle"), clean_color(pct, p)));
+        summary.push(span(format!(" ({clean}/{settled}) · "), p.subtle));
+    } else {
+        summary.push(span("clean settle pending · ", p.subtle));
+    }
+    summary.push(bold(
+        nudges.to_string(),
+        if nudges > 0 { p.gold } else { p.text },
+    ));
+    summary.push(span(
+        format!(
+            " {} ({}/task)",
+            if nudges == 1 { "nudge" } else { "nudges" },
+            nudge_rate(nudges, tasks)
+        ),
+        p.subtle,
+    ));
+    [
+        Line::from(summary),
+        Line::from(span(
+            "message_task corrections (excl. /wrap) · clean = settled or merged/archived with 0 nudges",
+            p.subtle,
+        )),
+    ]
+}
+
+fn autonomy_header(cols: &[(AutonomyCol, usize)], p: &Palette) -> Line<'static> {
+    let mut header = Vec::new();
+    for (i, &(col, w)) in cols.iter().enumerate() {
+        if i > 0 {
+            header.push(Span::raw("  "));
+        }
+        let h = col.header();
+        header.push(span(
+            if col.left() { fit(h, w) } else { right(h, w) },
+            p.subtle,
+        ));
+    }
+    Line::from(header)
+}
+
+fn autonomy_row(a: &Autonomy, cols: &[(AutonomyCol, usize)], p: &Palette) -> Line<'static> {
+    let mut row = Vec::new();
+    let pct = clean_rate(a.clean_settles, a.settled);
+    for (i, &(col, w)) in cols.iter().enumerate() {
+        if i > 0 {
+            row.push(Span::raw("  "));
+        }
+        match col {
+            AutonomyCol::Model => {
+                if a.model.is_empty() {
+                    row.push(span(fit("(default)", w), p.subtle));
+                } else {
+                    row.push(bold(fit(&a.model, w), p.text));
+                }
+            }
+            AutonomyCol::Harness => row.push(span(fit(&a.harness, w), p.subtle)),
+            AutonomyCol::Tasks => row.push(span(right(&a.tasks.to_string(), w), p.text)),
+            AutonomyCol::Nudges => {
+                let color = if a.nudges > 0 { p.gold } else { p.subtle };
+                row.push(span(right(&a.nudges.to_string(), w), color));
+            }
+            AutonomyCol::PerTask => {
+                row.push(span(right(&nudge_rate(a.nudges, a.tasks), w), p.subtle));
+            }
+            AutonomyCol::Clean => match pct {
+                Some(pct) => row.push(bold(right(&format!("{pct}%"), w), clean_color(pct, p))),
+                None => row.push(span(right("—", w), p.subtle)),
+            },
+            AutonomyCol::Share => match pct {
+                Some(pct) => {
+                    let n = share_cells(a.clean_settles as u64, a.settled as u64, w);
+                    row.push(span("━".repeat(n), clean_color(pct, p)));
+                    row.push(span("─".repeat(w - n), p.hl_high));
+                }
+                None => row.push(span("·".repeat(w), p.subtle)),
+            },
+        }
+    }
+    Line::from(row)
+}
+
+/// Parent-to-child nudge counts and clean-settle rates per `(harness, model)`,
+/// grouped by profile so hands-off models stand out immediately.
+fn autonomy_section(
+    rows: &[&Autonomy],
+    p: &Palette,
+    width: usize,
+    unfiltered: bool,
+) -> Vec<Line<'static>> {
+    let mut lines = vec![
+        Line::default(),
+        Line::from(vec![
+            bold("TASK AUTONOMY", p.iris),
+            span("  rolling 7 days · child & nudged tasks", p.subtle),
+        ]),
+    ];
+    if rows.is_empty() {
+        lines.push(Line::from(span(
+            if unfiltered {
+                "No child or nudged tasks in the last 7 days"
+            } else {
+                "No matching task autonomy · clear the search or change profile"
+            },
+            p.subtle,
+        )));
+        return lines;
+    }
+    lines.extend(autonomy_summary(rows, p));
+    lines.push(Line::default());
+
+    let model_w = rows
+        .iter()
+        .map(|a| {
+            let label = if a.model.is_empty() {
+                "(default)"
+            } else {
+                a.model.as_str()
+            };
+            draw::str_width(label)
+        })
+        .max()
+        .unwrap_or(0)
+        .clamp(9, 28);
+    let harness_w = rows
+        .iter()
+        .map(|a| draw::str_width(&a.harness))
+        .max()
+        .unwrap_or(0)
+        .clamp(7, 12);
+    let cols = autonomy_layout(model_w, harness_w, width);
+
+    for (name, mut group) in by_profile(rows, |a| &a.profile) {
+        group.sort_by(|a, b| {
+            b.tasks
+                .cmp(&a.tasks)
+                .then(b.nudges.cmp(&a.nudges))
+                .then(a.harness.cmp(&b.harness))
+                .then(a.model.cmp(&b.model))
+        });
+        let sub_tasks: usize = group.iter().map(|a| a.tasks).sum();
+        let sub_settled: usize = group.iter().map(|a| a.settled).sum();
+        let sub_clean: usize = group.iter().map(|a| a.clean_settles).sum();
+        let sub_nudges: u64 = group.iter().map(|a| a.nudges).sum();
+        let clean_part = clean_rate(sub_clean, sub_settled)
+            .map_or_else(String::new, |pct| format!(" · {pct}% clean"));
+        lines.push(profile_rule(
+            &name,
+            &format!(
+                "{sub_tasks} {} · {sub_nudges} {}{clean_part}",
+                if sub_tasks == 1 { "task" } else { "tasks" },
+                if sub_nudges == 1 { "nudge" } else { "nudges" },
+            ),
+            p,
+            width,
+        ));
+        let Some(cols) = &cols else {
+            for a in group {
+                let model = if a.model.is_empty() {
+                    "(default)"
+                } else {
+                    a.model.as_str()
+                };
+                lines.push(Line::from(vec![
+                    bold(model, p.text),
+                    span(format!(" · {}", a.harness), p.subtle),
+                ]));
+                let pct_span = match clean_rate(a.clean_settles, a.settled) {
+                    Some(pct) => bold(format!("{pct}% clean"), clean_color(pct, p)),
+                    None => span("— clean", p.subtle),
+                };
+                lines.push(Line::from(vec![
+                    span(
+                        format!("{} tasks · {} nudges · ", a.tasks, a.nudges),
+                        p.subtle,
+                    ),
+                    pct_span,
+                ]));
+            }
+            lines.push(Line::default());
+            continue;
+        };
+        lines.push(autonomy_header(cols, p));
+        for a in group {
+            lines.push(autonomy_row(a, cols, p));
+        }
+        lines.push(Line::default());
+    }
+    lines.pop();
+    lines
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum StaleCol {
+    Project,
+    Branch,
+    Host,
+    State,
+    Age,
+    Git,
+}
+
+impl StaleCol {
+    fn header(self) -> &'static str {
+        match self {
+            StaleCol::Project => "PROJECT",
+            StaleCol::Branch => "BRANCH",
+            StaleCol::Host => "HOST",
+            StaleCol::State => "STATE",
+            StaleCol::Age => "AGE",
+            StaleCol::Git => "GIT",
+        }
+    }
+
+    fn left(self) -> bool {
+        !matches!(self, StaleCol::Age)
+    }
+}
+
+fn stale_layout(
+    project: usize,
+    branch: usize,
+    host: usize,
+    git: usize,
+    width: usize,
+) -> Option<Vec<(StaleCol, usize)>> {
+    const GAP: usize = 2;
+    let total = |cols: &[(StaleCol, usize)]| {
+        cols.iter().map(|c| c.1).sum::<usize>() + GAP * cols.len().saturating_sub(1)
+    };
+    let mut cols = vec![
+        (StaleCol::Branch, branch),
+        (StaleCol::State, 9),
+        (StaleCol::Age, 7),
+    ];
+    let fixed = total(&cols) - branch;
+    if fixed + 10 > width {
+        return None;
+    }
+    cols[0].1 = branch.min(width - fixed);
+    let try_add = |cols: &mut Vec<(StaleCol, usize)>, at: usize, add: &[(StaleCol, usize)]| {
+        let mut next = cols.clone();
+        for (i, c) in add.iter().enumerate() {
+            next.insert(at + i, *c);
+        }
+        if total(&next) <= width {
+            *cols = next;
+            true
+        } else {
+            false
+        }
+    };
+    try_add(&mut cols, 0, &[(StaleCol::Project, project)]);
+    let at = cols.iter().position(|c| c.0 == StaleCol::State).unwrap();
+    try_add(&mut cols, at, &[(StaleCol::Host, host)]);
+    let at = cols.len();
+    try_add(&mut cols, at, &[(StaleCol::Git, git)]);
+    // Give spare room to Branch so long branch names aren't truncated.
+    let spare = width.saturating_sub(total(&cols));
+    if let Some(c) = cols.iter_mut().find(|c| c.0 == StaleCol::Branch) {
+        c.1 = (c.1 + spare).min(branch.max(c.1));
+    }
+    Some(cols)
+}
+
+fn stale_state_color(reason: &str, p: &Palette) -> Color {
+    match reason {
+        "orphaned" | "abandoned" => p.love,
+        _ => p.gold,
+    }
+}
+
+fn stale_git_text(w: &StaleWorktree) -> String {
+    let mut parts = Vec::new();
+    if !w.merged.is_empty() {
+        parts.push(w.merged.clone());
+    }
+    if let Some(d) = w.dirty {
+        parts.push(if d == 0 {
+            "clean".into()
+        } else {
+            format!("{d} dirty")
+        });
+    }
+    if parts.is_empty() {
+        "—".into()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+fn stale_git_color(w: &StaleWorktree, p: &Palette) -> Color {
+    if w.dirty.is_some_and(|d| d > 0) || w.merged == "unmerged" {
+        p.gold
+    } else if w.merged == "merged" {
+        p.foam
+    } else {
+        p.subtle
+    }
+}
+
+fn stale_branch_label(w: &StaleWorktree) -> &str {
+    if w.branch.is_empty() {
+        &w.name
+    } else {
+        &w.branch
+    }
+}
+
+fn stale_header(cols: &[(StaleCol, usize)], p: &Palette) -> Line<'static> {
+    let mut header = Vec::new();
+    for (i, &(col, w)) in cols.iter().enumerate() {
+        if i > 0 {
+            header.push(Span::raw("  "));
+        }
+        let h = col.header();
+        header.push(span(
+            if col.left() { fit(h, w) } else { right(h, w) },
+            p.subtle,
+        ));
+    }
+    Line::from(header)
+}
+
+fn stale_row(w: &StaleWorktree, cols: &[(StaleCol, usize)], p: &Palette) -> Line<'static> {
+    let mut row = Vec::new();
+    for (i, &(col, cw)) in cols.iter().enumerate() {
+        if i > 0 {
+            row.push(Span::raw("  "));
+        }
+        match col {
+            StaleCol::Project => row.push(bold(fit(&w.project, cw), p.text)),
+            StaleCol::Branch => row.push(span(fit(stale_branch_label(w), cw), p.text)),
+            StaleCol::Host => row.push(span(fit(&w.host, cw), p.subtle)),
+            StaleCol::State => {
+                row.push(bold(fit(&w.reason, cw), stale_state_color(&w.reason, p)));
+            }
+            StaleCol::Age => {
+                let color = if w.age_secs >= 7 * 86400 {
+                    p.gold
+                } else {
+                    p.text
+                };
+                row.push(span(right(&duration(w.age_secs), cw), color));
+            }
+            StaleCol::Git => {
+                row.push(span(fit(&stale_git_text(w), cw), stale_git_color(w, p)));
+            }
+        }
+    }
+    Line::from(row)
+}
+
+fn stale_compact_rows(group: &[&StaleWorktree], p: &Palette) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for w in group {
+        lines.push(Line::from(vec![
+            bold(&w.project, p.text),
+            span(format!("/{}", stale_branch_label(w)), p.text),
+        ]));
+        lines.push(Line::from(vec![
+            bold(&w.reason, stale_state_color(&w.reason, p)),
+            span(
+                format!(
+                    " · {} · {} · {}",
+                    duration(w.age_secs),
+                    w.host,
+                    stale_git_text(w)
+                ),
+                p.subtle,
+            ),
+        ]));
+    }
+    lines
+}
+
+fn stale_heading(count: usize, threshold_secs: u64, p: &Palette) -> Line<'static> {
+    let hrs = (if threshold_secs == 0 {
+        STALE_WORKTREE
+    } else {
+        threshold_secs
+    }) / 3600;
+    let count_span = if count == 0 {
+        span("  0 branches", p.subtle)
+    } else {
+        bold(
+            format!(
+                "  {count} {}",
+                if count == 1 { "branch" } else { "branches" }
+            ),
+            p.gold,
+        )
+    };
+    Line::from(vec![
+        bold("STALE WORKTREES", p.iris),
+        count_span,
+        span(
+            format!(" · abandoned, orphaned, or idle/suspended ≥{hrs}h"),
+            p.subtle,
+        ),
+    ])
+}
+
+/// Stale or abandoned worktrees across hosts, oldest first, grouped by profile.
+fn stale_worktrees_section(
+    rows: &[&StaleWorktree],
+    threshold_secs: u64,
+    p: &Palette,
+    width: usize,
+    unfiltered: bool,
+) -> Vec<Line<'static>> {
+    let mut lines = vec![
+        Line::default(),
+        stale_heading(rows.len(), threshold_secs, p),
+    ];
+    if rows.is_empty() {
+        lines.push(Line::from(span(
+            if unfiltered {
+                "No stale or abandoned worktrees"
+            } else {
+                "No matching stale worktrees · clear the search or change profile"
+            },
+            if unfiltered { p.foam } else { p.subtle },
+        )));
+        return lines;
+    }
+    lines.push(Line::default());
+
+    let project_w = rows
+        .iter()
+        .map(|w| draw::str_width(&w.project))
+        .max()
+        .unwrap_or(0)
+        .clamp(7, 18);
+    let branch_w = rows
+        .iter()
+        .map(|w| draw::str_width(stale_branch_label(w)))
+        .max()
+        .unwrap_or(0)
+        .clamp(10, 34);
+    let host_w = rows
+        .iter()
+        .map(|w| draw::str_width(&w.host))
+        .max()
+        .unwrap_or(0)
+        .clamp(4, 12);
+    let git_w = rows
+        .iter()
+        .map(|w| draw::str_width(&stale_git_text(w)))
+        .max()
+        .unwrap_or(0)
+        .clamp(5, 22);
+    let cols = stale_layout(project_w, branch_w, host_w, git_w, width);
+
+    for (name, mut group) in by_profile(rows, |w| &w.profile) {
+        group.sort_by(|a, b| {
+            b.age_secs
+                .cmp(&a.age_secs)
+                .then(a.host.cmp(&b.host))
+                .then(a.project.cmp(&b.project))
+                .then(a.branch.cmp(&b.branch))
+        });
+        lines.push(profile_rule(
+            &name,
+            &format!("{} stale", group.len()),
+            p,
+            width,
+        ));
+        if let Some(cols) = &cols {
+            lines.push(stale_header(cols, p));
+            for w in group {
+                lines.push(stale_row(w, cols, p));
+            }
+        } else {
+            lines.extend(stale_compact_rows(&group, p));
+        }
+        lines.push(Line::default());
+    }
+    lines.pop();
+    lines
+}
+
 /// What the usage covers, and the collectors' warnings about what it
 /// missed.
 fn coverage(warnings: &[String], p: &Palette) -> Vec<Line<'static>> {
@@ -797,6 +1404,125 @@ fn subscriptions_header(
     ]
 }
 
+fn subscriptions_section(
+    quotas: &[&Quota],
+    p: &Palette,
+    now: u64,
+    fetched: u64,
+    width: usize,
+    unfiltered: bool,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    lines.extend(subscriptions_header(quotas, p, now, fetched));
+    lines.push(Line::default());
+    lines.extend(quota_grid(quotas, p, now, width));
+    if quotas.is_empty() {
+        lines.push(Line::from(span(
+            if unfiltered {
+                "No quota data · configure usage.quotas for each account"
+            } else {
+                "No matching quota data · clear the search or change profile"
+            },
+            p.subtle,
+        )));
+        lines.push(Line::default());
+    }
+    if quotas.iter().any(|q| {
+        q.windows
+            .iter()
+            .any(|w| w.reset.is_some_and(|at| at <= now))
+    }) {
+        lines.push(Line::from(span(
+            "↻ Reset due · awaiting collector refresh",
+            p.gold,
+        )));
+        lines.push(Line::default());
+    }
+    lines
+}
+
+fn filter_quotas<'a>(snap: &'a Summary, query: &str, profile: Option<&str>) -> Vec<&'a Quota> {
+    snap.quotas
+        .iter()
+        .filter(|q| {
+            matches(
+                query,
+                profile,
+                &q.profile,
+                &format!(
+                    "{} {} {} {}",
+                    q.account,
+                    q.provider,
+                    q.plan,
+                    q.hosts.join(" ")
+                ),
+            )
+        })
+        .collect()
+}
+
+fn filter_totals<'a>(snap: &'a Summary, query: &str, profile: Option<&str>) -> Vec<&'a Total> {
+    snap.totals
+        .iter()
+        .filter(|t| {
+            matches(
+                query,
+                profile,
+                &t.profile,
+                &format!(
+                    "{} {} {} {} {}",
+                    t.account,
+                    t.harness,
+                    t.provider,
+                    t.model,
+                    t.hosts.join(" ")
+                ),
+            )
+        })
+        .collect()
+}
+
+fn filter_autonomy<'a>(snap: &'a Summary, query: &str, profile: Option<&str>) -> Vec<&'a Autonomy> {
+    snap.autonomy
+        .iter()
+        .filter(|a| {
+            matches(
+                query,
+                profile,
+                &a.profile,
+                &format!(
+                    "{} {} {} {}",
+                    a.profile,
+                    a.harness,
+                    a.model,
+                    a.hosts.join(" ")
+                ),
+            )
+        })
+        .collect()
+}
+
+fn filter_stale<'a>(
+    snap: &'a Summary,
+    query: &str,
+    profile: Option<&str>,
+) -> Vec<&'a StaleWorktree> {
+    snap.stale_worktrees
+        .iter()
+        .filter(|w| {
+            matches(
+                query,
+                profile,
+                &w.profile,
+                &format!(
+                    "{} {} {} {} {} {} {}",
+                    w.profile, w.host, w.project, w.name, w.branch, w.reason, w.merged
+                ),
+            )
+        })
+        .collect()
+}
+
 impl Usage {
     /// Collectors send a summary; a raw snapshot from an older binary is
     /// still aggregated here rather than rejected.
@@ -823,84 +1549,41 @@ impl Usage {
         width: usize,
     ) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
-        let secondary = |s: String| Line::from(span(s, p.subtle));
         if let Some(e) = &self.error {
             lines.push(Line::from(bold(format!("! {e}"), p.gold)));
         }
         let Some(snap) = &self.snapshot else {
             lines.push(Line::from(bold("Loading usage…", p.text)));
-            lines.push(secondary(
-                "Reading subscription caches and session counters".into(),
-            ));
+            lines.push(Line::from(span(
+                "Reading subscription caches and session counters",
+                p.subtle,
+            )));
             return lines
                 .into_iter()
                 .flat_map(|line| wrap(line, width))
                 .collect();
         };
-        let quotas: Vec<_> = snap
-            .quotas
-            .iter()
-            .filter(|q| {
-                matches(
-                    query,
-                    profile,
-                    &q.profile,
-                    &format!(
-                        "{} {} {} {}",
-                        q.account,
-                        q.provider,
-                        q.plan,
-                        q.hosts.join(" ")
-                    ),
-                )
-            })
-            .collect();
-        let totals: Vec<_> = snap
-            .totals
-            .iter()
-            .filter(|t| {
-                matches(
-                    query,
-                    profile,
-                    &t.profile,
-                    &format!(
-                        "{} {} {} {} {}",
-                        t.account,
-                        t.harness,
-                        t.provider,
-                        t.model,
-                        t.hosts.join(" ")
-                    ),
-                )
-            })
-            .collect();
-        lines.extend(subscriptions_header(&quotas, p, now, snap.fetched));
-        lines.push(Line::default());
-        lines.extend(quota_grid(&quotas, p, now, width));
-        if quotas.is_empty() {
-            lines.push(secondary(if query.is_empty() && profile.is_none() {
-                "No quota data · configure usage.quotas for each account".into()
-            } else {
-                "No matching quota data · clear the search or change profile".into()
-            }));
-            lines.push(Line::default());
-        }
-        if quotas.iter().any(|q| {
-            q.windows
-                .iter()
-                .any(|w| w.reset.is_some_and(|at| at <= now))
-        }) {
-            lines.push(Line::from(span(
-                "↻ Reset due · awaiting collector refresh",
-                p.gold,
-            )));
-            lines.push(Line::default());
-        }
-        lines.extend(session(
-            &totals,
+        let quotas = filter_quotas(snap, query, profile);
+        let totals = filter_totals(snap, query, profile);
+        let autonomy = filter_autonomy(snap, query, profile);
+        let stale_worktrees = filter_stale(snap, query, profile);
+        let unfiltered = query.is_empty() && profile.is_none();
+        lines.extend(subscriptions_section(
+            &quotas,
+            p,
+            now,
+            snap.fetched,
+            width,
+            unfiltered,
+        ));
+        lines.extend(session(&totals, p, width, unfiltered));
+        lines.extend(autonomy_section(&autonomy, p, width, unfiltered));
+        lines.extend(stale_worktrees_section(
+            &stale_worktrees,
+            snap.stale_after_secs,
             p,
             width,
-            query.is_empty() && profile.is_none(),
+            unfiltered,
         ));
         if !snap.warnings.is_empty() {
             lines.extend(coverage(&snap.warnings, p));
@@ -1152,5 +1835,104 @@ mod tests {
                 .iter()
                 .any(|s| s.content.contains("100%") && s.style.fg == Some(p.love))
         }));
+    }
+
+    #[test]
+    fn autonomy_and_stale_worktrees_render_filter_and_wrap() {
+        let p = Palette::load();
+        let usage = Usage {
+            snapshot: Some(Summary {
+                fetched: 1000,
+                stale_after_secs: 48 * 3600,
+                autonomy: vec![
+                    Autonomy {
+                        profile: "personal".into(),
+                        harness: "agy".into(),
+                        model: "gemini-4-neon-high".into(),
+                        tasks: 10,
+                        settled: 10,
+                        clean_settles: 9,
+                        nudges: 1,
+                        nudged_tasks: 1,
+                        hosts: vec!["omarchy".into()],
+                    },
+                    Autonomy {
+                        profile: "work".into(),
+                        harness: "claude".into(),
+                        model: String::new(),
+                        tasks: 4,
+                        settled: 4,
+                        clean_settles: 2,
+                        nudges: 5,
+                        nudged_tasks: 2,
+                        hosts: vec!["drummer".into()],
+                    },
+                ],
+                stale_worktrees: vec![
+                    StaleWorktree {
+                        profile: "work".into(),
+                        host: "drummer".into(),
+                        project: "dataops".into(),
+                        name: "old-branch".into(),
+                        branch: "feature/old-branch".into(),
+                        worktree: "/repo/.worktrees/old-branch".into(),
+                        reason: "abandoned".into(),
+                        age_secs: 20 * 86400,
+                        dirty: Some(0),
+                        merged: "new".into(),
+                    },
+                    StaleWorktree {
+                        profile: "personal".into(),
+                        host: "omarchy".into(),
+                        project: "switchyard".into(),
+                        name: "stray".into(),
+                        branch: String::new(),
+                        worktree: "/repo/.worktrees/stray".into(),
+                        reason: "orphaned".into(),
+                        age_secs: 3 * 86400,
+                        dirty: Some(2),
+                        merged: "unmerged".into(),
+                    },
+                ],
+                ..Summary::default()
+            }),
+            ..Usage::default()
+        };
+
+        let all = text(&usage, None, 110);
+        assert!(all.contains("TASK AUTONOMY"), "{all}");
+        assert!(all.contains("gemini-4-neon-high"), "{all}");
+        assert!(all.contains("90%"), "{all}");
+        assert!(all.contains("(default)"), "{all}");
+        assert!(all.contains("50%"), "{all}");
+        assert!(all.contains("STALE WORKTREES"), "{all}");
+        assert!(all.contains("2 branches"), "{all}");
+        assert!(all.contains("feature/old-branch"), "{all}");
+        assert!(all.contains("abandoned"), "{all}");
+        assert!(all.contains("stray"), "{all}");
+        assert!(all.contains("2 dirty"), "{all}");
+
+        // Profile filtering scopes both new sections.
+        let personal = text(&usage, Some("personal"), 110);
+        assert!(personal.contains("gemini-4-neon-high"), "{personal}");
+        assert!(!personal.contains("dataops"), "{personal}");
+        assert!(personal.contains("stray"), "{personal}");
+
+        // Search filtering matches branch, host, and reason.
+        let filtered: String = usage
+            .lines(&p, 1000, "drummer", None, 110)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(filtered.contains("feature/old-branch"), "{filtered}");
+        assert!(!filtered.contains("gemini-4-neon-high"), "{filtered}");
+        assert!(!filtered.contains("stray"), "{filtered}");
+
+        // Responsive wrapping never overflows any width, including narrow fallback.
+        for width in [1, 20, 32, 50, 80, 110] {
+            let lines = usage.lines(&p, 1000, "", None, width);
+            assert!(lines.iter().all(|l| l.width() <= width), "width {width}");
+        }
     }
 }
