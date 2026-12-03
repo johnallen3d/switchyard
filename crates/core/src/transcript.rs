@@ -35,7 +35,7 @@
 //! `suggestion` when an idle Claude agent's screen shows the prompt it
 //! suggests next (see `suggestion`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -1118,7 +1118,7 @@ pub fn is_verification_command(command: &str) -> bool {
 pub fn clean_check_command(command: &str) -> String {
     let extracted = extract_verification_checks(command);
     if !extracted.is_empty() {
-        return join_checks(&extracted);
+        return join_checks(extracted.iter().map(|c| c.command.as_str()));
     }
     clip(
         &collapse_ws(strip_trailing_redirections_and_pipes(command)),
@@ -1126,17 +1126,14 @@ pub fn clean_check_command(command: &str) -> String {
     )
 }
 
-fn join_checks(items: &[ExtractedCheck]) -> String {
-    let joined = items
-        .iter()
-        .map(|c| c.command.as_str())
-        .collect::<Vec<_>>()
-        .join(" && ");
+fn join_checks<'a>(commands: impl IntoIterator<Item = &'a str>) -> String {
+    let joined = commands.into_iter().collect::<Vec<_>>().join(" && ");
     clip(&joined, 120)
 }
 
 /// Unwrap shell wrappers, expand passing compound commands, supersede earlier
-/// runs covered by a later equal-or-broader pass, and deduplicate checks.
+/// runs covered by a later equal-or-broader pass (pruning covered sub-checks
+/// from surviving failed compound commands), and deduplicate checks.
 #[must_use]
 pub fn normalize_checks(runs: Vec<CheckRun>) -> Vec<CheckRun> {
     let mut entries: Vec<CheckEntry> = Vec::new();
@@ -1155,16 +1152,17 @@ pub fn normalize_checks(runs: Vec<CheckRun>) -> Vec<CheckRun> {
             );
         } else if run.passed == Some(true) {
             for item in extracted {
+                let cmd = clip(&item.command, 120);
                 push_check_entry(
                     &mut entries,
-                    clip(&item.command, 120),
+                    cmd,
                     item.checked.then_some(true),
-                    vec![(item.spec, false)],
+                    vec![(item.command, item.spec)],
                 );
             }
         } else {
-            let cmd = join_checks(&extracted);
-            let specs = extracted.into_iter().map(|c| (c.spec, false)).collect();
+            let cmd = join_checks(extracted.iter().map(|c| c.command.as_str()));
+            let specs = extracted.into_iter().map(|c| (c.command, c.spec)).collect();
             push_check_entry(&mut entries, cmd, run.passed, specs);
         }
     }
@@ -1183,26 +1181,47 @@ pub fn normalize_checks(runs: Vec<CheckRun>) -> Vec<CheckRun> {
 struct CheckEntry {
     command: String,
     passed: Option<bool>,
-    specs: Vec<(CheckSpec, bool)>,
+    specs: Vec<(String, CheckSpec)>,
 }
 
 fn push_check_entry(
     out: &mut Vec<CheckEntry>,
     command: String,
     passed: Option<bool>,
-    specs: Vec<(CheckSpec, bool)>,
+    specs: Vec<(String, CheckSpec)>,
 ) {
     if passed == Some(true) {
-        for (next_spec, _) in &specs {
-            for prev in out.iter_mut() {
-                for (spec, covered) in &mut prev.specs {
-                    if next_spec.covers(spec) {
-                        *covered = true;
-                    }
+        let mut pruned = false;
+        out.retain_mut(|prev| {
+            if prev.specs.is_empty() {
+                return true;
+            }
+            let before = prev.specs.len();
+            prev.specs
+                .retain(|(_, spec)| !specs.iter().any(|(_, next)| next.covers(spec)));
+            if prev.specs.is_empty() {
+                return false;
+            }
+            if prev.specs.len() != before {
+                prev.command = join_checks(prev.specs.iter().map(|(c, _)| c.as_str()));
+                pruned = true;
+            }
+            true
+        });
+        if pruned {
+            // Keep only the latest entry if pruning makes an earlier entry collide.
+            let mut i = 0;
+            while i < out.len() {
+                if out[i + 1..]
+                    .iter()
+                    .any(|later| later.command == out[i].command)
+                {
+                    out.remove(i);
+                } else {
+                    i += 1;
                 }
             }
         }
-        out.retain(|prev| prev.specs.is_empty() || !prev.specs.iter().all(|(_, c)| *c));
     }
     if let Some(pos) = out.iter().position(|r| r.command == command) {
         out.remove(pos);
@@ -1807,14 +1826,17 @@ fn claude_checks(log: &str) -> Vec<CheckRun> {
                     }
                     let id = part["tool_use_id"].as_str().unwrap_or("");
                     if !id.is_empty()
-                        && let Some((_, run)) = runs.iter_mut().rev().find(|(rid, _)| rid == id)
+                        && let Some(pos) = runs.iter().rposition(|(rid, _)| rid == id)
                     {
+                        let text = tool_result_text(&part["content"]);
                         if part["is_error"] == true {
-                            run.passed = Some(false);
-                        } else if !tool_result_text(&part["content"])
-                            .contains("running in background")
-                        {
-                            run.passed = Some(true);
+                            if is_setup_failure(&text) {
+                                runs.remove(pos);
+                            } else {
+                                runs[pos].1.passed = Some(false);
+                            }
+                        } else if !text.contains("running in background") {
+                            runs[pos].1.passed = Some(true);
                         }
                     }
                 }
@@ -1860,9 +1882,17 @@ fn pi_checks(log: &str) -> Vec<CheckRun> {
             Some("toolResult") => {
                 let id = m["toolCallId"].as_str().unwrap_or("");
                 if !id.is_empty()
-                    && let Some((_, run)) = runs.iter_mut().rev().find(|(rid, _)| rid == id)
+                    && let Some(pos) = runs.iter().rposition(|(rid, _)| rid == id)
                 {
-                    run.passed = Some(m["isError"] != true);
+                    if m["isError"] == true {
+                        if is_setup_failure(&tool_result_text(&m["content"])) {
+                            runs.remove(pos);
+                        } else {
+                            runs[pos].1.passed = Some(false);
+                        }
+                    } else {
+                        runs[pos].1.passed = Some(true);
+                    }
                 }
             }
             _ => {}
@@ -1873,6 +1903,7 @@ fn pi_checks(log: &str) -> Vec<CheckRun> {
 
 fn agy_checks(log: &str) -> Vec<CheckRun> {
     let mut runs: Vec<CheckRun> = Vec::new();
+    let mut ignored: HashSet<usize> = HashSet::new();
     let mut pending: VecDeque<(String, Option<usize>)> = VecDeque::new();
     let mut bg_tasks: HashMap<String, usize> = HashMap::new();
     for line in log.lines() {
@@ -1909,7 +1940,8 @@ fn agy_checks(log: &str) -> Vec<CheckRun> {
                             pending.remove(pos).and_then(|(_, idx)| idx)
                         } else {
                             (0..runs.len()).rev().find(|&i| {
-                                runs[i].passed.is_none()
+                                !ignored.contains(&i)
+                                    && runs[i].passed.is_none()
                                     && !bg_tasks.values().any(|&v| v == i)
                                     && runs[i].command.trim() == desc
                             })
@@ -1929,23 +1961,38 @@ fn agy_checks(log: &str) -> Vec<CheckRun> {
                         runs[idx].passed = Some(passed);
                     }
                 }
+                AgyOutcome::Ignored => {
+                    if let Some((_, Some(idx))) = pending.pop_front() {
+                        ignored.insert(idx);
+                    }
+                }
             },
             Some("SYSTEM_MESSAGE") => {
-                for (task_id, passed) in
+                for (task_id, outcome) in
                     agy_system_task_outcomes(v["content"].as_str().unwrap_or(""))
                 {
                     if let Some(&idx) = bg_tasks.get(&task_id) {
-                        runs[idx].passed = Some(passed);
+                        match outcome {
+                            AgyOutcome::Done(passed) => runs[idx].passed = Some(passed),
+                            AgyOutcome::Ignored => {
+                                ignored.insert(idx);
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
             _ => {}
         }
     }
-    runs
+    runs.into_iter()
+        .enumerate()
+        .filter(|(i, _)| !ignored.contains(i))
+        .map(|(_, r)| r)
+        .collect()
 }
 
-fn agy_system_task_outcomes(text: &str) -> Vec<(String, bool)> {
+fn agy_system_task_outcomes(text: &str) -> Vec<(String, AgyOutcome)> {
     const MARKER: &str = "Task id \"";
     const FINISHED: &str = "\" finished with result:";
     let mut out = Vec::new();
@@ -1966,10 +2013,11 @@ fn agy_system_task_outcomes(text: &str) -> Vec<(String, bool)> {
             .chain(body.find("\n</SYSTEM_MESSAGE>"))
             .min()
             .unwrap_or(body.len());
-        if !task_id.is_empty()
-            && let AgyOutcome::Done(passed) = agy_command_outcome(&body[..body_end])
-        {
-            out.push((task_id.to_string(), passed));
+        if !task_id.is_empty() {
+            let outcome = agy_command_outcome(&body[..body_end]);
+            if matches!(outcome, AgyOutcome::Done(_) | AgyOutcome::Ignored) {
+                out.push((task_id.to_string(), outcome));
+            }
         }
         rest = &body[body_end..];
     }
@@ -1984,6 +2032,54 @@ enum AgyOutcome {
     },
     Unknown,
     Done(bool),
+    Ignored,
+}
+
+fn agy_exit_outcome(code: i32, output: &str) -> AgyOutcome {
+    if code == 0 {
+        AgyOutcome::Done(true)
+    } else if is_setup_failure(output) {
+        AgyOutcome::Ignored
+    } else {
+        AgyOutcome::Done(false)
+    }
+}
+
+/// Whether command failure output shows only a tool/wrapper/invocation setup
+/// error before any real check ran (unset mise shim, disabled Nix experimental
+/// feature, or unknown Cargo package ID), without evidence of a real check
+/// failure.
+fn is_setup_failure(output: &str) -> bool {
+    let mut matched = false;
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if has_real_check_failure_line(line) {
+            return false;
+        }
+        if is_setup_failure_line(line) {
+            matched = true;
+        }
+    }
+    matched
+}
+
+fn is_setup_failure_line(line: &str) -> bool {
+    if line.starts_with("mise ERROR No version is set for shim:") {
+        return true;
+    }
+    let body = line.strip_prefix("error: ").unwrap_or(line);
+    (body.starts_with("experimental Nix feature ") && body.contains(" is disabled"))
+        || (body.starts_with("package ID specification ")
+            && body.contains(" did not match any packages"))
+}
+
+fn has_real_check_failure_line(line: &str) -> bool {
+    line.starts_with("test result: FAILED")
+        || line.starts_with("error[E")
+        || line.starts_with("error: could not compile ")
+        || line.starts_with("error: aborting due to ")
+        || line.starts_with("error: test failed")
+        || line.starts_with("Diff in ")
 }
 
 fn strip_agy_headers(text: &str) -> &str {
@@ -2022,7 +2118,7 @@ fn extract_agy_task_description(body: &str) -> Option<String> {
 fn agy_command_outcome(text: &str) -> AgyOutcome {
     let body = strip_agy_headers(text);
     if let Some(code) = leading_exit_code(body) {
-        return AgyOutcome::Done(code == 0);
+        return agy_exit_outcome(code, body);
     }
     if let Some(after_bg) = body.strip_prefix("Tool is running as a background task") {
         let task_id = after_bg
@@ -2039,14 +2135,20 @@ fn agy_command_outcome(text: &str) -> AgyOutcome {
     if body.starts_with("The tool's output was truncated") {
         if let Some((_, preview)) = body.split_once("Here is a preview")
             && let Some((_, after_header)) = preview.split_once('\n')
-            && let Some(code) = leading_exit_code(strip_agy_headers(after_header))
         {
-            return AgyOutcome::Done(code == 0);
+            let preview_body = strip_agy_headers(after_header);
+            if let Some(code) = leading_exit_code(preview_body) {
+                return agy_exit_outcome(code, preview_body);
+            }
         }
         return AgyOutcome::Unknown;
     }
     if body.starts_with("Command timed out") || body.starts_with("Command failed") {
-        return AgyOutcome::Done(false);
+        return if is_setup_failure(body) {
+            AgyOutcome::Ignored
+        } else {
+            AgyOutcome::Done(false)
+        };
     }
     AgyOutcome::NotCommand
 }
@@ -2829,8 +2931,8 @@ mod tests {
             }]
         );
 
-        // Narrower `-p` pass must NOT supersede failing `--workspace`, and partially covered
-        // failed compound stays failed.
+        // Narrower `-p` pass must NOT supersede failing `--workspace`, while a partially
+        // covered failed compound prunes the covered sub-check and keeps only the uncovered one.
         let narrow = normalize_checks(vec![
             CheckRun {
                 command: "cargo test --workspace".into(),
@@ -2857,7 +2959,7 @@ mod tests {
                     passed: Some(false),
                 },
                 CheckRun {
-                    command: "cargo fmt --all && cargo check --workspace".into(),
+                    command: "cargo check --workspace".into(),
                     passed: Some(false),
                 },
                 CheckRun {
@@ -2869,6 +2971,137 @@ mod tests {
                     passed: Some(true),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn failed_compound_prunes_covered_subchecks_and_drops_when_empty() {
+        // Regression for switchyard-tab-picker typo vs switchyard-tabs pass:
+        // covered `cargo fmt --all` and `cargo clippy ...` are pruned so only
+        // the uncovered sub-check remains failed.
+        let partial = normalize_checks(vec![
+            CheckRun {
+                command: "cargo fmt --all && cargo test -p switchyard-tab-picker && cargo clippy --workspace --all-targets -- -D warnings".into(),
+                passed: Some(false),
+            },
+            CheckRun {
+                command: "cargo fmt --all --check && cargo test -p switchyard-tabs && cargo clippy --workspace --all-targets -- -D warnings".into(),
+                passed: Some(true),
+            },
+        ]);
+        assert_eq!(
+            partial,
+            vec![
+                CheckRun {
+                    command: "cargo test -p switchyard-tab-picker".into(),
+                    passed: Some(false),
+                },
+                CheckRun {
+                    command: "cargo fmt --all --check".into(),
+                    passed: Some(true),
+                },
+                CheckRun {
+                    command: "cargo test -p switchyard-tabs".into(),
+                    passed: Some(true),
+                },
+                CheckRun {
+                    command: "cargo clippy --workspace --all-targets -- -D warnings".into(),
+                    passed: Some(true),
+                },
+            ]
+        );
+
+        // Once the remaining uncovered sub-check is covered by a broader pass,
+        // the surviving failed entry is dropped completely.
+        let mut completed = partial;
+        completed.push(CheckRun {
+            command: "cargo test --workspace".into(),
+            passed: Some(true),
+        });
+        assert_eq!(
+            normalize_checks(completed),
+            vec![
+                CheckRun {
+                    command: "cargo fmt --all --check".into(),
+                    passed: Some(true),
+                },
+                CheckRun {
+                    command: "cargo clippy --workspace --all-targets -- -D warnings".into(),
+                    passed: Some(true),
+                },
+                CheckRun {
+                    command: "cargo test --workspace".into(),
+                    passed: Some(true),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn setup_failures_are_ignored_across_harnesses_while_real_failures_remain() {
+        // Agy: direct GENERIC + background SYSTEM_MESSAGE truncated preview + real failure.
+        let agy_log = [
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","tool_calls":[
+                {"name":"run_command","args":{"CommandLine":"cargo test --workspace"}},
+                {"name":"run_command","args":{"CommandLine":"cargo test -p switchyard-tab-picker"}},
+                {"name":"run_command","args":{"CommandLine":"cargo clippy --workspace --all-targets -- -D warnings"}}
+            ]}),
+            json!({"step_index":2,"type":"GENERIC","content":"Command exited with code 1.\n\nCommand output:\nmise ERROR No version is set for shim: cargo\n"}),
+            json!({"step_index":3,"type":"GENERIC","content":"Tool is running as a background task with task id: conv/pkg-1\nTask Description: cargo test -p switchyard-tab-picker\nTask logs are available at: /tmp/pkg.log"}),
+            json!({"step_index":4,"type":"GENERIC","content":"Command exited with code 101.\n\nCommand output:\nerror: could not compile `switchyard-core` (lib) due to 1 previous error\n"}),
+            json!({"step_index":5,"type":"SYSTEM_MESSAGE","content":"<SYSTEM_MESSAGE>\n[Message] content=Task id \"conv/pkg-1\" finished with result:\nThe tool's output was truncated due to being too long.\n\nHere is a preview with the middle of the output truncated:\nCommand exited with code 101.\n\nCommand output:\nerror: package ID specification `switchyard-tab-picker` did not match any packages\n</SYSTEM_MESSAGE>"}),
+        ]
+        .map(|v| v.to_string())
+        .join("\n");
+
+        assert_eq!(
+            checks(&agy_log, "agy"),
+            vec![CheckRun {
+                command: "cargo clippy --workspace --all-targets -- -D warnings".into(),
+                passed: Some(false),
+            }]
+        );
+
+        // Claude: disabled Nix feature dropped; real test failure containing a mise line kept.
+        let claude_log = [
+            json!({"type":"assistant","message":{"content":[
+                {"type":"tool_use","id":"c1","name":"Bash","input":{"command":"nix flake check"}},
+                {"type":"tool_use","id":"c2","name":"Bash","input":{"command":"cargo test -p switchyard-core"}}
+            ]}}),
+            json!({"type":"user","message":{"content":[
+                {"type":"tool_result","tool_use_id":"c1","is_error":true,"content":"Exit code 1\nerror: experimental Nix feature 'flakes' is disabled; add '--extra-experimental-features flakes'"},
+                {"type":"tool_result","tool_use_id":"c2","is_error":true,"content":"test result: FAILED. 0 passed; 1 failed;\nmise ERROR No version is set for shim: cargo"}
+            ]}}),
+        ]
+        .map(|v| v.to_string())
+        .join("\n");
+
+        assert_eq!(
+            checks(&claude_log, "claude"),
+            vec![CheckRun {
+                command: "cargo test -p switchyard-core".into(),
+                passed: Some(false),
+            }]
+        );
+
+        // Pi: unknown Cargo package ID dropped; real failure kept.
+        let pi_log = [
+            json!({"type":"message","message":{"role":"assistant","content":[
+                {"type":"toolCall","id":"p1","name":"bash","arguments":{"command":"cargo test -p nonexistent"}},
+                {"type":"toolCall","id":"p2","name":"bash","arguments":{"command":"cargo test --workspace"}}
+            ]}}),
+            json!({"type":"message","message":{"role":"toolResult","toolCallId":"p1","isError":true,"content":[{"type":"text","text":"error: package ID specification `nonexistent` did not match any packages"}]}}),
+            json!({"type":"message","message":{"role":"toolResult","toolCallId":"p2","isError":true,"content":[{"type":"text","text":"test result: FAILED. 1 failed"}]}}),
+        ]
+        .map(|v| v.to_string())
+        .join("\n");
+
+        assert_eq!(
+            checks(&pi_log, "pi"),
+            vec![CheckRun {
+                command: "cargo test --workspace".into(),
+                passed: Some(false),
+            }]
         );
     }
 
