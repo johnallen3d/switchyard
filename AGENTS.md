@@ -18,7 +18,10 @@
   any local validation gaps.
 - After implementing a feature that is visible in the UI, build it and open
   the new build in a new Rex tab for John to review before handing off. Use a
-  disposable task or state for anything the build acts on.
+  disposable task or state for anything the build acts on. Note the review
+  tab's window ID. When wrapping up (`/wrap`, archive, or final handoff after
+  John has reviewed), close it with `rex window close` and remove that
+  disposable task or state. Don't close tabs you didn't open.
 
 ## Completion is not deployment
 
