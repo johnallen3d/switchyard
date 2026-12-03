@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
 
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
 use switchyard_core::brief::{
@@ -433,7 +433,7 @@ pub fn brief_lines(
         out.push(Line::styled(meta, Style::new().fg(p.muted)));
         out.push(Line::default());
     }
-    render_brief_sections(&mut out, brief, w, p);
+    render_brief_sections(&mut out, brief, w, p, SectionOrder::DescriptionFirst);
     out
 }
 
@@ -470,8 +470,18 @@ pub fn brief_card_lines(brief: &ExecutiveBrief, width: usize, p: &Palette) -> Ve
     }
     out.push(Line::from(header));
     out.push(Line::default());
-    render_brief_sections(&mut out, brief, w, p);
+    render_brief_sections(&mut out, brief, w, p, SectionOrder::DescriptionLast);
     out
+}
+
+/// Section order for [`render_brief_sections`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SectionOrder {
+    /// Behavior changed first (the top-anchored Brief lens).
+    DescriptionFirst,
+    /// Behavior changed last, so the bottom-anchored transcript card never lets
+    /// a long checks list push the description off screen.
+    DescriptionLast,
 }
 
 fn render_brief_sections(
@@ -479,6 +489,7 @@ fn render_brief_sections(
     brief: &ExecutiveBrief,
     width: usize,
     p: &Palette,
+    order: SectionOrder,
 ) {
     let mut first = true;
     let mut section = |out: &mut Vec<Line<'static>>, title: &str, head_color| {
@@ -493,17 +504,25 @@ fn render_brief_sections(
     };
 
     let behavior = clean_prose_items(&brief.behavior_changed);
-    if !behavior.is_empty() {
-        section(out, "Behavior changed", p.iris);
-        push_markdown_bullets(
-            out,
-            "• ",
-            Style::new().fg(p.iris),
-            &behavior,
-            width,
-            Style::new().fg(p.text),
-            p,
-        );
+    let push_behavior =
+        |out: &mut Vec<Line<'static>>,
+         section: &mut dyn FnMut(&mut Vec<Line<'static>>, &str, Color)| {
+            if !behavior.is_empty() {
+                section(out, "Behavior changed", p.iris);
+                push_markdown_bullets(
+                    out,
+                    "• ",
+                    Style::new().fg(p.iris),
+                    &behavior,
+                    width,
+                    Style::new().fg(p.text),
+                    p,
+                );
+            }
+        };
+
+    if order == SectionOrder::DescriptionFirst {
+        push_behavior(out, &mut section);
     }
 
     if !brief.checks_run.is_empty() {
@@ -525,6 +544,10 @@ fn render_brief_sections(
             Style::new().fg(p.gold),
             p,
         );
+    }
+
+    if order == SectionOrder::DescriptionLast {
+        push_behavior(out, &mut section);
     }
 }
 
@@ -786,6 +809,20 @@ mod tests {
         // Sections have breathing room between them.
         let checks_idx = card.iter().position(|l| l == "Checks run").unwrap();
         assert_eq!(card[checks_idx - 1], "");
+        // The bottom-anchored card puts the description last so checks never
+        // push it off screen; the Brief lens keeps it first.
+        let card_behavior = card.iter().position(|l| l == "Behavior changed").unwrap();
+        let card_risks = card.iter().position(|l| l == "Shortcuts & risks").unwrap();
+        assert!(
+            checks_idx < card_risks && card_risks < card_behavior,
+            "{card:?}"
+        );
+        let lens_behavior = rendered
+            .iter()
+            .position(|l| l == "Behavior changed")
+            .unwrap();
+        let lens_checks = rendered.iter().position(|l| l == "Checks run").unwrap();
+        assert!(lens_behavior < lens_checks, "{rendered:?}");
     }
 
     #[test]
