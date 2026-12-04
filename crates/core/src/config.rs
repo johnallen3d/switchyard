@@ -34,6 +34,11 @@ pub struct Config {
     /// `[watchdog]`: automatic recovery of non-interactive stalls in
     /// `switchyard-server`.
     pub watchdog: Watchdog,
+    /// `[workers_ai]`: optional non-secret tuning for Cloudflare Workers AI
+    /// System 1 triage (`@cf/cloudflare/clef-flash`) and Executive Brief
+    /// extraction (`@cf/cloudflare/clairic`). Credentials are always read from
+    /// environment variables (`CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`).
+    pub workers_ai: WorkersAiSettings,
     /// `[harnesses]`: each profile group's default `HARNESS[:MODEL]` for
     /// new work (see `naming::default_harness`).
     pub harnesses: HashMap<String, String>,
@@ -109,6 +114,41 @@ impl Default for Watchdog {
             stall_secs: 120,
             cooldown_secs: 180,
             max_retries: 3,
+        }
+    }
+}
+
+/// `[workers_ai]`: optional non-secret settings for Cloudflare Workers AI
+/// triage (`@cf/cloudflare/clef-flash`) and Executive Brief extraction
+/// (`@cf/cloudflare/clairic`).
+///
+/// Secrets (`CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`) are never stored
+/// here; they are read from environment variables (e.g. injected via Doppler
+/// `notes`/`prd`). When credentials are absent, Workers AI calls are skipped
+/// and deterministic heuristics run cleanly.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct WorkersAiSettings {
+    /// Enable Workers AI calls when credentials are present in the environment.
+    /// Defaults to `true`.
+    pub enabled: bool,
+    /// Optional Cloudflare API base URL override (defaults to
+    /// `https://api.cloudflare.com/client/v4`).
+    pub api_base: String,
+    /// Minimum calibrated `top_prob` required to apply a Clef-flash triage
+    /// verdict (defaults to `0.75`).
+    pub triage_threshold: f64,
+    /// Per-request HTTP timeout in seconds (defaults to `10`).
+    pub timeout_secs: u64,
+}
+
+impl Default for WorkersAiSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            api_base: String::new(),
+            triage_threshold: crate::workers_ai::DEFAULT_TRIAGE_THRESHOLD,
+            timeout_secs: crate::workers_ai::DEFAULT_TIMEOUT_SECS,
         }
     }
 }

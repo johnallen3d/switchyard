@@ -350,6 +350,12 @@ impl State {
         self.set_task_field(task, "brief", brief)
     }
 
+    /// Record a freshly computed calibrated `triage` verdict on a task in
+    /// memory so connected pickers and MCP callers see it immediately.
+    pub fn set_triage(&mut self, task: &Value, triage: Value) -> bool {
+        self.set_task_field(task, "triage", triage)
+    }
+
     /// Record a newly sent 70% pre-verification `checkpoint` on a task in
     /// memory so connected pickers and MCP callers see it immediately without
     /// waiting for the next registry poll.

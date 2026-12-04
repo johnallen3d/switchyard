@@ -56,6 +56,7 @@ use switchyard_core::rex::{local_label, now};
 use switchyard_core::tasks::{
     in_window, live_tasks, load_tasks, record_nudge, set_brief, set_checkpoint, set_handoff,
 };
+use switchyard_core::workers_ai::TriageResult;
 use switchyard_core::{actions, changes, status_tags, transcript};
 
 use crate::api;
@@ -533,13 +534,14 @@ fn tools() -> Value {
         },
         {
             "name": "read_task",
-            "description": "What a task's agent has been saying: its live status, fast deterministic \
-    status_tags for coordinator triage (ready-to-wrap, blocked-on-auth, stuck-in-clippy, \
+            "description": "What a task's agent has been saying: its live status, fast status_tags \
+    for coordinator triage (ready-to-wrap, blocked-on-auth, stuck-in-clippy, stuck-in-loop, \
     needs-decision, blocked-on-prompt, failing-checks, working, scheduled, error, no-transcript), \
+    optional calibrated Clef-flash triage probabilities when configured, \
     parent_task/parent_label when present, and the last entries of its transcript (user and \
-    assistant messages, tool calls, questions). Pass entries: 0 to get only the summary and \
-    status_tags without raw transcript entries. An agent just spawned may have no transcript yet \
-    (transcript_error says why).",
+    assistant messages, tool calls, questions). Pass entries: 0 to get only the summary, \
+    status_tags, and triage without raw transcript entries. An agent just spawned may have no \
+    transcript yet (transcript_error says why).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -650,6 +652,9 @@ fn stop_task_tool(task: &Value) -> Value {
                     "properties": {
                         "behavior_changed": string_list,
                         "checks_run": string_list,
+                        "failing_checks": string_list,
+                        "root_cause": { "type": "string" },
+                        "open_questions": string_list,
                         "shortcuts_risks": string_list,
                     },
                 },
@@ -787,12 +792,13 @@ fn call(name: &str, args: &Value, caller: &Caller, endpoint: &Endpoint) -> Resul
             let wanted = args["entries"].as_u64().map_or(READ_DEFAULT, |n| {
                 usize::try_from(n).unwrap_or(usize::MAX).clamp(0, READ_MAX)
             });
-            read_task_with(
+            read_task_with_triage(
                 str_arg(args, "task")?,
                 wanted,
                 open_tasks(endpoint)?,
                 load_tasks,
                 transcript::fetch_on,
+                |t, l| status_tags::classify_with_clef(t, l, now()),
             )
         }
         "message_task" => message_task(args, endpoint),
@@ -1238,6 +1244,7 @@ fn parse_brief_arg(args: &Value) -> Result<Option<ExecutiveBrief>, String> {
         .map_err(|e| format!("invalid brief: {e}"))
 }
 
+#[cfg(test)]
 fn build_stop_brief(
     task: &Value,
     handoff: Option<&str>,
@@ -1246,12 +1253,32 @@ fn build_stop_brief(
     diff: Option<&Value>,
     generated_at: u64,
 ) -> Option<ExecutiveBrief> {
+    build_stop_brief_with(
+        task,
+        handoff,
+        explicit,
+        log,
+        diff,
+        generated_at,
+        ExecutiveBrief::extract,
+    )
+}
+
+fn build_stop_brief_with(
+    task: &Value,
+    handoff: Option<&str>,
+    explicit: Option<ExecutiveBrief>,
+    log: &Value,
+    diff: Option<&Value>,
+    generated_at: u64,
+    extract: impl FnOnce(&Value, Option<&Value>, Option<&str>, &str, u64) -> ExecutiveBrief,
+) -> Option<ExecutiveBrief> {
     let existing = task
         .get("brief")
         .filter(|v| !v.is_null())
         .and_then(|v| serde_json::from_value::<ExecutiveBrief>(v.clone()).ok())
         .filter(|b| !b.is_empty());
-    let extracted = ExecutiveBrief::extract(log, diff, handoff, "stop_task", generated_at);
+    let extracted = extract(log, diff, handoff, "stop_task", generated_at);
     let merged = ExecutiveBrief::merge_with_override(
         explicit,
         extracted,
@@ -1288,7 +1315,15 @@ fn stop_task(args: &Value, endpoint: &Endpoint) -> Result<Value, String> {
     let log = transcript::fetch_on(host, session, window);
     let diff = changes::fetch_on(host, session, window);
     let diff_opt = diff["error"].is_null().then_some(&diff);
-    let final_brief = build_stop_brief(&task, handoff, explicit_brief, &log, diff_opt, now());
+    let final_brief = build_stop_brief_with(
+        &task,
+        handoff,
+        explicit_brief,
+        &log,
+        diff_opt,
+        now(),
+        ExecutiveBrief::extract_with_clairic,
+    );
     stop_task_with(
         &task,
         handoff,
@@ -1573,6 +1608,7 @@ fn summary(task: &Value, open: &[Value]) -> Value {
         "links",
         "checkpoint",
         "brief",
+        "triage",
     ] {
         if let Some(v) = task.get(key).filter(|v| !v.is_null()) {
             out[key] = v.clone();
@@ -1647,12 +1683,31 @@ fn find_open_with(
     }
 }
 
+#[cfg(test)]
 fn read_task_with(
     wanted_task: &str,
     wanted_entries: usize,
     open: Vec<Value>,
     fallback: impl FnOnce() -> Result<Vec<Value>, String>,
     fetch_log: impl FnOnce(&str, &str, &str) -> Value,
+) -> Result<Value, String> {
+    read_task_with_triage(
+        wanted_task,
+        wanted_entries,
+        open,
+        fallback,
+        fetch_log,
+        |t, l| (status_tags::classify(t, l), None),
+    )
+}
+
+fn read_task_with_triage(
+    wanted_task: &str,
+    wanted_entries: usize,
+    open: Vec<Value>,
+    fallback: impl FnOnce() -> Result<Vec<Value>, String>,
+    fetch_log: impl FnOnce(&str, &str, &str) -> Value,
+    classify: impl FnOnce(&Value, &Value) -> (Vec<&'static str>, Option<TriageResult>),
 ) -> Result<Value, String> {
     let (task, open) = match find_task(wanted_task, &open) {
         Ok(task) => (task, open),
@@ -1678,8 +1733,15 @@ fn read_task_with(
     let mut log = fetch_log(host, session, window);
     let mut out = summary(&task, &open);
     // Classify against the full fetched log before slicing `entries`, so
-    // `entries: 0` returns the same status_tags without raw transcript text.
-    out["status_tags"] = json!(status_tags::classify(&task, &log));
+    // `entries: 0` returns the same status_tags and calibrated triage without
+    // raw transcript text.
+    let (tags, triage) = classify(&task, &log);
+    out["status_tags"] = json!(tags);
+    if let Some(t) = triage
+        && let Ok(val) = serde_json::to_value(t)
+    {
+        out["triage"] = val;
+    }
     // The task is there even when its log isn't (yet: an agent just
     // spawned writes none until it starts), so a poller still gets
     // its status.
@@ -3721,5 +3783,52 @@ mod tests {
         );
         assert!(err.is_err());
         assert_eq!(nudges, 2);
+    }
+
+    #[test]
+    fn read_task_attaches_calibrated_clef_triage_even_with_zero_entries() {
+        use std::collections::BTreeMap;
+        use switchyard_core::workers_ai::{CLEF_FLASH_MODEL, TriageLabel};
+
+        let mut child = task_record("switchyard", "clef-triage", "w-clef", None);
+        child["status"] = "idle".into();
+        let out = read_task_with_triage(
+            "switchyard/clef-triage",
+            0,
+            vec![child],
+            || Ok(vec![]),
+            |_, _, _| {
+                json!({
+                    "entries": [
+                        { "kind": "user", "text": "Fix clippy" },
+                        { "kind": "assistant", "text": "Retrying the same lint error again." }
+                    ]
+                })
+            },
+            |t, l| {
+                status_tags::classify_with_clef_fn(t, l, |_, _| {
+                    Some(TriageResult {
+                        label: TriageLabel::StuckInLoop,
+                        top_prob: 0.87,
+                        confidence: 0.66,
+                        probabilities: BTreeMap::from([
+                            ("stuck_in_loop".into(), 0.87),
+                            ("ready_to_wrap".into(), 0.05),
+                        ]),
+                        threshold: 0.75,
+                        confident: true,
+                        model: CLEF_FLASH_MODEL.into(),
+                        generated_at: 1234,
+                    })
+                })
+            },
+        )
+        .unwrap();
+
+        assert_eq!(out["transcript"], json!([]));
+        assert_eq!(out["status_tags"], json!(["stuck-in-loop"]));
+        assert_eq!(out["triage"]["label"], "stuck_in_loop");
+        assert_eq!(out["triage"]["top_prob"], 0.87);
+        assert_eq!(out["triage"]["confident"], true);
     }
 }

@@ -3862,6 +3862,11 @@ impl App {
             .filter(|b| !b.is_empty())
     }
 
+    /// Saved calibrated Clef-flash triage verdict on the currently selected task, if any.
+    fn saved_triage(&self) -> Option<&switchyard_core::workers_ai::TriageResult> {
+        self.selected_task().and_then(|t| t.triage.as_ref())
+    }
+
     /// Whether the highlighted Inbox item is settled (`idle` or `done`).
     fn selected_is_settled(&self) -> bool {
         self.selected_item()
@@ -4728,16 +4733,24 @@ impl App {
             ));
             spans.push(Span::raw("  "));
         }
+        let mut meta_parts: Vec<String> = Vec::new();
+        if let Some(t) = self.saved_triage().and_then(changes::triage_summary) {
+            meta_parts.push(t);
+        }
         if let Some(b) = brief {
             let sum = changes::brief_summary(b, self.now);
             if !sum.is_empty() {
-                let used: usize = spans.iter().map(|s| str_width(&s.content)).sum();
-                let room = (head.width as usize).saturating_sub(used);
-                spans.push(Span::styled(
-                    preview::clip_width(&sum, room),
-                    Style::new().fg(p.subtle),
-                ));
+                meta_parts.push(sum);
             }
+        }
+        if !meta_parts.is_empty() {
+            let sum = meta_parts.join(" · ");
+            let used: usize = spans.iter().map(|s| str_width(&s.content)).sum();
+            let room = (head.width as usize).saturating_sub(used);
+            spans.push(Span::styled(
+                preview::clip_width(&sum, room),
+                Style::new().fg(p.subtle),
+            ));
         }
         f.render_widget(Line::from(spans), head);
         let Some(brief) = brief else {

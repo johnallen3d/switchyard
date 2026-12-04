@@ -226,4 +226,39 @@ and block in their first message, and pass them to `message_parent` and
 
 `[mcp]` in the config sets `enabled` (default: on macOS only) and `port`.
 
+### Workers AI triage & Executive Brief extraction
+
+When `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` are present in the
+server environment, Switchyard enhances its deterministic rules with Cloudflare
+Workers AI System 1 models (and falls back cleanly to deterministic heuristics
+whenever credentials are absent or the API is unreachable):
+
+- **Inbox / `read_task` triage (`@cf/cloudflare/clef-flash`):** Classifies
+  settled/idle transcripts into `{ready_to_wrap, needs_human_decision,
+  stuck_in_loop, blocked_on_prompt}` and attaches calibrated probabilities as
+  `triage` (`label`, `top_prob`, `confidence`, `probabilities`, `threshold`,
+  `confident`, `model`) on `read_task`, settled callbacks, and persisted tasks
+  (surfaced in `cmd+i`). Verdicts are gated on calibrated `top_prob` (default
+  `>= 0.75`), never on Clef's normalized-entropy `confidence` field, and never
+  override hard deterministic failures (`failing-checks`, `blocked-on-auth`,
+  `stuck-in-clippy`) into `ready-to-wrap`.
+- **Executive Brief extraction (`@cf/cloudflare/clairic`):** Extracts
+  structured `{behavior_changed, failing_checks, root_cause, open_questions}`
+  from git diffs, check output, and final agent messages on `settled` and
+  `stop_task`, merging with deterministic checks and falling back to
+  deterministic extraction when unavailable.
+
+Secrets are never stored in `config.toml`; inject them from Doppler
+(`notes`/`prd`) into the `switchyard server` environment, e.g.:
+
+```bash
+doppler run --project notes --config prd --only-secrets CLOUDFLARE_ACCOUNT_ID,CLOUDFLARE_API_TOKEN -- \
+  switchyard server
+```
+
+Optional non-secret tuning lives under `[workers_ai]` in `config.toml`:
+`enabled` (default `true`), `triage_threshold` (default `0.75`), `timeout_secs`
+(default `10`), and `api_base` (defaults to
+`https://api.cloudflare.com/client/v4`, or `CLOUDFLARE_API_BASE`).
+
 Development conventions and the source map are in [AGENTS.md](AGENTS.md).

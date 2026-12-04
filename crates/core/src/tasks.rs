@@ -314,6 +314,33 @@ fn set_brief_at(
     })
 }
 
+/// Record a calibrated `triage` result on `task`'s entry in the registry
+/// (matched by `same_task`), leaving every other record untouched.
+///
+/// # Errors
+///
+/// Fails as `update_tasks` does.
+pub fn set_triage(
+    task: &serde_json::Value,
+    triage: &crate::workers_ai::TriageResult,
+) -> Result<(), String> {
+    set_triage_at(&tasks_path(), task, triage)
+}
+
+fn set_triage_at(
+    path: &Path,
+    task: &serde_json::Value,
+    triage: &crate::workers_ai::TriageResult,
+) -> Result<(), String> {
+    let val = serde_json::to_value(triage).map_err(|e| e.to_string())?;
+    update_at(path, |tasks| {
+        if let Some(entry) = tasks.iter_mut().find(|t| same_task(t, task)) {
+            entry["triage"] = val;
+        }
+        Ok(())
+    })
+}
+
 /// Record a non-empty `checkpoint` on `task`'s entry in the registry (matched
 /// by `same_task`), leaving every other record untouched.
 ///
@@ -1598,6 +1625,7 @@ fn carry_inbox_state(tasks: &mut [serde_json::Value], fresh: &HashMap<String, &s
             };
         }
         carry_brief(obj, newer);
+        carry_triage(obj, newer);
         carry_checkpoint(obj, newer);
         carry_max_u64(obj, newer, "nudge_count");
         carry_max_u64(obj, newer, "settled_at");
@@ -1626,6 +1654,11 @@ fn carry_max_u64(
 /// both open and ended tasks.
 fn carry_brief(obj: &mut serde_json::Map<String, serde_json::Value>, newer: &serde_json::Value) {
     carry_timestamped(obj, newer, "brief", "generated_at");
+}
+
+/// Keep the fresher non-null `triage` between `obj` and `newer`.
+fn carry_triage(obj: &mut serde_json::Map<String, serde_json::Value>, newer: &serde_json::Value) {
+    carry_timestamped(obj, newer, "triage", "generated_at");
 }
 
 /// Keep the fresher non-null `checkpoint` between `obj` and `newer` (preferring
@@ -2468,6 +2501,21 @@ mod tests {
         stale_open["ended_at"] = serde_json::json!(450);
         save_record_at(&path, &stale_open).unwrap();
         assert_eq!(load_at(&path).unwrap()[0]["brief"]["source"], "settled");
+
+        let triage = crate::workers_ai::TriageResult {
+            label: crate::workers_ai::TriageLabel::ReadyToWrap,
+            top_prob: 0.92,
+            confidence: 0.74,
+            probabilities: std::collections::BTreeMap::from([("ready_to_wrap".into(), 0.92)]),
+            threshold: 0.75,
+            confident: true,
+            model: crate::workers_ai::CLEF_FLASH_MODEL.into(),
+            generated_at: 500,
+        };
+        set_triage_at(&path, &stale_open, &triage).unwrap();
+        let merged_triage = commit_checked_at(&path, vec![stale_open, ended], 550).unwrap();
+        assert_eq!(merged_triage[0]["triage"]["label"], "ready_to_wrap");
+        assert_eq!(merged_triage[0]["triage"]["top_prob"], 0.92);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

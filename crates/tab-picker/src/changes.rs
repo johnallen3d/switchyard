@@ -19,6 +19,7 @@ use switchyard_core::brief::{
     ExecutiveBrief, format_table_row, is_horizontal_rule, is_lead_in_label, is_table_separator,
     looks_like_table_row, strip_blockquote, strip_trailing_colon, unwrap_file_links,
 };
+use switchyard_core::workers_ai::TriageResult;
 use switchyard_ui::Palette;
 use switchyard_ui::draw::str_width;
 
@@ -403,6 +404,17 @@ fn brief_counts_meta(brief: &ExecutiveBrief) -> Vec<String> {
     parts
 }
 
+/// Compact badge text for a confident calibrated Clef-flash triage verdict
+/// (e.g. `ready-to-wrap 91%`), or `None` when unconfident.
+#[must_use]
+pub fn triage_summary(triage: &TriageResult) -> Option<String> {
+    if !triage.confident {
+        return None;
+    }
+    let pct = (triage.top_prob.clamp(0.0, 1.0) * 100.0).round();
+    Some(format!("{} {pct:.0}%", triage.label.status_tag()))
+}
+
 /// Summary metadata for a brief's header line (e.g. `settled · 2m · 2 checks · 1 risk`).
 #[must_use]
 pub fn brief_summary(brief: &ExecutiveBrief, now: u64) -> String {
@@ -522,6 +534,46 @@ fn render_brief_sections(
         }
     }
 
+    let extra_failing = extra_failing_checks(brief);
+    if !extra_failing.is_empty() {
+        section(out, "Failing checks", p.love);
+        for item in &extra_failing {
+            push_check_item(out, &format!("{item} (fail)"), width, p);
+        }
+    }
+
+    if let Some(rc) = brief
+        .root_cause
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        section(out, "Root cause", p.rose);
+        push_markdown_bullets(
+            out,
+            "• ",
+            Style::new().fg(p.rose),
+            &[rc.to_string()],
+            width,
+            Style::new().fg(p.text),
+            p,
+        );
+    }
+
+    let open_questions = clean_prose_items(&brief.open_questions);
+    if !open_questions.is_empty() {
+        section(out, "Open questions", p.gold);
+        push_markdown_bullets(
+            out,
+            "? ",
+            Style::new().fg(p.gold),
+            &open_questions,
+            width,
+            Style::new().fg(p.gold),
+            p,
+        );
+    }
+
     let risks = clean_prose_items(&brief.shortcuts_risks);
     if !risks.is_empty() {
         section(out, "Shortcuts & risks", p.gold);
@@ -539,6 +591,22 @@ fn render_brief_sections(
     if order == SectionOrder::DescriptionLast {
         push_behavior(out, &mut section);
     }
+}
+
+fn extra_failing_checks(brief: &ExecutiveBrief) -> Vec<String> {
+    brief
+        .failing_checks
+        .iter()
+        .filter(|cmd| {
+            let trimmed = cmd.trim();
+            !trimmed.is_empty()
+                && !brief.checks_run.iter().any(|c| {
+                    c.strip_suffix(" (fail)")
+                        .is_some_and(|existing| existing.trim().eq_ignore_ascii_case(trimmed))
+                })
+        })
+        .cloned()
+        .collect()
 }
 
 /// Clean legacy persisted bullets at render time: skip horizontal rules, table
@@ -773,6 +841,7 @@ mod tests {
             shortcuts_risks: vec!["1 uncommitted file in worktree".into()],
             generated_at: 1000,
             source: "settled".into(),
+            ..Default::default()
         };
         assert_eq!(
             brief_summary(&brief, 1120),
@@ -1019,5 +1088,59 @@ mod tests {
             .collect();
         assert_eq!(bullet_indices.len(), 2, "{rows:?}");
         assert_eq!(rows[bullet_indices[1] - 1], "", "{rows:?}");
+    }
+
+    #[test]
+    fn brief_renders_clairic_root_cause_failing_checks_open_questions_and_triage_summary() {
+        use std::collections::BTreeMap;
+        use switchyard_core::workers_ai::{CLEF_FLASH_MODEL, TriageLabel};
+
+        let p = Palette::load();
+        let brief = ExecutiveBrief {
+            behavior_changed: vec!["Added Workers AI integration".into()],
+            checks_run: vec!["cargo clippy --workspace (fail)".into()],
+            failing_checks: vec![
+                "cargo clippy --workspace".into(), // already in checks_run -> deduplicated
+                "nix flake check".into(),
+            ],
+            root_cause: Some("Missing doc comment on public fn".into()),
+            open_questions: vec!["Should threshold default to 0.75?".into()],
+            ..Default::default()
+        };
+        let rows: Vec<String> = brief_lines(&brief, 60, &p).iter().map(text).collect();
+        assert!(rows.contains(&"Failing checks".to_string()), "{rows:?}");
+        assert!(rows.contains(&"✗ nix flake check".to_string()), "{rows:?}");
+        assert!(rows.contains(&"Root cause".to_string()), "{rows:?}");
+        assert!(
+            rows.iter()
+                .any(|r| r.contains("Missing doc comment on public fn")),
+            "{rows:?}"
+        );
+        assert!(rows.contains(&"Open questions".to_string()), "{rows:?}");
+        assert!(
+            rows.iter()
+                .any(|r| r.contains("? Should threshold default to 0.75?")),
+            "{rows:?}"
+        );
+
+        let confident = TriageResult {
+            label: TriageLabel::NeedsHumanDecision,
+            top_prob: 0.884,
+            confidence: 0.65,
+            probabilities: BTreeMap::from([("needs_human_decision".into(), 0.884)]),
+            threshold: 0.75,
+            confident: true,
+            model: CLEF_FLASH_MODEL.into(),
+            generated_at: 100,
+        };
+        assert_eq!(
+            triage_summary(&confident).as_deref(),
+            Some("needs-decision 88%")
+        );
+        let unconfident = TriageResult {
+            confident: false,
+            ..confident
+        };
+        assert_eq!(triage_summary(&unconfident), None);
     }
 }

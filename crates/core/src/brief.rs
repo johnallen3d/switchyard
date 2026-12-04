@@ -10,7 +10,9 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::status_tags::is_wrap_or_handoff_offer;
 use crate::transcript::{CheckRun, normalize_checks};
+use crate::workers_ai::{ClairicBriefExtraction, WorkersAiClient};
 
 const MAX_BEHAVIOR: usize = 4;
 const MAX_CHECKS: usize = 8;
@@ -49,6 +51,12 @@ pub struct ExecutiveBrief {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checks_run: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing_checks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_cause: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_questions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shortcuts_risks: Vec<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub generated_at: u64,
@@ -57,12 +65,18 @@ pub struct ExecutiveBrief {
 }
 
 impl ExecutiveBrief {
-    /// Whether all three content sections are empty. An empty brief is omitted
-    /// from task records and callback payloads.
+    /// Whether all content sections are empty. An empty brief is omitted from
+    /// task records and callback payloads.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.behavior_changed.is_empty()
             && self.checks_run.is_empty()
+            && self.failing_checks.is_empty()
+            && self
+                .root_cause
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            && self.open_questions.is_empty()
             && self.shortcuts_risks.is_empty()
     }
 
@@ -73,6 +87,8 @@ impl ExecutiveBrief {
         for list in [
             &mut self.behavior_changed,
             &mut self.checks_run,
+            &mut self.failing_checks,
+            &mut self.open_questions,
             &mut self.shortcuts_risks,
         ] {
             *list = list
@@ -81,6 +97,10 @@ impl ExecutiveBrief {
                 .filter(|s| !s.is_empty())
                 .collect();
         }
+        self.root_cause = self
+            .root_cause
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         self.source = self.source.trim().to_string();
         self
     }
@@ -108,18 +128,126 @@ impl ExecutiveBrief {
         Self {
             behavior_changed,
             checks_run,
+            failing_checks: failed_checks,
+            root_cause: None,
+            open_questions: Vec::new(),
             shortcuts_risks,
             generated_at,
             source: source.to_string(),
         }
     }
 
+    /// Build an executive brief using `@cf/cloudflare/clairic` when Cloudflare
+    /// Workers AI credentials are configured in the environment, falling back
+    /// cleanly to [`Self::extract`] when unconfigured or on any error.
+    #[must_use]
+    pub fn extract_with_clairic(
+        transcript: &Value,
+        changes: Option<&Value>,
+        handoff: Option<&str>,
+        source: &str,
+        generated_at: u64,
+    ) -> Self {
+        Self::extract_with_clairic_fn(
+            transcript,
+            changes,
+            handoff,
+            source,
+            generated_at,
+            |t, c, h| {
+                let client = WorkersAiClient::from_env()?;
+                client.extract_brief(t, c, h).ok()
+            },
+        )
+    }
+
+    /// Testable variant of [`Self::extract_with_clairic`] taking an injectable
+    /// Clairic extraction runner.
+    #[must_use]
+    pub fn extract_with_clairic_fn<F>(
+        transcript: &Value,
+        changes: Option<&Value>,
+        handoff: Option<&str>,
+        source: &str,
+        generated_at: u64,
+        run_clairic: F,
+    ) -> Self
+    where
+        F: FnOnce(&Value, Option<&Value>, Option<&str>) -> Option<ClairicBriefExtraction>,
+    {
+        let mut brief = Self::extract(transcript, changes, handoff, source, generated_at);
+        let Some(ext) = run_clairic(transcript, changes, handoff) else {
+            return brief;
+        };
+
+        let clairic_behavior: Vec<String> = ext
+            .behavior_changed
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !is_generic_boilerplate(s))
+            .map(|s| clip_markdown(&s, MAX_BULLET_CHARS))
+            .take(MAX_BEHAVIOR)
+            .collect();
+        if !clairic_behavior.is_empty() {
+            brief.behavior_changed = clairic_behavior;
+        }
+
+        let passed_cmds: Vec<String> = brief
+            .checks_run
+            .iter()
+            .filter_map(|c| c.strip_suffix(" (pass)"))
+            .map(|c| c.trim().to_ascii_lowercase())
+            .collect();
+        for cmd in ext.failing_checks {
+            let trimmed = cmd.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            // Do not contradict a deterministically observed passing check.
+            if passed_cmds.iter().any(|p| p == &lower) {
+                continue;
+            }
+            push_unique(
+                &mut brief.failing_checks,
+                clip_markdown(trimmed, MAX_BULLET_CHARS),
+            );
+        }
+        brief.failing_checks.truncate(MAX_CHECKS);
+
+        if let Some(rc) = ext
+            .root_cause
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            brief.root_cause = Some(clip_markdown(&rc, MAX_BULLET_CHARS));
+        }
+
+        for q in ext.open_questions {
+            let trimmed = q.trim();
+            if trimmed.is_empty()
+                || is_generic_boilerplate(trimmed)
+                || is_wrap_or_handoff_offer(&trimmed.to_ascii_lowercase())
+            {
+                continue;
+            }
+            push_unique(
+                &mut brief.open_questions,
+                clip_markdown(trimmed, MAX_BULLET_CHARS),
+            );
+        }
+        brief.open_questions.truncate(MAX_RISKS);
+
+        brief
+    }
+
     /// Merge an explicit caller-provided brief with a live auto-extracted brief
     /// and an optional previously saved brief (e.g. from `settled`).
     ///
     /// Explicit non-empty fields win. For `behavior_changed`, an empty live
-    /// extraction falls back to `existing`. `checks_run` and `shortcuts_risks`
-    /// never carry over stale values from `existing`.
+    /// extraction falls back to `existing`. `checks_run`, `failing_checks`,
+    /// `root_cause`, `open_questions`, and `shortcuts_risks` never carry over
+    /// stale values from `existing`.
     #[must_use]
     pub fn merge_with_override(
         explicit: Option<Self>,
@@ -145,6 +273,9 @@ impl ExecutiveBrief {
                 existing.map(|b| &b.behavior_changed),
             ),
             checks_run: pick(explicit.checks_run, extracted.checks_run, None),
+            failing_checks: pick(explicit.failing_checks, extracted.failing_checks, None),
+            root_cause: explicit.root_cause.or(extracted.root_cause),
+            open_questions: pick(explicit.open_questions, extracted.open_questions, None),
             shortcuts_risks: pick(explicit.shortcuts_risks, extracted.shortcuts_risks, None),
             generated_at,
             source: source.to_string(),
@@ -168,6 +299,15 @@ impl ExecutiveBrief {
         }
         if !self.checks_run.is_empty() {
             let _ = writeln!(out, "Checks: {}", self.checks_run.join(", "));
+        }
+        if !self.failing_checks.is_empty() {
+            let _ = writeln!(out, "Failing: {}", self.failing_checks.join(", "));
+        }
+        if let Some(rc) = self.root_cause.as_deref().filter(|s| !s.trim().is_empty()) {
+            let _ = writeln!(out, "Root cause: {rc}");
+        }
+        if !self.open_questions.is_empty() {
+            let _ = writeln!(out, "Open questions: {}", self.open_questions.join("; "));
         }
         if !self.shortcuts_risks.is_empty() {
             let _ = writeln!(out, "Risks: {}", self.shortcuts_risks.join("; "));
@@ -1333,16 +1473,17 @@ mod tests {
         let existing = ExecutiveBrief {
             behavior_changed: vec!["Old settled summary".into()],
             checks_run: vec!["cargo test (fail)".into()],
+            failing_checks: vec!["cargo test".into()],
+            root_cause: Some("Old root cause".into()),
+            open_questions: vec!["Old question?".into()],
             shortcuts_risks: vec!["2 uncommitted files in worktree".into()],
             generated_at: 50,
             source: "settled".into(),
         };
         let extracted = ExecutiveBrief {
-            behavior_changed: vec![],
-            checks_run: vec![],
-            shortcuts_risks: vec![],
             generated_at: 100,
             source: "stop_task".into(),
+            ..Default::default()
         };
         let explicit = ExecutiveBrief {
             behavior_changed: vec!["Caller summary".into()],
@@ -1392,9 +1533,9 @@ mod tests {
             ExecutiveBrief {
                 behavior_changed: vec!["Kept legacy task records readable".into()],
                 checks_run: vec!["cargo test --workspace (pass)".into()],
-                shortcuts_risks: Vec::new(),
                 generated_at: 1234,
                 source: "settled".into(),
+                ..Default::default()
             }
         );
         let serialized = serde_json::to_value(&parsed).unwrap();
@@ -1594,5 +1735,92 @@ I told her to:
                 "`intake/app/workflows.py` assumes `agvend`.",
             ]
         );
+    }
+
+    #[test]
+    fn extract_with_clairic_merges_fields_and_falls_back_cleanly() {
+        let transcript = json!({
+            "entries": [
+                {"kind": "user", "text": "Fix timeout bug"},
+                {"kind": "assistant", "text": "Fixed socket timeout handling. All tests pass."}
+            ],
+            "checks": [
+                {"command": "cargo test --workspace", "passed": true},
+                {"command": "cargo clippy --workspace", "passed": false}
+            ]
+        });
+        let changes = json!({
+            "branch": "feature/timeout",
+            "base": "main",
+            "dirty": 0,
+            "commits": [{"subject": "fix: bound socket read timeout"}]
+        });
+
+        // 1. Mocked Clairic extraction enriches behavior_changed, failing_checks,
+        //    root_cause, and open_questions while rejecting boilerplate / already-passed checks.
+        let brief = ExecutiveBrief::extract_with_clairic_fn(
+            &transcript,
+            Some(&changes),
+            None,
+            "settled",
+            500,
+            |_, _, _| {
+                Some(ClairicBriefExtraction {
+                    behavior_changed: vec![
+                        "Bounded TCP read timeout to 5s in control-plane client".into(),
+                        "All tests pass".into(), // boilerplate filtered
+                    ],
+                    failing_checks: vec![
+                        "cargo test --workspace".into(), // already passed deterministically -> ignored
+                        "nix flake check".into(),
+                    ],
+                    root_cause: Some(
+                        "Missing read_timeout allowed stalled tailnet peers to hang indefinitely"
+                            .into(),
+                    ),
+                    open_questions: vec![
+                        "Should timeout_secs be configurable per host?".into(),
+                        "Want me to /wrap?".into(), // wrap offer filtered
+                    ],
+                })
+            },
+        );
+        assert_eq!(
+            brief.behavior_changed,
+            vec!["Bounded TCP read timeout to 5s in control-plane client"]
+        );
+        assert_eq!(
+            brief.failing_checks,
+            vec!["cargo clippy --workspace", "nix flake check"]
+        );
+        assert_eq!(
+            brief.root_cause.as_deref(),
+            Some("Missing read_timeout allowed stalled tailnet peers to hang indefinitely")
+        );
+        assert_eq!(
+            brief.open_questions,
+            vec!["Should timeout_secs be configurable per host?"]
+        );
+        let compact = brief.format_compact();
+        assert!(compact.contains("Failing: cargo clippy --workspace, nix flake check"));
+        assert!(compact.contains("Root cause: Missing read_timeout"));
+        assert!(compact.contains("Open questions: Should timeout_secs"));
+
+        // 2. Fallback when Clairic returns None (unconfigured / error) keeps deterministic brief.
+        let fallback = ExecutiveBrief::extract_with_clairic_fn(
+            &transcript,
+            Some(&changes),
+            None,
+            "settled",
+            500,
+            |_, _, _| None,
+        );
+        assert_eq!(
+            fallback.behavior_changed,
+            vec!["Fixed socket timeout handling. All tests pass."]
+        );
+        assert_eq!(fallback.failing_checks, vec!["cargo clippy --workspace"]);
+        assert_eq!(fallback.root_cause, None);
+        assert_eq!(fallback.open_questions, Vec::<String>::new());
     }
 }

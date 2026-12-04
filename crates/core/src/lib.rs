@@ -35,3 +35,4 @@ pub mod tasks;
 pub mod titles;
 pub mod transcript;
 pub mod usage;
+pub mod workers_ai;

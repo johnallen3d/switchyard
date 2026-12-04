@@ -10,6 +10,7 @@
 use serde_json::Value;
 
 use crate::transcript::{CheckRun, normalize_checks};
+use crate::workers_ai::{TriageLabel, TriageResult, WorkersAiClient, build_triage_state};
 
 /// Task is blocked waiting on login, 2FA, CAPTCHA, SSO, token, or SSH auth.
 pub const BLOCKED_ON_AUTH: &str = "blocked-on-auth";
@@ -21,6 +22,8 @@ pub const NEEDS_DECISION: &str = "needs-decision";
 pub const ERROR: &str = "error";
 /// Unresolved `clippy` failure or repeated `clippy` retry loop in current turn.
 pub const STUCK_IN_CLIPPY: &str = "stuck-in-clippy";
+/// Agent is stuck in a retry/error loop (detected by Clef-flash triage).
+pub const STUCK_IN_LOOP: &str = "stuck-in-loop";
 /// Unresolved non-clippy verification check failure (tests, fmt, build, flake).
 pub const FAILING_CHECKS: &str = "failing-checks";
 /// Agent is actively running.
@@ -33,6 +36,21 @@ pub const SUSPENDED: &str = "suspended";
 pub const READY_TO_WRAP: &str = "ready-to-wrap";
 /// Transcript could not be loaded (e.g., freshly spawned or unreachable host).
 pub const NO_TRANSCRIPT: &str = "no-transcript";
+
+const TAG_ORDER: &[&str] = &[
+    BLOCKED_ON_AUTH,
+    BLOCKED_ON_PROMPT,
+    NEEDS_DECISION,
+    ERROR,
+    STUCK_IN_CLIPPY,
+    STUCK_IN_LOOP,
+    FAILING_CHECKS,
+    WORKING,
+    SCHEDULED,
+    SUSPENDED,
+    READY_TO_WRAP,
+    NO_TRANSCRIPT,
+];
 
 /// Classify a task and its transcript JSON into ordered, deduplicated triage
 /// tags (highest-urgency action tags first).
@@ -87,6 +105,157 @@ pub fn classify(task: &Value, log: &Value) -> Vec<&'static str> {
         }
     }
     tags
+}
+
+/// Whether `task` and `log` represent a settled task with readable content
+/// worth classifying via `@cf/cloudflare/clef-flash`.
+///
+/// Active (`working`), `scheduled`, `suspended`, and unreadable transcripts
+/// stay on the zero-latency deterministic path.
+#[must_use]
+pub fn should_run_clef_triage(task: &Value, log: &Value) -> bool {
+    if task["ended_reason"].as_str() == Some("suspended") {
+        return false;
+    }
+    let status = task["status"].as_str().unwrap_or("");
+    if LiveState::from_inputs(status, log) != LiveState::Settled {
+        return false;
+    }
+    let has_error = log["error"].as_str().is_some_and(|s| !s.trim().is_empty());
+    if has_error {
+        return false;
+    }
+    build_triage_state(task, log).is_some()
+}
+
+/// Merge a calibrated [`TriageResult`] into deterministic `status_tags`.
+///
+/// - When `triage.confident` is `false` (`top_prob < threshold`), deterministic
+///   tags are returned unchanged.
+/// - Hard deterministic failures/blockers (`blocked-on-auth`, `failing-checks`,
+///   `stuck-in-clippy`, `error`, etc.) are never overridden into
+///   `ready-to-wrap`.
+/// - Confident non-wrap Clef verdicts (`needs_human_decision`,
+///   `stuck_in_loop`, `blocked_on_prompt`) add the corresponding action tag and
+///   suppress `ready-to-wrap`.
+#[must_use]
+pub fn merge_clef_triage(mut tags: Vec<&'static str>, triage: &TriageResult) -> Vec<&'static str> {
+    if !triage.confident {
+        return tags;
+    }
+    let has = |list: &[&str], tag: &str| list.contains(&tag);
+    match triage.label {
+        TriageLabel::ReadyToWrap => {
+            let blocked_or_failed = tags.iter().any(|t| {
+                matches!(
+                    *t,
+                    BLOCKED_ON_AUTH
+                        | BLOCKED_ON_PROMPT
+                        | NEEDS_DECISION
+                        | ERROR
+                        | STUCK_IN_CLIPPY
+                        | STUCK_IN_LOOP
+                        | FAILING_CHECKS
+                        | WORKING
+                        | SCHEDULED
+                        | SUSPENDED
+                )
+            });
+            if !blocked_or_failed && !has(&tags, READY_TO_WRAP) {
+                tags.push(READY_TO_WRAP);
+            }
+        }
+        TriageLabel::NeedsHumanDecision => {
+            tags.retain(|t| *t != READY_TO_WRAP);
+            if !has(&tags, BLOCKED_ON_AUTH) && !has(&tags, NEEDS_DECISION) {
+                tags.push(NEEDS_DECISION);
+            }
+        }
+        TriageLabel::StuckInLoop => {
+            tags.retain(|t| *t != READY_TO_WRAP);
+            if !has(&tags, STUCK_IN_LOOP) {
+                tags.push(STUCK_IN_LOOP);
+            }
+        }
+        TriageLabel::BlockedOnPrompt => {
+            tags.retain(|t| *t != READY_TO_WRAP);
+            if !has(&tags, BLOCKED_ON_AUTH) && !has(&tags, BLOCKED_ON_PROMPT) {
+                tags.push(BLOCKED_ON_PROMPT);
+            }
+        }
+    }
+    canonical_order(&tags)
+}
+
+/// Classify `task` and `log` using deterministic rules enhanced with
+/// `@cf/cloudflare/clef-flash` when configured in the environment.
+///
+/// Reuses a fresh persisted `task["triage"]` when its `generated_at` is at or
+/// after `task["status_at"]`, avoiding duplicate network calls right after a
+/// task settles. Falls back cleanly to deterministic tags when credentials are
+/// absent or any network/API error occurs.
+#[must_use]
+pub fn classify_with_clef(
+    task: &Value,
+    log: &Value,
+    generated_at: u64,
+) -> (Vec<&'static str>, Option<TriageResult>) {
+    classify_with_clef_fn(task, log, |t, l| {
+        let client = WorkersAiClient::from_env()?;
+        client.triage_task(t, l, generated_at).ok()
+    })
+}
+
+/// Testable variant of [`classify_with_clef`] taking an injectable Clef runner.
+#[must_use]
+pub fn classify_with_clef_fn<F>(
+    task: &Value,
+    log: &Value,
+    run_clef: F,
+) -> (Vec<&'static str>, Option<TriageResult>)
+where
+    F: FnOnce(&Value, &Value) -> Option<TriageResult>,
+{
+    let deterministic = classify(task, log);
+    let persisted = task
+        .get("triage")
+        .filter(|v| !v.is_null())
+        .and_then(|v| serde_json::from_value::<TriageResult>(v.clone()).ok());
+
+    if !should_run_clef_triage(task, log) {
+        return (deterministic, persisted);
+    }
+
+    if let Some(ref saved) = persisted
+        && is_fresh_triage(task, saved)
+    {
+        return (merge_clef_triage(deterministic, saved), persisted);
+    }
+
+    if let Some(fresh) = run_clef(task, log) {
+        let merged = merge_clef_triage(deterministic, &fresh);
+        return (merged, Some(fresh));
+    }
+
+    // Fallback when Clef is unconfigured or unavailable: keep deterministic tags
+    // (preserving any already-persisted triage metadata without forcing stale
+    // tag mutations).
+    (deterministic, persisted)
+}
+
+fn is_fresh_triage(task: &Value, triage: &TriageResult) -> bool {
+    let status_at = task["status_at"].as_u64().unwrap_or(0);
+    triage.generated_at > 0 && status_at > 0 && triage.generated_at >= status_at
+}
+
+fn canonical_order(tags: &[&'static str]) -> Vec<&'static str> {
+    let mut out = Vec::with_capacity(tags.len());
+    for &canonical in TAG_ORDER {
+        if tags.contains(&canonical) {
+            out.push(canonical);
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -255,9 +424,13 @@ impl<'a> BriefSignals<'a> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .collect();
-        let has_failed_risk = risks
-            .iter()
-            .any(|r| r.to_ascii_lowercase().starts_with("failed check:"));
+        let has_failing_checks = brief["failing_checks"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty());
+        let has_failed_risk = has_failing_checks
+            || risks
+                .iter()
+                .any(|r| r.to_ascii_lowercase().starts_with("failed check:"));
         Self {
             has_content: has_behavior || has_checks,
             has_failed_risk,
@@ -585,7 +758,7 @@ fn has_substantive_question(line: &str) -> bool {
     false
 }
 
-fn is_wrap_or_handoff_offer(lower: &str) -> bool {
+pub(crate) fn is_wrap_or_handoff_offer(lower: &str) -> bool {
     const OFFERS: &[&str] = &[
         "want me to /wrap",
         "want me to run /wrap",
@@ -1010,5 +1183,111 @@ mod tests {
         });
         let log = json!({ "error": "no live pane" });
         assert_eq!(classify(&t, &log), vec![SUSPENDED]);
+    }
+
+    fn mk_triage(label: TriageLabel, top_prob: f64, confident: bool, at: u64) -> TriageResult {
+        use std::collections::BTreeMap;
+        let mut probs = BTreeMap::new();
+        probs.insert(label.as_str().to_string(), top_prob);
+        TriageResult {
+            label,
+            top_prob,
+            confidence: 0.55,
+            probabilities: probs,
+            threshold: 0.75,
+            confident,
+            model: crate::workers_ai::CLEF_FLASH_MODEL.to_string(),
+            generated_at: at,
+        }
+    }
+
+    #[test]
+    fn clef_triage_enhances_settled_tags_when_confident_and_preserves_safety_invariants() {
+        // 1. Confident ready_to_wrap adds ready-to-wrap when deterministic prose had no keyword.
+        let t = task("idle");
+        let log = json!({
+            "entries": [
+                { "kind": "user", "text": "Refactor parser" },
+                { "kind": "assistant", "text": "Refactored the parser into smaller helpers." }
+            ]
+        });
+        let (tags, triage) = classify_with_clef_fn(&t, &log, |_, _| {
+            Some(mk_triage(TriageLabel::ReadyToWrap, 0.88, true, 100))
+        });
+        assert_eq!(tags, vec![READY_TO_WRAP]);
+        assert!(triage.unwrap().confident);
+
+        // 2. Hard deterministic failure MUST NOT be overridden into ready-to-wrap.
+        let failing_log = json!({
+            "entries": [
+                { "kind": "user", "text": "Fix tests" },
+                { "kind": "assistant", "text": "Done refactoring." }
+            ],
+            "checks": [{ "command": "cargo test", "passed": false }]
+        });
+        let (tags, _) = classify_with_clef_fn(&t, &failing_log, |_, _| {
+            Some(mk_triage(TriageLabel::ReadyToWrap, 0.95, true, 100))
+        });
+        assert_eq!(tags, vec![FAILING_CHECKS]);
+
+        // 3. Confident stuck_in_loop or needs_human_decision overrides deterministic ready-to-wrap.
+        let ready_log = json!({
+            "entries": [
+                { "kind": "user", "text": "Build" },
+                { "kind": "assistant", "text": "Tests pass, retrying the flaky harness." }
+            ],
+            "checks": [{ "command": "cargo test", "passed": true }]
+        });
+        let (tags, _) = classify_with_clef_fn(&t, &ready_log, |_, _| {
+            Some(mk_triage(TriageLabel::StuckInLoop, 0.84, true, 100))
+        });
+        assert_eq!(tags, vec![STUCK_IN_LOOP]);
+
+        // 4. Unconfident (top_prob < threshold) Clef prediction leaves deterministic tags untouched.
+        let (tags, triage) = classify_with_clef_fn(&t, &ready_log, |_, _| {
+            Some(mk_triage(TriageLabel::NeedsHumanDecision, 0.62, false, 100))
+        });
+        assert_eq!(tags, vec![READY_TO_WRAP]);
+        assert!(!triage.unwrap().confident);
+    }
+
+    #[test]
+    fn clef_triage_falls_back_cleanly_when_unconfigured_and_skips_active_tasks() {
+        let t = task("idle");
+        let log = json!({
+            "entries": [
+                { "kind": "user", "text": "Do work" },
+                { "kind": "assistant", "text": "All tests pass, ready to wrap." }
+            ]
+        });
+        let (tags, triage) = classify_with_clef_fn(&t, &log, |_, _| None);
+        assert_eq!(tags, vec![READY_TO_WRAP]);
+        assert!(triage.is_none());
+
+        // Working tasks never invoke Clef.
+        let working = task("working");
+        let mut called = false;
+        let (tags, _) = classify_with_clef_fn(&working, &log, |_, _| {
+            called = true;
+            Some(mk_triage(TriageLabel::StuckInLoop, 0.99, true, 100))
+        });
+        assert!(!called);
+        assert_eq!(tags, vec![WORKING]);
+
+        // Fresh persisted triage on task is reused without calling Clef again.
+        let saved = mk_triage(TriageLabel::BlockedOnPrompt, 0.91, true, 500);
+        let settled = json!({
+            "status": "idle",
+            "status_at": 450,
+            "triage": serde_json::to_value(&saved).unwrap(),
+        });
+        let mut invoked = false;
+        let (tags, got) = classify_with_clef_fn(&settled, &log, |_, _| {
+            invoked = true;
+            None
+        });
+        assert!(!invoked);
+        assert_eq!(tags, vec![BLOCKED_ON_PROMPT]);
+        assert_eq!(got, Some(saved));
     }
 }

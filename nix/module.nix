@@ -181,6 +181,40 @@ in {
               };
             };
           };
+          workers_ai = mkOption {
+            default = {};
+            description = ''
+              Optional non-secret tuning for Cloudflare Workers AI System 1
+              triage (@cf/cloudflare/clef-flash) and Executive Brief extraction
+              (@cf/cloudflare/clairic). Credentials (CLOUDFLARE_ACCOUNT_ID and
+              CLOUDFLARE_API_TOKEN) are always read from the environment (e.g.
+              Doppler notes/prd), never stored in config.toml.
+            '';
+            type = types.submodule {
+              options = {
+                enabled = mkOption {
+                  type = types.bool;
+                  default = true;
+                  description = "Enable Workers AI calls when credentials are set in the environment.";
+                };
+                api_base = mkOption {
+                  type = types.str;
+                  default = "";
+                  description = "Optional Cloudflare REST API base URL override.";
+                };
+                triage_threshold = mkOption {
+                  type = types.float;
+                  default = 0.75;
+                  description = "Minimum calibrated top_prob required to apply a Clef-flash triage verdict.";
+                };
+                timeout_secs = mkOption {
+                  type = types.ints.unsigned;
+                  default = 10;
+                  description = "Per-request HTTP timeout in seconds for Workers AI calls.";
+                };
+              };
+            };
+          };
           hosts = mkOption {
             type = types.listOf types.str;
             default = [];

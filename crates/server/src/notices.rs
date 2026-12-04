@@ -40,6 +40,7 @@ use switchyard_core::checkpoint::Checkpoint;
 use switchyard_core::rex;
 use switchyard_core::tasks::{self, TabStatus};
 use switchyard_core::transcript;
+use switchyard_core::workers_ai::{TriageResult, WorkersAiClient};
 
 use crate::mcp::allowed_ip;
 use crate::state::Shared;
@@ -326,6 +327,14 @@ pub fn start(shared: &Arc<Shared>, jobs: Vec<Job>) {
                     shared.update(|s| s.set_brief(&job.task, val));
                 }
             }
+            if let Some(ref t) = settled.triage {
+                if let Err(e) = tasks::set_triage(&job.task, t) {
+                    crate::log(&format!("triage: {who}: {e}"));
+                }
+                if let Ok(val) = serde_json::to_value(t) {
+                    shared.update(|s| s.set_triage(&job.task, val));
+                }
+            }
             if notify_parent {
                 match deliver_settled(&job, &settled, SETTLE_RETRY_DELAYS) {
                     Ok(_) => crate::log(&format!(
@@ -342,11 +351,12 @@ pub fn start(shared: &Arc<Shared>, jobs: Vec<Job>) {
 }
 
 /// Prepared content for a settled/blocked notice.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 struct SettledNotice {
     summary: String,
     last_message: Option<String>,
     brief: Option<ExecutiveBrief>,
+    triage: Option<TriageResult>,
 }
 
 /// The notice for `job`, or `None` when the child will resume by itself.
@@ -357,7 +367,15 @@ fn notice(job: &Job) -> Option<SettledNotice> {
     let f = |k: &str| job.task[k].as_str().unwrap_or("");
     let (host, session, window) = (f("host"), f("session_id"), f("window_id"));
     let log = transcript::fetch_on(host, session, window);
-    notice_from_log(
+    let generated_at = rex::now();
+    let mut settled_task = job.task.clone();
+    if let Some(obj) = settled_task.as_object_mut() {
+        obj.insert("status".into(), job.state.clone().into());
+        if !job.msg.is_empty() {
+            obj.insert("status_msg".into(), job.msg.clone().into());
+        }
+    }
+    notice_from_log_with(
         &label(&job.task),
         &job.state,
         &log,
@@ -365,7 +383,12 @@ fn notice(job: &Job) -> Option<SettledNotice> {
             let diff = changes::fetch_on(host, session, window);
             diff["error"].is_null().then_some(diff)
         },
-        rex::now(),
+        generated_at,
+        ExecutiveBrief::extract_with_clairic,
+        |l| {
+            let client = WorkersAiClient::from_env()?;
+            client.triage_task(&settled_task, l, generated_at).ok()
+        },
     )
 }
 
@@ -382,9 +405,11 @@ fn blocked_notice(who: &str, msg: &str) -> SettledNotice {
         ),
         last_message: None,
         brief: None,
+        triage: None,
     }
 }
 
+#[cfg(test)]
 fn notice_from_log(
     who: &str,
     state: &str,
@@ -392,12 +417,33 @@ fn notice_from_log(
     fetch_changes: impl FnOnce() -> Option<Value>,
     generated_at: u64,
 ) -> Option<SettledNotice> {
+    notice_from_log_with(
+        who,
+        state,
+        log,
+        fetch_changes,
+        generated_at,
+        ExecutiveBrief::extract,
+        |_| None,
+    )
+}
+
+fn notice_from_log_with(
+    who: &str,
+    state: &str,
+    log: &Value,
+    fetch_changes: impl FnOnce() -> Option<Value>,
+    generated_at: u64,
+    extract_brief: impl FnOnce(&Value, Option<&Value>, Option<&str>, &str, u64) -> ExecutiveBrief,
+    run_triage: impl FnOnce(&Value) -> Option<TriageResult>,
+) -> Option<SettledNotice> {
     if log["wake"].is_object() {
         return None;
     }
     let diff = fetch_changes();
-    let extracted = ExecutiveBrief::extract(log, diff.as_ref(), None, "settled", generated_at);
+    let extracted = extract_brief(log, diff.as_ref(), None, "settled", generated_at);
     let brief_opt = (!extracted.is_empty()).then_some(extracted);
+    let triage = run_triage(log);
     let raw_last = last_assistant_message(log);
     let last_message = if raw_last.is_none_or(brief::is_generic_boilerplate) {
         brief_opt
@@ -410,6 +456,7 @@ fn notice_from_log(
         summary: compose(who, state, raw_last, brief_opt.as_ref()),
         last_message,
         brief: brief_opt,
+        triage,
     })
 }
 
@@ -478,6 +525,11 @@ fn settled_payload(job: &Job, settled: &SettledNotice) -> Value {
         && let Ok(val) = serde_json::to_value(b)
     {
         payload["brief"] = val;
+    }
+    if let Some(ref t) = settled.triage
+        && let Ok(val) = serde_json::to_value(t)
+    {
+        payload["triage"] = val;
     }
     payload
 }
@@ -1263,6 +1315,7 @@ mod tests {
             summary: "[switchyard] hi".into(),
             last_message: None,
             brief: None,
+            triage: None,
         };
 
         // 4xx -> single attempt, no retry
@@ -1399,5 +1452,67 @@ mod tests {
         );
         assert_eq!(body["checkpoint"]["sent_at"], 777);
         assert_eq!(body["checkpoint"]["bullets"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn settled_notice_attaches_clef_triage_and_clairic_brief_fields() {
+        use std::collections::BTreeMap;
+        use switchyard_core::workers_ai::{CLEF_FLASH_MODEL, ClairicBriefExtraction, TriageLabel};
+
+        let log = json!({
+            "entries": [
+                {"kind": "user", "text": "Fix timeout"},
+                {"kind": "assistant", "text": "Updated timeout handling."}
+            ]
+        });
+        let triage = TriageResult {
+            label: TriageLabel::ReadyToWrap,
+            top_prob: 0.91,
+            confidence: 0.72,
+            probabilities: BTreeMap::from([("ready_to_wrap".into(), 0.91)]),
+            threshold: 0.75,
+            confident: true,
+            model: CLEF_FLASH_MODEL.into(),
+            generated_at: 888,
+        };
+        let notice = notice_from_log_with(
+            "p/n",
+            "idle",
+            &log,
+            || None,
+            888,
+            |t, c, h, src, at| {
+                ExecutiveBrief::extract_with_clairic_fn(t, c, h, src, at, |_, _, _| {
+                    Some(ClairicBriefExtraction {
+                        behavior_changed: vec!["Bounded HTTP timeout".into()],
+                        failing_checks: Vec::new(),
+                        root_cause: Some("Unbounded read blocked worker thread".into()),
+                        open_questions: Vec::new(),
+                    })
+                })
+            },
+            |_| Some(triage.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(notice.triage, Some(triage));
+        let brief = notice.brief.as_ref().unwrap();
+        assert_eq!(
+            brief.root_cause.as_deref(),
+            Some("Unbounded read blocked worker thread")
+        );
+
+        let job = Job {
+            task: callback_child("http://127.0.0.1:9/cb"),
+            state: "idle".into(),
+            msg: String::new(),
+        };
+        let payload = settled_payload(&job, &notice);
+        assert_eq!(payload["triage"]["label"], "ready_to_wrap");
+        assert_eq!(payload["triage"]["confident"], true);
+        assert_eq!(
+            payload["brief"]["root_cause"],
+            "Unbounded read blocked worker thread"
+        );
     }
 }

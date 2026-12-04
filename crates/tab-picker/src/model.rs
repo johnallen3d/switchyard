@@ -419,6 +419,8 @@ pub struct Task {
     pub parent_window: String,
     /// Structured executive brief persisted on `settled` or `stop_task`.
     pub brief: Option<switchyard_core::brief::ExecutiveBrief>,
+    /// Calibrated Clef-flash inbox triage verdict persisted on `settled`, if any.
+    pub triage: Option<switchyard_core::workers_ai::TriageResult>,
     /// Optional parking note recorded when explicitly suspended.
     pub suspended_note: String,
     /// Watchdog auto-resume telemetry for an open task, when active.
@@ -593,6 +595,9 @@ pub fn parse_tasks(json: &str) -> Result<Vec<Task>, String> {
                     serde_json::from_value::<switchyard_core::brief::ExecutiveBrief>(v.clone()).ok()
                 })
                 .filter(|b| !b.is_empty()),
+            triage: t.get("triage").filter(|v| !v.is_null()).and_then(|v| {
+                serde_json::from_value::<switchyard_core::workers_ai::TriageResult>(v.clone()).ok()
+            }),
             suspended_note: s(t, "suspended_note"),
             watchdog: parse_watchdog(&t["watchdog"]),
         })
