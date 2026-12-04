@@ -6262,7 +6262,7 @@ impl App {
             row.push(("⌃B", "work items: open, read, comment, close, mark ready"));
         }
         if task.is_some_and(|t| !t.is_orphan()) {
-            row.push(("⌃E", "continue in another harness (claude ↔ pi)"));
+            row.push(("⌃E", "continue in another harness (claude, pi, agy)"));
             row.push(("⌃H", "move task to another compatible host"));
         }
         if self.view == View::Inbox && task.is_some_and(|t| t.open_pr().is_some()) {
@@ -10642,7 +10642,7 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_e_opens_harness_chooser_and_degrades_clearly_for_agy_and_notes() {
+    fn ctrl_e_opens_harness_chooser_for_claude_and_agy_and_refuses_notes() {
         let mut app = App::new((String::new(), String::new()), View::Inbox);
         app.paste(&format!(
             "{}rows\nS\t-\tmac\ts1\tswitchyard\nT\tw1\tidle\ta\t~\nT\tw2\tidle\tb\t~\nT\tw3\tidle\tc\t~\n",
@@ -10666,16 +10666,13 @@ mod tests {
         app.key(KeyEvent::from(KeyCode::Esc));
         assert!(app.harness.is_none());
 
-        // Task b (agy): refuses with a clear note.
+        // Task b (agy): opens the chooser popup too.
         app.select_key(Some(("s1".into(), "w2".into())));
         app.key(ctrl_e);
+        assert!(app.harness.is_some());
+        assert_eq!(app.note, None);
+        app.key(KeyEvent::from(KeyCode::Esc));
         assert!(app.harness.is_none());
-        let note = app.note.as_ref().unwrap();
-        assert!(
-            note.is_error() && note.text.contains("agy"),
-            "{}",
-            note.text
-        );
 
         // Task c (notes profile): refuses with a clear note.
         app.select_key(Some(("s1".into(), "w3".into())));
@@ -10690,7 +10687,7 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_h_refuses_work_agy_notes_and_primary_checkout_clearly() {
+    fn ctrl_h_allows_agy_past_atuin_check_and_refuses_work_notes_and_primary_checkout() {
         let mut app = App::new((String::new(), String::new()), View::Inbox);
         app.paste(&format!(
             "{}rows\nS\t-\tmac\ts1\tswitchyard\nT\tw1\tidle\tw\t~\nT\tw2\tidle\ta\t~\nT\tw3\tidle\tn\t~\nT\tw4\tidle\tp\t~\n",
@@ -10718,16 +10715,17 @@ mod tests {
             note.text
         );
 
-        // Antigravity task: refuses clearly.
+        // Antigravity task: passes Atuin validation (only fails catalog lookup
+        // for the fake `/r` repo, never claiming Atuin doesn't capture agy).
         app.select_key(Some(("s1".into(), "w2".into())));
         app.key(ctrl_h);
-        assert!(app.move_host.is_none());
-        let note = app.note.as_ref().unwrap();
-        assert!(
-            note.is_error() && note.text.contains("agy"),
-            "{}",
-            note.text
-        );
+        if let Some(note) = app.note.as_ref() {
+            assert!(
+                !note.text.contains("Atuin doesn't capture"),
+                "{}",
+                note.text
+            );
+        }
 
         // Notes profile: refuses clearly.
         app.select_key(Some(("s1".into(), "w3".into())));

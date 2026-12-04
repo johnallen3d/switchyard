@@ -120,8 +120,8 @@ pub fn move_host(
             target_dirty = true;
             transfer_uncommitted(&plan, &source, &target_wt)?;
         }
-        sync_and_restore_atuin(&plan, &target_wt)?;
-        open_and_migrate(&plan, &source, &target.repo, &target_wt)
+        let restored_session = sync_and_restore_atuin(&plan, &target_wt)?;
+        open_and_migrate(&plan, &source, &target.repo, &target_wt, &restored_session)
     })();
 
     let (new_host, new_session_id, new_window_id) = match outcome {
@@ -903,8 +903,9 @@ fn read_porcelain_status(host: &str, worktree: &str) -> Result<Vec<String>, Stri
 }
 
 /// Sync Atuin on the source host (pushing latest turns) and target host
-/// (pulling them), then restore the thread into `target_wt` on the target host.
-fn sync_and_restore_atuin(plan: &MovePlan, target_wt: &str) -> Result<(), String> {
+/// (pulling them), then restore the thread into `target_wt` on the target
+/// host, returning the session ID to resume on the target host.
+fn sync_and_restore_atuin(plan: &MovePlan, target_wt: &str) -> Result<String, String> {
     let (program, atuin_harness) = atuin::move_plan(&plan.profile, &plan.harness)?;
     let source_atuin_id = sync_source_atuin(&plan.source_host, &plan.profile, program)?;
     sync_and_restore_on_target(
@@ -942,7 +943,7 @@ fn sync_and_restore_on_target(
     atuin_harness: &str,
     worktree: &str,
     source_host_id: Option<&str>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let host = &plan.target_host;
     if host == &local_label() {
         atuin::sync_here(&plan.profile).map_err(|e| format!("{host}: {e}"))?;
@@ -966,15 +967,20 @@ fn sync_and_restore_on_target(
     let out = host_bash(host, &script).ok_or_else(|| format!("{host} can't be reached"))?;
     let text = String::from_utf8_lossy(&out.stdout);
     if out.status.success() {
-        return Ok(());
+        if plan.harness == "agy" {
+            return atuin::parse_printed_session(&text, "agy")
+                .or_else(|_| Ok(plan.agent_session.clone()));
+        }
+        return Ok(plan.agent_session.clone());
     }
     let msg = first_non_empty(&text).unwrap_or("atuin restore failed");
     Err(format!("{host}: {msg}"))
 }
 
 /// Bash script that runs on a remote target host to sync Atuin, restore
-/// `session_id` into `worktree` (retrying with `--switch --branch` on
-/// divergence), and verify the harness session file exists for `worktree`.
+/// `session_id` into `worktree` (retrying with `--switch --branch` for
+/// Claude/Pi or `--fork --branch` for Antigravity on divergence), and verify
+/// the harness session file/database exists for `worktree`.
 fn remote_restore_script(
     program: &str,
     harness: &str,
@@ -987,6 +993,11 @@ fn remote_restore_script(
         .filter(|s| !s.is_empty())
         .map(|s| format!("@{s}"))
         .unwrap_or_default();
+    let retry_flag = if harness == "agy" {
+        "--fork"
+    } else {
+        "--switch"
+    };
     let verify_session = if harness == "pi" {
         "root=${PI_CODING_AGENT_DIR:-$HOME/.config/pi}\n\
          flat=${wt#/}\n\
@@ -995,12 +1006,24 @@ fn remote_restore_script(
          found=0\n\
          if [ -f \"$dir/$id.jsonl\" ]; then found=1; fi\n\
          for f in \"$dir\"/*_\"$id\".jsonl; do [ -f \"$f\" ] && found=1 && break; done\n"
+    } else if harness == "agy" {
+        "restored_id=$id\n\
+         if [ \"$retried\" = 1 ]; then\n\
+           restored_id=$(printf '%s\\n' \"$out\" | sed -n 's/.*--conversation[[:space:]]\\{1,\\}\\([^[:space:]]\\{1,\\}\\).*/\\1/p' | tail -n 1 | tr -d \"'\\\"\")\n\
+         fi\n\
+         found=0\n\
+         if [ -n \"$restored_id\" ] && [ -f \"$HOME/.gemini/antigravity-cli/conversations/$restored_id.db\" ]; then found=1; fi\n"
     } else {
         "root=${CLAUDE_CONFIG_DIR:-$HOME/.config/claude-personal}\n\
          flat=$(printf '%s' \"$wt\" | LC_ALL=C sed 's/[^A-Za-z0-9]/-/g')\n\
          dir=\"$root/projects/$flat\"\n\
          found=0\n\
          if [ -f \"$dir/$id.jsonl\" ]; then found=1; fi\n"
+    };
+    let print_out = if harness == "agy" {
+        "printf '%s\\n' \"$out\"\n"
+    } else {
+        ""
     };
     format!(
         "prog={}\nwt={}\nid={}\nsrc_branch={}\natuin_h={}\n\
@@ -1009,25 +1032,29 @@ fn remote_restore_script(
          run_resume() {{\n\
            \"$prog\" threads resume --print \"$@\" 2>&1\n\
          }}\n\
-         if ! err=$(run_resume \"$id\"); then\n\
-           case \"$err\" in\n\
-             *--switch*|*--branch*|*--as-is*|*diverged*)\n\
+         retried=0\n\
+         if ! out=$(run_resume \"$id\"); then\n\
+           case \"$out\" in\n\
+             *--switch*|*--branch*|*--as-is*|*--fork*|*diverged*)\n\
+               retried=1\n\
                if [ -n \"$src_branch\" ]; then\n\
-                 err2=$(run_resume --switch --branch \"$src_branch\" \"$id\") || {{ printf '%s\\n' \"${{err2:-$err}}\"; exit 1; }}\n\
+                 out2=$(run_resume {retry_flag} --branch \"$src_branch\" \"$id\") || {{ printf '%s\\n' \"${{out2:-$out}}\"; exit 1; }}\n\
                else\n\
-                 err2=$(run_resume --switch \"$id\") || {{ printf '%s\\n' \"${{err2:-$err}}\"; exit 1; }}\n\
+                 out2=$(run_resume {retry_flag} \"$id\") || {{ printf '%s\\n' \"${{out2:-$out}}\"; exit 1; }}\n\
                fi\n\
+               out=$out2\n\
                ;;\n\
              *\"picker needs a terminal\"*)\n\
                echo \"no $atuin_h thread $id in $prog\"; exit 1 ;;\n\
              *)\n\
-               printf '%s\\n' \"$err\"; exit 1 ;;\n\
+               printf '%s\\n' \"$out\"; exit 1 ;;\n\
            esac\n\
          fi\n\
          {verify_session}\
          if [ \"$found\" != 1 ]; then\n\
-           echo \"$prog restored {harness} session $id, but not for $wt\"; exit 1\n\
-         fi\n",
+           echo \"$prog restored {harness} session ${{restored_id:-$id}}, but not for $wt\"; exit 1\n\
+         fi\n\
+         {print_out}",
         sh_quote(program),
         sh_quote(worktree),
         sh_quote(session_id),
@@ -1043,6 +1070,7 @@ fn open_and_migrate(
     source: &SourceGit,
     target_repo: &str,
     target_wt: &str,
+    restored_session: &str,
 ) -> Result<(String, String, String), String> {
     let spec = harness_spec(&plan.harness, Some(&plan.model));
     let launch_name = if source.branch == branch_and_slug(&plan.name).0 {
@@ -1062,7 +1090,7 @@ fn open_and_migrate(
         &spec,
         None,
         None,
-        Some((&plan.agent_session, &plan.profile)),
+        Some((restored_session, &plan.profile)),
     )?;
     update_tasks(|tasks| {
         migrate_registry(
@@ -1737,5 +1765,32 @@ mod tests {
         assert_eq!(moved["parent_label"], "Marvin #42");
         assert_eq!(moved["notify_parent"], false);
         assert!(moved.get("parent_window").is_none());
+    }
+
+    #[test]
+    fn remote_restore_script_uses_fork_and_conversations_db_for_agy() {
+        let agy = remote_restore_script(
+            "atuin",
+            "agy",
+            "antigravity",
+            "/r/.worktrees/demo",
+            "c5efc5c4-6406-4ebd-9d32-2f4e90314063",
+            Some("host123"),
+        );
+        assert!(agy.contains("run_resume --fork --branch \"$src_branch\" \"$id\""));
+        assert!(!agy.contains("run_resume --switch"));
+        assert!(agy.contains(".gemini/antigravity-cli/conversations/$restored_id.db"));
+        assert!(agy.contains("printf '%s\\n' \"$out\""));
+
+        let claude = remote_restore_script(
+            "atuin",
+            "claude",
+            "claude-code",
+            "/r/.worktrees/demo",
+            "sess-1",
+            Some("host123"),
+        );
+        assert!(claude.contains("run_resume --switch --branch \"$src_branch\" \"$id\""));
+        assert!(!claude.contains("run_resume --fork"));
     }
 }

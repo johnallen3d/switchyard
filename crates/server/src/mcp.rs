@@ -696,7 +696,7 @@ fn search_threads_tool() -> Value {
             "properties": {
                 "query": { "type": "string", "description": "Search query (words and quoted \"exact phrases\")." },
                 "store": { "type": "string", "enum": ["all", "personal", "work"], "default": "all", "description": "Which Atuin store(s) to search: personal (atuin), work (atuin-work), or all (both)." },
-                "harness": { "type": "string", "enum": ["claude", "pi"], "description": "Optional harness filter (claude or pi)." },
+                "harness": { "type": "string", "enum": ["claude", "pi", "agy"], "description": "Optional harness filter (claude, pi, or agy)." },
                 "limit": { "type": "integer", "minimum": 1, "maximum": SEARCH_MAX, "default": SEARCH_DEFAULT, "description": "Maximum hits returned per store." },
             },
             "required": ["query"],
@@ -982,9 +982,9 @@ fn search_threads_with(
     let stores = parse_search_stores(args)?;
     let harness = opt_arg(args, "harness");
     if let Some(h) = harness
-        && !matches!(h, "claude" | "pi")
+        && !matches!(h, "claude" | "pi" | "agy")
     {
-        return Err(format!("invalid harness {h}: expected claude or pi"));
+        return Err(format!("invalid harness {h}: expected claude, pi, or agy"));
     }
     let limit = parse_usize_arg(args, "limit", SEARCH_DEFAULT, 1, SEARCH_MAX)?;
     let result = search(&stores, query, harness, limit);
@@ -3026,10 +3026,24 @@ mod tests {
                 .contains("invalid store")
         );
         assert!(
-            search_threads_with(&json!({ "query": "hi", "harness": "agy" }), Vec::new, noop)
-                .unwrap_err()
-                .contains("invalid harness")
+            search_threads_with(
+                &json!({ "query": "hi", "harness": "codex" }),
+                Vec::new,
+                noop
+            )
+            .unwrap_err()
+            .contains("invalid harness")
         );
+        let agy_out = search_threads_with(
+            &json!({ "query": "hi", "harness": "agy" }),
+            Vec::new,
+            |_, _, harness, _| {
+                assert_eq!(harness, Some("agy"));
+                atuin::SearchResult::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(agy_out["hits"], json!([]));
         assert!(
             search_threads_with(&json!({ "query": "hi", "limit": -1 }), Vec::new, noop)
                 .unwrap_err()

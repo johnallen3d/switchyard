@@ -280,7 +280,8 @@ pub fn run(
             }
             if harness == "agy" {
                 agy_args(
-                    &mut agent, profile, &worktree, &branch, in_place, checkpoint, session, prompt,
+                    &mut agent, profile, &env, &worktree, &branch, in_place, checkpoint, session,
+                    prompt,
                 );
                 let e = agent.current_dir(&worktree).exec();
                 eprintln!("\x1b[31m{harness}: {e}\x1b[0m");
@@ -377,6 +378,7 @@ fn session_here(
 fn agy_args(
     agent: &mut Command,
     profile: &str,
+    env: &[(String, String)],
     worktree: &Path,
     branch: &str,
     in_place: bool,
@@ -388,14 +390,11 @@ fn agy_args(
     if let Err(e) = agy_trust_at(&agy_settings(), worktree) {
         eprintln!("\x1b[33mswitchyard: trusting the folder: {e}\x1b[0m");
     }
-    let here = worktree.display().to_string();
     match session {
-        Some((id, "resume")) if session_exists_here(profile, "agy", &here, id) => {
+        Some((id, "resume")) if session_here(profile, "agy", env, worktree, id) => {
             agent.args(["--conversation", id]);
         }
-        Some((id, "resume")) => {
-            eprintln!("\x1b[33mswitchyard: agent session {id} is gone; starting a new one\x1b[0m");
-        }
+        Some((_, "resume")) => {}
         _ if !prompt.is_empty() => {
             // `=` keeps a prompt starting with - as the flag's value.
             let rex = |k| std::env::var(k).unwrap_or_default();

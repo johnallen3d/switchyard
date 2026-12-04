@@ -2,11 +2,11 @@
 //! another harness (and model) in the same worktree via Atuin Threads.
 //!
 //! Lists the target harnesses (other than the task's current one) and their
-//! configured models (from `naming::models`), with harnesses Atuin doesn't
-//! support as `--in` targets (Antigravity `agy`) shown muted so the
-//! degradation is clear. Enter on a supported target asks for confirmation
-//! (naming what happens to the tab and worktree); Enter or `y` runs it,
-//! anything else goes back. Escape, ctrl-c or ctrl-e closes the float.
+//! configured models (from `naming::models`), with any harness Atuin doesn't
+//! support as a `--in` target shown muted so the degradation is clear. Enter
+//! on a supported target asks for confirmation (naming what happens to the tab
+//! and worktree); Enter or `y` runs it, anything else goes back. Escape,
+//! ctrl-c or ctrl-e closes the float.
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -154,7 +154,7 @@ impl Chooser {
                     Outcome::Stay
                 } else {
                     Outcome::Refuse(format!(
-                        "Atuin doesn't support {} as a target harness (claude and pi only)",
+                        "Atuin doesn't support {} as a target harness (claude, pi, and agy only)",
                         entry.harness
                     ))
                 }
@@ -310,7 +310,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_task_offers_pi_models_and_marks_agy_unsupported() {
+    fn claude_task_offers_pi_and_agy_models() {
         let mut c = Chooser::new(
             ("s".into(), "w".into()),
             "switchyard/demo".into(),
@@ -324,11 +324,36 @@ mod tests {
         assert!(c.question().unwrap().contains("Replaces the running agent"));
         assert_eq!(c.key(key(KeyCode::Enter)), Outcome::Switch("pi".into()));
 
-        // Last entry is agy, refused with a clear message.
+        // Last entry is an agy model, confirmed and switched cleanly.
         c.key(key(KeyCode::End));
+        assert_eq!(c.key(key(KeyCode::Enter)), Outcome::Stay);
+        assert!(c.question().unwrap().contains("in agy:"));
         match c.key(key(KeyCode::Enter)) {
-            Outcome::Refuse(why) => assert!(why.contains("agy") && why.contains("Atuin"), "{why}"),
-            other => panic!("expected Refuse for agy, got {other:?}"),
+            Outcome::Switch(spec) => assert!(spec.starts_with("agy:"), "{spec}"),
+            other => panic!("expected Switch to agy, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn agy_task_offers_claude_and_pi_models() {
+        let mut c = Chooser::new(
+            ("s".into(), "w".into()),
+            "switchyard/agy-demo".into(),
+            "agy".into(),
+            "gemini-4-neon".into(),
+            false,
+        );
+        // First entry is claude default; last entry is a pi model.
+        assert_eq!(c.key(key(KeyCode::Enter)), Outcome::Stay);
+        assert!(c.question().unwrap().contains("in claude?"));
+        assert_eq!(c.key(key(KeyCode::Enter)), Outcome::Switch("claude".into()));
+
+        c.key(key(KeyCode::End));
+        assert_eq!(c.key(key(KeyCode::Enter)), Outcome::Stay);
+        assert!(c.question().unwrap().contains("in pi:"));
+        match c.key(key(KeyCode::Enter)) {
+            Outcome::Switch(spec) => assert!(spec.starts_with("pi:"), "{spec}"),
+            other => panic!("expected Switch to pi, got {other:?}"),
         }
     }
 
@@ -382,7 +407,8 @@ mod tests {
         assert!(text.contains("Switch harness"), "{text}");
         assert!(text.contains("from claude:opus"), "{text}");
         assert!(text.contains("pi"), "{text}");
-        assert!(text.contains("not supported by Atuin"), "{text}");
+        assert!(text.contains("agy"), "{text}");
+        assert!(!text.contains("not supported by Atuin"), "{text}");
 
         c.key(key(KeyCode::Enter));
         term.draw(|f| c.draw(f, f.area(), &p)).unwrap();

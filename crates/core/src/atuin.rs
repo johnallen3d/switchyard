@@ -15,8 +15,8 @@
 //!
 //! The personal profile's threads live in the default store (`atuin`), the
 //! work profile's in its own (`atuin-work`, which system-config installs with
-//! its `ATUIN_HOME`). Other profiles (such as `notes` / `pi-notes`) and
-//! Antigravity (`agy`) are neither captured nor valid `--in` targets.
+//! its `ATUIN_HOME`). Other profiles (such as `notes` / `pi-notes`) are
+//! neither captured nor valid `--in` targets.
 
 use std::io::Read as _;
 use std::path::Path;
@@ -102,11 +102,13 @@ impl Store {
 }
 
 /// Switchyard's harness name for an Atuin harness name (`claude-code` →
-/// `claude`), falling back to the raw name for other harnesses.
+/// `claude`, `antigravity` → `agy`), falling back to the raw name for other
+/// harnesses.
 #[must_use]
 pub fn switchyard_harness(atuin_harness: &str) -> &str {
     match atuin_harness {
         "claude-code" => "claude",
+        "antigravity" => "agy",
         other => other,
     }
 }
@@ -115,7 +117,7 @@ pub fn switchyard_harness(atuin_harness: &str) -> &str {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SearchHit {
     pub store: Store,
-    /// Switchyard harness name (`claude`, `pi`, or Atuin's raw name).
+    /// Switchyard harness name (`claude`, `pi`, `agy`, or Atuin's raw name).
     pub harness: String,
     /// Agent session ID, which maps back to a Switchyard task's `agent_session`.
     pub session_id: String,
@@ -174,7 +176,7 @@ pub struct ThreadEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadDetail {
     pub store: Store,
-    /// Switchyard harness name (`claude`, `pi`, or Atuin's raw name).
+    /// Switchyard harness name (`claude`, `pi`, `agy`, or Atuin's raw name).
     pub harness: String,
     pub session_id: String,
     pub atuin_id: String,
@@ -190,12 +192,13 @@ pub struct ThreadDetail {
 }
 
 /// Atuin's harness name for a Switchyard harness, when Atuin supports it both
-/// for thread capture and as a `--in` target. Antigravity (`agy`) is neither.
+/// for thread capture and as a `--in` target.
 #[must_use]
 pub fn harness_name(harness: &str) -> Option<&'static str> {
     match harness {
         "claude" => Some("claude-code"),
         "pi" => Some("pi"),
+        "agy" => Some("antigravity"),
         _ => None,
     }
 }
@@ -276,24 +279,31 @@ pub fn parse_host_id(output: &str) -> Option<String> {
     })
 }
 
-/// Whether an Atuin error says the local copy of the thread diverged from
-/// sync and requires `--switch` / `--branch` / `--as-is`.
+/// Whether an Atuin error says the local copy of the thread is behind or
+/// diverged from sync and requires `--switch` / `--fork` / `--branch` /
+/// `--as-is`.
 #[must_use]
 pub fn needs_branch_switch(err: &str) -> bool {
     err.contains("--switch")
         || err.contains("--branch")
         || err.contains("--as-is")
+        || err.contains("--fork")
         || err.contains("diverged")
 }
 
 /// Restore agent session `id` on this host after syncing for a cross-host
-/// move, into `worktree`.
+/// move, into `worktree`, returning the session ID to resume on this host.
 ///
 /// Unlike `restore`, this also handles a thread that already exists on this
-/// host and diverged from `source_host_id` by switching it in place to
-/// `@<source_host_id>` via `--switch` (never silently falling back to
-/// `--as-is`, which would drop the source host's newer turns), and verifies
-/// that the harness transcript now exists for `worktree`.
+/// host and is behind or diverged from `source_host_id`:
+/// - For harnesses Atuin can switch in place (`claude`, `pi`), retries with
+///   `--switch` to `@<source_host_id>` (never silently falling back to
+///   `--as-is`, which would drop the source host's newer turns) and keeps `id`.
+/// - For Antigravity (`agy`), whose conversation database cannot be appended to
+///   or switched in place, retries with `--fork` from `@<source_host_id>` and
+///   returns the newly forked conversation ID.
+///
+/// Verifies that the restored harness transcript/database exists for `worktree`.
 ///
 /// # Errors
 ///
@@ -307,7 +317,7 @@ pub fn restore_for_move(
     worktree: &Path,
     id: &str,
     source_host_id: Option<&str>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let (program, atuin_harness) = move_plan(profile, harness)?;
     if id.is_empty() || id.starts_with('-') {
         return Err(format!("{id} isn't a session ID"));
@@ -323,30 +333,41 @@ pub fn restore_for_move(
         worktree,
         &missing,
     );
-    match first {
-        Ok(_) => {}
+    let restored_id = match first {
+        Ok(_) => id.to_string(),
         Err(err) if needs_branch_switch(&err) => {
             let branch_ref = source_host_id
                 .filter(|s| !s.is_empty())
                 .map(|s| format!("@{s}"));
-            let args: Vec<&str> = match branch_ref.as_deref() {
-                Some(b) => vec![
-                    "threads", "resume", "--print", "--switch", "--branch", b, id,
-                ],
-                None => vec!["threads", "resume", "--print", "--switch", id],
-            };
-            run_atuin(program, &args, env, worktree, &missing)
-                .map_err(|second| if second == missing { err } else { second })?;
+            if harness == "agy" {
+                let args: Vec<&str> = match branch_ref.as_deref() {
+                    Some(b) => vec!["threads", "resume", "--print", "--fork", "--branch", b, id],
+                    None => vec!["threads", "resume", "--print", "--fork", id],
+                };
+                let stdout = run_atuin(program, &args, env, worktree, &missing)
+                    .map_err(|second| if second == missing { err } else { second })?;
+                parse_printed_session(&stdout, harness)?
+            } else {
+                let args: Vec<&str> = match branch_ref.as_deref() {
+                    Some(b) => vec![
+                        "threads", "resume", "--print", "--switch", "--branch", b, id,
+                    ],
+                    None => vec!["threads", "resume", "--print", "--switch", id],
+                };
+                run_atuin(program, &args, env, worktree, &missing)
+                    .map_err(|second| if second == missing { err } else { second })?;
+                id.to_string()
+            }
         }
         Err(err) => return Err(err),
-    }
+    };
     let here = worktree.display().to_string();
-    if !session_exists_with_env(harness, env, &here, id) {
+    if !session_exists_with_env(harness, env, &here, &restored_id) {
         return Err(format!(
-            "{program} restored {harness} session {id}, but not for {here}"
+            "{program} restored {harness} session {restored_id}, but not for {here}"
         ));
     }
-    Ok(())
+    Ok(restored_id)
 }
 
 /// `restore_for_move` on this host.
@@ -360,7 +381,7 @@ pub fn restore_for_move_here(
     worktree: &Path,
     id: &str,
     source_host_id: Option<&str>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     restore_for_move(profile, harness, &[], worktree, id, source_host_id)
 }
 
@@ -381,7 +402,7 @@ pub fn switch_plan(
     let src =
         harness_name(source).ok_or_else(|| format!("Atuin doesn't capture {source} sessions"))?;
     let dst = harness_name(target).ok_or_else(|| {
-        format!("Atuin doesn't support {target} as a target harness (claude and pi only)")
+        format!("Atuin doesn't support {target} as a target harness (claude, pi, and agy only)")
     })?;
     if source == target {
         return Err(format!("already running in {source}"));
@@ -699,9 +720,9 @@ pub fn parse_search_json(store: Store, json: &str) -> Result<Vec<SearchHit>, Str
 
 /// Search one Atuin `store` (`atuin` or `atuin-work`) read-only for `query`.
 ///
-/// `harness`, when `Some`, is a Switchyard harness name (`claude` or `pi`)
-/// translated through [`harness_name`] for `--harness`. `limit` caps hits per
-/// store (0 for unbounded).
+/// `harness`, when `Some`, is a Switchyard harness name (`claude`, `pi`, or
+/// `agy`) translated through [`harness_name`] for `--harness`. `limit` caps
+/// hits per store (0 for unbounded).
 ///
 /// # Errors
 ///
@@ -978,13 +999,22 @@ fn summarize_tool_call(name: &str, raw_input: &Value) -> String {
     let detail = if let Some(map) = obj {
         let preferred = [
             "command",
+            "CommandLine",
             "file_path",
             "path",
+            "Path",
+            "TargetFile",
+            "AbsolutePath",
+            "DirectoryPath",
+            "SearchPath",
             "pattern",
             "url",
             "query",
+            "Query",
             "description",
+            "toolSummary",
             "prompt",
+            "Prompt",
             "skill",
             "code",
         ]
@@ -1195,13 +1225,14 @@ fn run_atuin_detailed(
     ))
 }
 
-/// Extract the new session ID from `atuin threads resume --print --in ...`
-/// stdout: `claude --resume ID` or `pi --session PATH` (whose filename stem
-/// ends with `_ID`).
-fn parse_printed_session(stdout: &str, target_harness: &str) -> Result<String, String> {
+/// Extract the new session ID from `atuin threads resume --print ...`
+/// stdout: `claude --resume ID`, `pi --session PATH` (whose filename stem
+/// ends with `_ID`), or `agy --conversation ID`.
+pub(crate) fn parse_printed_session(stdout: &str, target_harness: &str) -> Result<String, String> {
     let flag = match target_harness {
         "claude" => "--resume",
         "pi" => "--session",
+        "agy" => "--conversation",
         _ => return Err(format!("unsupported target harness {target_harness}")),
     };
     let value = flag_arg(stdout, flag)
@@ -1301,25 +1332,30 @@ mod tests {
         let store = |p, h| Some((store_program(p)?, harness_name(h)?));
         assert_eq!(store("personal", "claude"), Some(("atuin", "claude-code")));
         assert_eq!(store("personal", "pi"), Some(("atuin", "pi")));
+        assert_eq!(store("personal", "agy"), Some(("atuin", "antigravity")));
         assert_eq!(store("", "claude"), Some(("atuin", "claude-code")));
+        assert_eq!(store("", "agy"), Some(("atuin", "antigravity")));
         assert_eq!(store("work", "claude"), Some(("atuin-work", "claude-code")));
         assert_eq!(store("work", "pi"), Some(("atuin-work", "pi")));
+        assert_eq!(store("work", "agy"), Some(("atuin-work", "antigravity")));
         assert_eq!(store("notes", "pi"), None);
     }
 
     #[test]
-    fn antigravity_is_neither_captured_nor_a_target() {
-        assert_eq!(harness_name("agy"), None);
-        assert!(restore("personal", "agy", &[], Path::new("/"), "x").is_err());
+    fn switch_plan_supports_claude_pi_and_agy_and_rejects_unknown_or_uncaptured() {
+        assert_eq!(harness_name("agy"), Some("antigravity"));
+        assert_eq!(switchyard_harness("antigravity"), "agy");
+        assert_eq!(harness_name("codex"), None);
+        assert!(restore("personal", "codex", &[], Path::new("/"), "x").is_err());
         assert!(
-            switch_plan("personal", "agy", "pi")
+            switch_plan("personal", "codex", "pi")
                 .unwrap_err()
-                .contains("doesn't capture agy")
+                .contains("doesn't capture codex")
         );
         assert!(
-            switch_plan("personal", "claude", "agy")
+            switch_plan("personal", "claude", "codex")
                 .unwrap_err()
-                .contains("doesn't support agy as a target")
+                .contains("doesn't support codex as a target")
         );
         assert!(
             switch_plan("notes", "pi", "claude")
@@ -1336,8 +1372,20 @@ mod tests {
             Ok(("atuin", "claude-code", "pi"))
         );
         assert_eq!(
+            switch_plan("personal", "claude", "agy"),
+            Ok(("atuin", "claude-code", "antigravity"))
+        );
+        assert_eq!(
+            switch_plan("personal", "agy", "pi"),
+            Ok(("atuin", "antigravity", "pi"))
+        );
+        assert_eq!(
             switch_plan("work", "pi", "claude"),
             Ok(("atuin-work", "pi", "claude-code"))
+        );
+        assert_eq!(
+            switch_plan("work", "agy", "claude"),
+            Ok(("atuin-work", "antigravity", "claude-code"))
         );
     }
 
@@ -1358,8 +1406,20 @@ mod tests {
         assert_eq!(parse_printed_session(quoted_pi, "pi").unwrap(), "abc-123");
         let escaped_pi = "cd -- /r && pi --session /p/my\\ dir/2026-11-24_def-456.jsonl\n";
         assert_eq!(parse_printed_session(escaped_pi, "pi").unwrap(), "def-456");
+        let agy =
+            "cd -- /r/.worktrees/x && agy --conversation c5efc5c4-6406-4ebd-9d32-2f4e90314063\n";
+        assert_eq!(
+            parse_printed_session(agy, "agy").unwrap(),
+            "c5efc5c4-6406-4ebd-9d32-2f4e90314063"
+        );
+        let agy_with_note = "atuin: forked into a new Antigravity session\ncd -- '/r/my repo' && agy --conversation 'c5efc5c4-6406-4ebd-9d32-2f4e90314063'\n";
+        assert_eq!(
+            parse_printed_session(agy_with_note, "agy").unwrap(),
+            "c5efc5c4-6406-4ebd-9d32-2f4e90314063"
+        );
         assert!(parse_printed_session("cd -- /r && claude", "claude").is_err());
-        assert!(parse_printed_session(pi, "agy").is_err());
+        assert!(parse_printed_session("cd -- /r && agy", "agy").is_err());
+        assert!(parse_printed_session(pi, "codex").is_err());
     }
 
     #[test]
@@ -1372,20 +1432,31 @@ mod tests {
     }
 
     #[test]
-    fn move_plan_allows_personal_captured_harnesses_and_refuses_work_notes_agy() {
+    fn move_plan_allows_personal_captured_harnesses_and_refuses_work_notes_and_unknown() {
         assert_eq!(
             move_plan("personal", "claude"),
             Ok(("atuin", "claude-code"))
         );
         assert_eq!(move_plan("personal", "pi"), Ok(("atuin", "pi")));
+        assert_eq!(move_plan("personal", "agy"), Ok(("atuin", "antigravity")));
         assert_eq!(move_plan("", "claude"), Ok(("atuin", "claude-code")));
+        assert_eq!(move_plan("", "agy"), Ok(("atuin", "antigravity")));
         let work_err = move_plan("work", "claude").unwrap_err();
         assert!(
             work_err.contains("atuin-work") && work_err.contains("not synced"),
             "{work_err}"
         );
+        let work_agy_err = move_plan("work", "agy").unwrap_err();
+        assert!(
+            work_agy_err.contains("atuin-work") && work_agy_err.contains("not synced"),
+            "{work_agy_err}"
+        );
         assert!(move_plan("notes", "pi").unwrap_err().contains("notes"));
-        assert!(move_plan("personal", "agy").unwrap_err().contains("agy"));
+        assert!(
+            move_plan("personal", "codex")
+                .unwrap_err()
+                .contains("codex")
+        );
     }
 
     #[test]
@@ -1399,6 +1470,9 @@ mod tests {
         assert!(needs_branch_switch("use --switch or --as-is"));
         assert!(needs_branch_switch(
             "thread diverged on another host; pass --branch"
+        ));
+        assert!(needs_branch_switch(
+            "Antigravity's conversation store can't be written to: use --fork"
         ));
         assert!(!needs_branch_switch("no claude-code thread abc in atuin"));
     }
@@ -1442,7 +1516,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_search_json_for_claude_and_pi_and_validates_match_ranges() {
+    fn parses_search_json_for_claude_pi_and_agy_and_validates_match_ranges() {
         let json = r#"[
           {
             "session": {
@@ -1478,10 +1552,27 @@ mod tests {
               "last_reply": "wrap complete"
             },
             "score": 4.2
+          },
+          {
+            "session": {
+              "harness": "antigravity",
+              "session_id": "c5efc5c4-6406-4ebd-9d32-2f4e90314063",
+              "atuin_id": "01a21b9a000070008000000000000001",
+              "cwd": "/home/johna/dev/src/playground/switchyard/.worktrees/agy-demo",
+              "git_branch": "feature/agy-demo",
+              "model": "gemini-4-neon",
+              "started_at": "2026-12-03T10:00:00+00:00",
+              "updated_at": "2026-12-03T10:15:00+00:00",
+              "message_count": 12,
+              "title": "Antigravity check",
+              "preview": "check atuin",
+              "last_reply": "All set."
+            },
+            "score": 3.1
           }
         ]"#;
         let hits = parse_search_json(Store::Work, json).unwrap();
-        assert_eq!(hits.len(), 2);
+        assert_eq!(hits.len(), 3);
         assert_eq!(hits[0].store, Store::Work);
         assert_eq!(hits[0].harness, "claude");
         assert_eq!(hits[0].session_id, "fcc83b5d-647a-444e-98e0-5085a2ebf1d0");
@@ -1497,6 +1588,11 @@ mod tests {
         assert_eq!(hits[1].title, "");
         assert_eq!(hits[1].git_branch, "");
         assert_eq!(hits[1].first_prompt, "first pi prompt");
+
+        assert_eq!(hits[2].store, Store::Work);
+        assert_eq!(hits[2].harness, "agy");
+        assert_eq!(hits[2].session_id, "c5efc5c4-6406-4ebd-9d32-2f4e90314063");
+        assert_eq!(hits[2].title, "Antigravity check");
 
         assert_eq!(
             parse_search_json(Store::Personal, "[]").unwrap(),
@@ -1645,7 +1741,9 @@ mod tests {
                             "input": "{\"command\":\"cargo test --workspace\\necho done\",\"description\":\"Run workspace tests\"}"
                         },
                         {"type": "tool_call", "id": "tc2", "name": "Read", "input": {"file_path": "/repo/src/lib.rs"}},
-                        {"type": "tool_call", "id": "tc3", "name": "NoArgs", "input": "{}"}
+                        {"type": "tool_call", "id": "tc3", "name": "NoArgs", "input": "{}"},
+                        {"type": "tool_call", "id": "tc4", "name": "run_command", "input": {"Cwd": "/repo", "CommandLine": "cargo clippy --workspace", "WaitMsBeforeAsync": 5000}},
+                        {"type": "tool_call", "id": "tc5", "name": "read_file", "input": {"StartLine": 1, "Path": "/repo/crates/core/src/atuin.rs"}}
                     ]
                 },
                 {"role": "tool", "content": [{"type": "tool_result", "content": "ok"}]},
@@ -1671,7 +1769,7 @@ mod tests {
         assert!(detail.updated_at > detail.started_at);
         assert_eq!(detail.message_count, 9);
 
-        assert_eq!(detail.entries.len(), 6);
+        assert_eq!(detail.entries.len(), 8);
         assert_eq!(
             detail.entries[0],
             ThreadEntry {
@@ -1690,7 +1788,15 @@ mod tests {
         assert_eq!(detail.entries[3].text, "Read: /repo/src/lib.rs");
         assert_eq!(detail.entries[4].text, "NoArgs");
         assert_eq!(
-            detail.entries[5],
+            detail.entries[5].text,
+            "run_command: cargo clippy --workspace"
+        );
+        assert_eq!(
+            detail.entries[6].text,
+            "read_file: /repo/crates/core/src/atuin.rs"
+        );
+        assert_eq!(
+            detail.entries[7],
             ThreadEntry {
                 kind: "note",
                 text: "Summarized progress while away.".into(),

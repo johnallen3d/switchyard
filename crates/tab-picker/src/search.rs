@@ -7,9 +7,9 @@
 //! query to Atuin in the background (both stores in parallel when the profile
 //! filter is `all`, or only the selected store); results stay labelled by
 //! store (`personal` vs `work`) and are never copied across stores. `⇥` or
-//! `⌃F` cycles the `--harness` filter (`all`, `claude`, `pi`), `⌃O` cycles
-//! the store/profile filter (`all`, `personal`, `work`), and `⌃R` re-runs the
-//! current query.
+//! `⌃F` cycles the `--harness` filter (`all`, `claude`, `pi`, `agy`), `⌃O`
+//! cycles the store/profile filter (`all`, `personal`, `work`), and `⌃R`
+//! re-runs the current query.
 //!
 //! On a highlighted result mapped to a Switchyard task: Enter opens it in
 //! Inbox (live task) or Archive (ended task), `⌘⏎` or `r` jumps directly to a
@@ -42,14 +42,15 @@ const ROW_LINES: usize = 3;
 /// highlighted match's detail on the right.
 const SPLIT_MIN_WIDTH: u16 = 90;
 
-/// Which Atuin harness to filter `--harness` by (`all`, `claude`, or `pi`).
-/// Antigravity (`agy`) is not captured by Atuin.
+/// Which Atuin harness to filter `--harness` by (`all`, `claude`, `pi`, or
+/// `agy`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HarnessFilter {
     #[default]
     All,
     Claude,
     Pi,
+    Agy,
 }
 
 impl HarnessFilter {
@@ -58,7 +59,8 @@ impl HarnessFilter {
         match self {
             HarnessFilter::All => HarnessFilter::Claude,
             HarnessFilter::Claude => HarnessFilter::Pi,
-            HarnessFilter::Pi => HarnessFilter::All,
+            HarnessFilter::Pi => HarnessFilter::Agy,
+            HarnessFilter::Agy => HarnessFilter::All,
         }
     }
 
@@ -69,6 +71,7 @@ impl HarnessFilter {
             HarnessFilter::All => None,
             HarnessFilter::Claude => Some("claude"),
             HarnessFilter::Pi => Some("pi"),
+            HarnessFilter::Agy => Some("agy"),
         }
     }
 
@@ -124,13 +127,13 @@ pub fn help_section() -> crate::help::Section {
             ("⌘⏎ r", "jump to live task's tab, or resume ended task"),
             ("/", "focus the query box to edit"),
             ("esc", "leave the query box for results"),
-            ("⇥ ⌃F", "cycle harness filter (all, claude, pi)"),
+            ("⇥ ⌃F", "cycle harness filter (all, claude, pi, agy)"),
             ("⌃O", "cycle store filter (all, personal, work)"),
             ("⌃R", "run the search again"),
             ("⌃B", "work items: open, read, comment, close, mark ready"),
             (
                 "⌃E",
-                "continue mapped task in another harness (claude ↔ pi)",
+                "continue mapped task in another harness (claude, pi, agy)",
             ),
             ("⌃H", "move mapped task to another compatible host"),
             ("⌃Y", "copy store, harness, session ID and folder"),
@@ -152,7 +155,7 @@ pub struct Search {
     pub last_query: String,
     /// Whether the search bar has focus for typing.
     pub typing: bool,
-    /// `--harness` filter (`all` / `claude` / `pi`).
+    /// `--harness` filter (`all` / `claude` / `pi` / `agy`).
     pub harness: HarnessFilter,
     /// Combined hits from the queried store(s), sorted by score.
     pub hits: Vec<SearchHit>,
@@ -890,7 +893,7 @@ fn draw_welcome(f: &mut Frame, area: Rect, p: &Palette, stores: &[Store]) {
             ]),
             Line::from(""),
             Line::styled(
-                "Claude and Pi sessions are captured; agy and notes aren't",
+                "Claude, Pi, and agy sessions are captured; notes aren't",
                 Style::new().fg(p.muted),
             ),
         ],
@@ -1503,6 +1506,8 @@ mod tests {
         assert_eq!(s.harness, HarnessFilter::Claude);
         assert_eq!(s.key(ctrl('f'), &tasks, 10), Outcome::RunSearch);
         assert_eq!(s.harness, HarnessFilter::Pi);
+        assert_eq!(s.key(key(KeyCode::Tab), &tasks, 10), Outcome::RunSearch);
+        assert_eq!(s.harness, HarnessFilter::Agy);
         assert_eq!(s.key(key(KeyCode::Tab), &tasks, 10), Outcome::RunSearch);
         assert_eq!(s.harness, HarnessFilter::All);
 
