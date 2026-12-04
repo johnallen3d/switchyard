@@ -418,21 +418,11 @@ pub fn brief_summary(brief: &ExecutiveBrief, now: u64) -> String {
 }
 
 /// Full styled rendering of an `ExecutiveBrief` for `Lens::Brief` and tabless
-/// or ended tasks.
+/// or ended tasks (the pane's header line already displays [`brief_summary`]).
 #[must_use]
-pub fn brief_lines(
-    brief: &ExecutiveBrief,
-    width: usize,
-    now: u64,
-    p: &Palette,
-) -> Vec<Line<'static>> {
+pub fn brief_lines(brief: &ExecutiveBrief, width: usize, p: &Palette) -> Vec<Line<'static>> {
     let w = width.max(1);
     let mut out: Vec<Line<'static>> = Vec::new();
-    let meta = brief_summary(brief, now);
-    if !meta.is_empty() {
-        out.push(Line::styled(meta, Style::new().fg(p.muted)));
-        out.push(Line::default());
-    }
     render_brief_sections(&mut out, brief, w, p, SectionOrder::DescriptionFirst);
     out
 }
@@ -784,9 +774,12 @@ mod tests {
             generated_at: 1000,
             source: "settled".into(),
         };
-        let rendered: Vec<String> = brief_lines(&brief, 60, 1120, &p).iter().map(text).collect();
-        assert!(rendered[0].contains("settled"));
-        assert!(rendered.iter().any(|l| l == "Behavior changed"));
+        assert_eq!(
+            brief_summary(&brief, 1120),
+            "settled · 2m · 1 check · 1 risk"
+        );
+        let rendered: Vec<String> = brief_lines(&brief, 60, &p).iter().map(text).collect();
+        assert_eq!(rendered[0], "Behavior changed");
         assert!(!rendered.iter().any(|l| l == "Files touched"));
         assert!(
             rendered
@@ -837,7 +830,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let lines = brief_lines(&brief, 34, 0, &p);
+        let lines = brief_lines(&brief, 34, &p);
         let rows: Vec<String> = lines.iter().map(text).collect();
         assert!(rows.iter().all(|r| str_width(r) <= 34), "{rows:?}");
         // Raw markdown syntax and link URLs must not leak.
@@ -909,7 +902,7 @@ mod tests {
             shortcuts_risks: vec!["| --- | --- |".into(), "---".into()],
             ..Default::default()
         };
-        let lines = brief_lines(&brief, 60, 0, &p);
+        let lines = brief_lines(&brief, 60, &p);
         let rows: Vec<String> = lines.iter().map(text).collect();
         assert_eq!(
             rows,
@@ -938,7 +931,7 @@ mod tests {
         };
         assert_eq!(brief_summary(&brief, 0), "3 checks");
 
-        let lines = brief_lines(&brief, 60, 0, &p);
+        let lines = brief_lines(&brief, 60, &p);
         let rows: Vec<String> = lines.iter().map(text).collect();
         assert!(
             rows.contains(&"✓ cargo test --workspace".to_string()),
@@ -1001,7 +994,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let lines = brief_lines(&brief, 56, 0, &p);
+        let lines = brief_lines(&brief, 56, &p);
         let rows: Vec<String> = lines.iter().map(text).collect();
         // Pure file-header and short lead-in stubs are dropped; no raw links/markdown leak.
         for r in &rows {

@@ -2589,6 +2589,9 @@ impl App {
         self.move_host = None;
         self.snooze = None;
         self.close_reply();
+        if view != self.view {
+            self.leave_scrollback();
+        }
         self.view = view;
         self.usage.offset = 0;
         // A search typed here carries over; an empty one ends.
@@ -3647,6 +3650,9 @@ impl App {
         if self.view == View::Archive && self.archive_jump(k, ctrl || alt) {
             return;
         }
+        if self.list_preview_scroll_key(k, shift) {
+            return;
+        }
         match k.code {
             // standalone_key acts on ctrl-r and ctrl-t.
             KeyCode::Char('z') if ctrl => self.open_snooze(),
@@ -3717,7 +3723,9 @@ impl App {
             // `/` focuses the search box; until then, letters do nothing.
             KeyCode::Char('/') if !ctrl && !alt && !self.searching => {
                 // Searching brings back the list it searches.
-                self.expanded = false;
+                if self.view == View::Inbox {
+                    self.expanded = false;
+                }
                 self.searching = true;
             }
             KeyCode::Char(c) if !ctrl && !alt && self.searching => {
@@ -3725,22 +3733,6 @@ impl App {
                 self.moved();
                 self.refilter();
             }
-            // Shift scrolling back through the transcript, as the arrows
-            // do with it expanded, goes into scrollback; it is already at
-            // its end.
-            KeyCode::Up | KeyCode::PageUp if shift || self.expanded => {
-                self.enter_scrollback(Some(k));
-            }
-            KeyCode::Home if self.expanded => self.enter_scrollback(Some(k)),
-            // The changes start at their top, so forward goes into
-            // scrollback as back does.
-            KeyCode::Down | KeyCode::PageDown | KeyCode::End
-                if (shift || self.expanded) && self.lens != changes::Lens::Transcript =>
-            {
-                self.enter_scrollback(Some(k));
-            }
-            KeyCode::Down | KeyCode::PageDown if shift || self.expanded => {}
-            KeyCode::End if self.expanded => {}
             KeyCode::Up if alt => self.jump_group(false),
             KeyCode::Down if alt => self.jump_group(true),
             KeyCode::Right if self.view == View::Inbox => self.unfold(),
@@ -3753,6 +3745,29 @@ impl App {
             KeyCode::End => self.edge(true),
             _ => {}
         }
+    }
+
+    /// Arrow and page keys that enter preview scrollback instead of moving
+    /// the list: Shift-scroll over any scrollable preview, or plain movement
+    /// while Inbox's preview is expanded. Returns whether `k` was handled.
+    fn list_preview_scroll_key(&mut self, k: KeyEvent, shift: bool) -> bool {
+        let expanded = self.preview_expanded();
+        let shift_scroll = shift && self.can_scrollback();
+        if !expanded && !shift_scroll {
+            return false;
+        }
+        let from_top = self.lens != changes::Lens::Transcript || self.preview_want().is_none();
+        match k.code {
+            KeyCode::Up | KeyCode::PageUp => self.enter_scrollback(Some(k)),
+            KeyCode::Home if expanded => self.enter_scrollback(Some(k)),
+            KeyCode::Down | KeyCode::PageDown | KeyCode::End if from_top => {
+                self.enter_scrollback(Some(k));
+            }
+            KeyCode::Down | KeyCode::PageDown => {}
+            KeyCode::End if expanded => {}
+            _ => return false,
+        }
+        true
     }
 
     /// Escape in a list view: leave search first, else dismiss a non-progress
@@ -3808,6 +3823,13 @@ impl App {
         self.refilter();
     }
 
+    /// Whether Inbox's preview is expanded (`ctrl-s`), hiding its list or
+    /// sidebar. `self.expanded` is Inbox-only so switching to Archive (or
+    /// another view) never hides its list or hijacks its navigation keys.
+    fn preview_expanded(&self) -> bool {
+        self.expanded && self.view == View::Inbox
+    }
+
     fn can_scrollback(&self) -> bool {
         self.view == View::Inbox || self.tabless_brief_pane().is_some()
     }
@@ -3861,13 +3883,13 @@ impl App {
         }
         let Some(pane) = self.preview_want() else {
             let (_, brief) = self.tabless_brief_pane()?;
-            let lines = changes::brief_lines(brief, usize::from(width), self.now, &p);
+            let lines = changes::brief_lines(brief, usize::from(width), &p);
             let text = lines.iter().map(scrollback::line_text).collect();
             return Some((text, scrollback::Nav::default()));
         };
         if self.lens == changes::Lens::Brief {
             let brief = self.saved_brief()?;
-            let lines = changes::brief_lines(brief, usize::from(width), self.now, &p);
+            let lines = changes::brief_lines(brief, usize::from(width), &p);
             let text = lines.iter().map(scrollback::line_text).collect();
             return Some((text, scrollback::Nav::default()));
         }
@@ -4449,7 +4471,7 @@ impl App {
             };
             self.search.draw(f, body, &ctx);
         } else if let Some((list, pane)) = self.preview_split(body) {
-            if self.expanded {
+            if self.preview_expanded() {
                 // Page keys page through the preview.
                 self.list_area = pane;
             } else {
@@ -4487,7 +4509,7 @@ impl App {
         if self.view != View::Inbox && !show_archive_brief {
             return None;
         }
-        if self.expanded && self.view == View::Inbox {
+        if self.preview_expanded() {
             return Some((Rect { height: 0, ..body }, body));
         }
         let replying = self.reply.is_some() || self.question.is_some();
@@ -4672,8 +4694,13 @@ impl App {
     ) {
         let p = self.p;
         let p = &p;
-        let [head, screen] =
-            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+        let gap = u16::from(area.height > 2);
+        let [head, _, screen] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(gap),
+            Constraint::Min(0),
+        ])
+        .areas(area);
         let text = Rect {
             width: screen.width.saturating_sub(2),
             ..screen
@@ -4717,7 +4744,7 @@ impl App {
             let msg = vec![Line::styled("No brief yet", Style::new().fg(p.muted))];
             return draw::centered(f, screen, msg);
         };
-        let lines = changes::brief_lines(brief, usize::from(text.width), self.now, p);
+        let lines = changes::brief_lines(brief, usize::from(text.width), p);
         self.render_top_lines(f, screen, text, &lines);
     }
 
@@ -11283,6 +11310,90 @@ mod tests {
             "{archive_screen}"
         );
         assert!(archive_screen.contains("stop_task"), "{archive_screen}");
+        // Header summary should appear once (not repeated as the first body line).
+        assert_eq!(
+            archive_screen.matches("stop_task · 2m").count(),
+            1,
+            "{archive_screen}"
+        );
+    }
+
+    #[test]
+    fn expanded_inbox_does_not_hide_archive_list_or_hijack_archive_keys() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = App::new((String::new(), String::new()), View::Inbox);
+        app.follow = false;
+        app.now = 1_700_000_600;
+        app.paste(&format!(
+            "{}rows\nS\t-\tomarchy\ts1\tswitchyard\nT\tw1\tdone\tactive-tab\t~/repo\n",
+            protocol::DATA
+        ));
+        app.paste(&format!(
+            r#"{}tasks
+[{{"host":"omarchy","session_id":"s2","window_id":"w-newest",
+   "project":"notes","name":"newest-ended","branch":"feature/newest",
+   "worktree":"/r1","repo":"/r","ended_at":1700000540,"ended_reason":"archived",
+   "brief":{{"behavior_changed":["Wired classify-ingress into add-list-item"],
+             "generated_at":1700000540,"source":"stop_task"}}}},
+ {{"host":"omarchy","session_id":"s3","window_id":"w-older",
+   "project":"switchyard","name":"older-ended","branch":"feature/older",
+   "worktree":"/r2","repo":"/r","ended_at":1700000100,"ended_reason":"archived"}}]"#,
+            protocol::DATA
+        ));
+
+        let render = |app: &mut App| {
+            let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+            terminal.draw(|f| app.draw(f)).unwrap();
+            let buf = terminal.backend().buffer();
+            (0..30)
+                .map(|y| (0..100).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // Collapse the Inbox sidebar / expand preview with ctrl-s, then switch to Archive.
+        app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(app.expanded);
+        app.set_view(View::Archive);
+
+        let screen = render(&mut app);
+        // Both the Archive list (column header + rows) AND the brief preview render.
+        assert!(
+            screen.contains("project")
+                && screen.contains("newest-ended")
+                && screen.contains("older-ended"),
+            "Archive list should remain visible when Inbox is expanded:\n{screen}"
+        );
+        assert!(
+            screen.contains("Executive Brief")
+                && screen.contains("Wired classify-ingress into add-list-item"),
+            "Archive brief should still render:\n{screen}"
+        );
+        // Header metadata is not duplicated in the body.
+        assert_eq!(screen.matches("stop_task · 1m").count(), 1, "{screen}");
+
+        // Arrow keys still navigate the Archive list (not hijacked by Inbox's expanded flag).
+        assert_eq!(app.selected_item(), Some(Item::Task(0)));
+        app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.selected_item(), Some(Item::Task(1)));
+        assert!(app.scrollback.is_none());
+
+        // Moving back up selects the brief-bearing task; Shift+Down scrolls its top-anchored brief.
+        app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.selected_item(), Some(Item::Task(0)));
+        assert!(app.scrollback.is_none());
+        let _ = render(&mut app);
+        app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+        assert!(
+            app.scrollback.is_some(),
+            "Shift+Down should enter scrollback on Archive's top-anchored brief"
+        );
+
+        // Switching back to Inbox exits scrollback and preserves Inbox's expanded state.
+        app.set_view(View::Inbox);
+        assert!(app.scrollback.is_none());
+        assert!(app.expanded);
     }
 
     #[test]
