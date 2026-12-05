@@ -261,11 +261,13 @@ impl WorkersAiClient {
     ///
     /// Returns `None` when `[workers_ai].enabled = false` or when either
     /// environment variable is unset/blank.
+    /// The config is read fresh on each call, so a long-running server
+    /// notices updated settings.
     #[must_use]
     pub fn from_env() -> Option<Self> {
-        let settings = crate::config::load()
+        let settings = crate::config::read()
             .ok()
-            .map(|c| c.workers_ai.clone())
+            .map(|c| c.workers_ai)
             .unwrap_or_default();
         Self::from_env_with_settings(&settings)
     }
@@ -274,9 +276,9 @@ impl WorkersAiClient {
     /// `[workers_ai].route_complexity = false`.
     #[must_use]
     pub fn from_env_for_routing() -> Option<Self> {
-        let settings = crate::config::load()
+        let settings = crate::config::read()
             .ok()
-            .map(|c| c.workers_ai.clone())
+            .map(|c| c.workers_ai)
             .unwrap_or_default();
         if !settings.route_complexity {
             return None;

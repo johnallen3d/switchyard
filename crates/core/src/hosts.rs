@@ -24,9 +24,10 @@ pub struct Project {
 ///
 /// # Errors
 ///
-/// Fails when the config can't be loaded (see `config::load`).
+/// Fails when the config can't be read (see `config::read`), which happens
+/// on every call so a long-running server sees newly added projects.
 pub fn catalog() -> Result<Vec<Project>, String> {
-    Ok(config::load()?
+    Ok(config::read()?
         .projects
         .iter()
         .map(|p| {
@@ -57,7 +58,7 @@ pub const CONFIG: &str = "config";
 /// Linux dev hosts the picker offers (none when the config is unreadable).
 #[must_use]
 pub fn dev_hosts() -> Vec<String> {
-    config::load().map(|c| c.hosts.clone()).unwrap_or_default()
+    config::read().map(|c| c.hosts).unwrap_or_default()
 }
 
 /// Hosts `auto` chooses from for a project: its own `hosts`, else its
@@ -65,8 +66,8 @@ pub fn dev_hosts() -> Vec<String> {
 /// `resolve`.
 #[must_use]
 pub fn pool(project: &Project) -> Vec<String> {
-    match config::load() {
-        Ok(c) => pool_in(c, &project.hosts, &project.profile),
+    match config::read() {
+        Ok(c) => pool_in(&c, &project.hosts, &project.profile),
         Err(_) => project.hosts.clone(),
     }
 }
@@ -91,8 +92,8 @@ pub fn pool_in(config: &config::Config, hosts: &[String], profile: &str) -> Vec<
 /// work stays on the work hosts. "config" stays unresolved, as in `pool`.
 #[must_use]
 pub fn compatible(project: &Project) -> Vec<String> {
-    match config::load() {
-        Ok(c) => compatible_in(c, &project.hosts, &project.profile),
+    match config::read() {
+        Ok(c) => compatible_in(&c, &project.hosts, &project.profile),
         Err(_) => project.hosts.clone(),
     }
 }
@@ -131,8 +132,8 @@ pub fn resolve(host: &str) -> String {
 #[must_use]
 pub fn other_compatible(project: &Project, exclude_host: &str) -> Vec<String> {
     let control = config::control_host();
-    if let Ok(c) = config::load() {
-        return other_compatible_in(c, &project.hosts, &project.profile, exclude_host, &control);
+    if let Ok(c) = config::read() {
+        return other_compatible_in(&c, &project.hosts, &project.profile, exclude_host, &control);
     }
     let mut out = Vec::new();
     for h in &project.hosts {
