@@ -119,19 +119,23 @@ impl Default for Watchdog {
 }
 
 /// `[workers_ai]`: optional non-secret settings for Cloudflare Workers AI
-/// triage (`@cf/cloudflare/clef-flash`) and Executive Brief extraction
+/// triage (`@cf/cloudflare/clef-flash`), task complexity routing
+/// (`@cf/cloudflare/clef-flash`), and Executive Brief extraction
 /// (`@cf/cloudflare/clairic`).
 ///
 /// Secrets (`CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`) are never stored
 /// here; they are read from environment variables (e.g. injected via Doppler
 /// `notes`/`prd`). When credentials are absent, Workers AI calls are skipped
-/// and deterministic heuristics run cleanly.
+/// and deterministic heuristics / configured defaults run cleanly.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct WorkersAiSettings {
     /// Enable Workers AI calls when credentials are present in the environment.
     /// Defaults to `true`.
     pub enabled: bool,
+    /// Enable complexity-based model tiering on `spawn_task` ingress when
+    /// `enabled` is true and credentials are present. Defaults to `true`.
+    pub route_complexity: bool,
     /// Optional Cloudflare API base URL override (defaults to
     /// `https://api.cloudflare.com/client/v4`).
     pub api_base: String,
@@ -146,6 +150,7 @@ impl Default for WorkersAiSettings {
     fn default() -> Self {
         Self {
             enabled: true,
+            route_complexity: true,
             api_base: String::new(),
             triage_threshold: crate::workers_ai::DEFAULT_TRIAGE_THRESHOLD,
             timeout_secs: crate::workers_ai::DEFAULT_TIMEOUT_SECS,
@@ -443,5 +448,22 @@ mod tests {
         assert_eq!(custom.watchdog.stall_secs, 90);
         assert_eq!(custom.watchdog.cooldown_secs, 240);
         assert_eq!(custom.watchdog.max_retries, 5);
+    }
+
+    #[test]
+    fn workers_ai_route_complexity_defaults_true_and_parses_override() {
+        let defaults: Config = toml::from_str("").unwrap();
+        assert!(defaults.workers_ai.enabled);
+        assert!(defaults.workers_ai.route_complexity);
+
+        let disabled: Config = toml::from_str(
+            r"
+            [workers_ai]
+            route_complexity = false
+            ",
+        )
+        .unwrap();
+        assert!(disabled.workers_ai.enabled);
+        assert!(!disabled.workers_ai.route_complexity);
     }
 }

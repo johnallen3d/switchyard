@@ -2,9 +2,10 @@
 //!
 //! - [`@cf/cloudflare/clef-flash`](CLEF_FLASH_MODEL): single-pass calibrated
 //!   inbox / `read_task` triage into `{ready_to_wrap, needs_human_decision,
-//!   stuck_in_loop, blocked_on_prompt}`. Per `#1694` calibration, gating uses
-//!   the chosen option's `top_prob` (`probabilities[label]`), never Clef's
-//!   normalized-entropy `confidence` field.
+//!   stuck_in_loop, blocked_on_prompt}` and `0..3` task complexity scoring on
+//!   `spawn_task` ingress for System 2 model tiering. Per `#1694` calibration,
+//!   gating uses calibrated bucket probabilities (`top_prob` / cumulative tier
+//!   mass), never Clef's normalized-entropy `confidence` field.
 //! - [`@cf/cloudflare/clairic`](CLAIRIC_MODEL): structured Executive Brief
 //!   extraction (`{behavior_changed, failing_checks, root_cause,
 //!   open_questions}`) from git diffs, check output, and final agent messages,
@@ -44,6 +45,15 @@ pub const DEFAULT_MAX_P_NULL: f64 = 0.35;
 pub const DEFAULT_MIN_CLAIRIC_CONFIDENCE: f64 = 0.50;
 /// Default per-request HTTP timeout in seconds.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 10;
+/// Maximum expected `0..3` Clef score routed to the `Light` model tier.
+pub const DEFAULT_LIGHT_MAX_SCORE: f64 = 1.25;
+/// Minimum expected `0..3` Clef score reserved for the `Heavy` (default) tier.
+pub const DEFAULT_HEAVY_MIN_SCORE: f64 = 2.0;
+/// Minimum cumulative probability mass required before stepping down from a
+/// heavier tier (`P(0)+P(1) >= 0.75` for `Light`; `P(0)+P(1)+P(2) > 0.75` and
+/// `P(3) < 0.25` for `Standard`). Uncertain/bimodal distributions fail safe to
+/// `Heavy`.
+pub const DEFAULT_MIN_TIER_PROB: f64 = 0.75;
 
 /// Environment variable naming the Cloudflare account ID.
 pub const ENV_ACCOUNT_ID: &str = "CLOUDFLARE_ACCOUNT_ID";
@@ -54,6 +64,7 @@ pub const ENV_API_BASE: &str = "CLOUDFLARE_API_BASE";
 
 const MAX_TRIAGE_STATE_CHARS: usize = 8_000;
 const MAX_BRIEF_STATE_CHARS: usize = 16_000;
+const MAX_COMPLEXITY_PROMPT_CHARS: usize = 4_000;
 const MAX_DIFF_PATCH_CHARS: usize = 6_000;
 const MAX_MESSAGE_CHARS: usize = 3_000;
 
@@ -128,6 +139,47 @@ pub struct TriageResult {
     pub model: String,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub generated_at: u64,
+}
+
+/// System 2 model complexity tier derived from a `0..3` `@cf/cloudflare/clef-flash`
+/// score rubric on `spawn_task` ingress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComplexityTier {
+    /// Trivial or small scoped task (`0..1`): route to a fast, light model
+    /// (`haiku` / `gemini-3.8-flash-high`).
+    Light,
+    /// Moderate multi-file feature or scoped debugging (`~2`): route to a
+    /// balanced mid-tier model (`sonnet` / `gemini-4-neon-medium`).
+    Standard,
+    /// Complex, ambiguous, or uncertain task (`3` or tail-heavy): reserve the
+    /// configured default model (`opus` / `gemini-4-neon-high`).
+    Heavy,
+}
+
+impl ComplexityTier {
+    /// Canonical `snake_case` tier label for logs and JSON responses.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Standard => "standard",
+            Self::Heavy => "heavy",
+        }
+    }
+}
+
+/// Calibrated `0..3` complexity score returned by `@cf/cloudflare/clef-flash`
+/// on `spawn_task` ingress.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ComplexityScore {
+    /// Expected rubric score in `0.0..=3.0`.
+    pub score: f64,
+    pub tier: ComplexityTier,
+    /// Raw Clef normalized-entropy confidence (informational only).
+    pub confidence: f64,
+    pub probabilities: BTreeMap<String, f64>,
+    pub model: String,
 }
 
 /// Structured fields extracted from diffs, checks, and agent messages by
@@ -215,6 +267,24 @@ impl WorkersAiClient {
             .ok()
             .map(|c| c.workers_ai.clone())
             .unwrap_or_default();
+        Self::from_env_with_settings(&settings)
+    }
+
+    /// Construct a client for `spawn_task` complexity routing, also honoring
+    /// `[workers_ai].route_complexity = false`.
+    #[must_use]
+    pub fn from_env_for_routing() -> Option<Self> {
+        let settings = crate::config::load()
+            .ok()
+            .map(|c| c.workers_ai.clone())
+            .unwrap_or_default();
+        if !settings.route_complexity {
+            return None;
+        }
+        Self::from_env_with_settings(&settings)
+    }
+
+    fn from_env_with_settings(settings: &crate::config::WorkersAiSettings) -> Option<Self> {
         if !settings.enabled {
             return None;
         }
@@ -331,6 +401,217 @@ impl WorkersAiClient {
         let payload = transport(&url, &self.api_token, &body, self.timeout)?;
         parse_clairic_brief_response(&payload, self.max_p_null, self.min_clairic_confidence)
     }
+
+    /// Score an incoming `spawn_task` prompt on a `0..3` complexity/ambiguity
+    /// rubric using `@cf/cloudflare/clef-flash`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the prompt is blank, or if the Workers AI HTTP call
+    /// or response parsing fails.
+    pub fn score_complexity(
+        &self,
+        prompt: &str,
+        work_item: Option<&str>,
+    ) -> Result<ComplexityScore, String> {
+        self.score_complexity_with(prompt, work_item, curl_post_json)
+    }
+
+    /// Testable variant of [`Self::score_complexity`] with an injectable HTTP
+    /// transport.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the prompt is blank, the transport fails, or the
+    /// response JSON is invalid.
+    pub fn score_complexity_with<F>(
+        &self,
+        prompt: &str,
+        work_item: Option<&str>,
+        transport: F,
+    ) -> Result<ComplexityScore, String>
+    where
+        F: FnOnce(&str, &str, &Value, Duration) -> Result<Value, String>,
+    {
+        let state = build_complexity_state(prompt, work_item)
+            .ok_or_else(|| "empty prompt to score".to_string())?;
+        let url = self.endpoint_url(CLEF_FLASH_MODEL);
+        let body = build_clef_complexity_request(&state);
+        let payload = transport(&url, &self.api_token, &body, self.timeout)?;
+        parse_clef_complexity_response(&payload)
+    }
+}
+
+/// Format an incoming `spawn_task` prompt (and optional work item ref) into a
+/// bounded text state for Clef-flash complexity scoring.
+#[must_use]
+pub fn build_complexity_state(prompt: &str, work_item: Option<&str>) -> Option<String> {
+    let prompt = prompt.trim();
+    if prompt.is_empty() {
+        return None;
+    }
+    let state = match work_item.map(str::trim).filter(|w| !w.is_empty()) {
+        Some(item) if !prompt.contains(item) => format!("Work item: {item}\n\n{prompt}"),
+        _ => prompt.to_string(),
+    };
+    Some(truncate_head(&state, MAX_COMPLEXITY_PROMPT_CHARS))
+}
+
+/// Build the `@cf/cloudflare/clef-flash` `score` (`0..3`) request payload for
+/// `spawn_task` complexity routing.
+#[must_use]
+pub fn build_clef_complexity_request(state: &str) -> Value {
+    json!({
+        "model": "clef-flash",
+        "state": state,
+        "questions": {
+            "complexity": {
+                "type": "score",
+                "instructions": "Rate the reasoning complexity, scope, and ambiguity of this software engineering task from 0 (trivial/mechanical) to 3 (complex/ambiguous).",
+                "criteria": [
+                    "Trivial mechanical edit, typo fix, single-line tweak, quick lookup, or factual question with zero ambiguity",
+                    "Small, well-scoped change in 1-2 files with clear instructions and straightforward verification",
+                    "Multi-file feature, non-trivial refactor, or moderate debugging with some judgment calls",
+                    "Complex architecture, ambiguous or open-ended design, security/concurrency tradeoffs, or deep cross-system debugging"
+                ]
+            }
+        }
+    })
+}
+
+/// Map a `0..3` Clef expected score and bucket probability distribution to a
+/// [`ComplexityTier`], failing safe to [`ComplexityTier::Heavy`] whenever tail
+/// mass or uncertainty is high.
+#[must_use]
+pub fn classify_complexity_tier(score: f64, probs: &BTreeMap<String, f64>) -> ComplexityTier {
+    if !score.is_finite() || !(0.0..=3.0).contains(&score) {
+        return ComplexityTier::Heavy;
+    }
+    let p = |k: &str| {
+        probs
+            .get(k)
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0)
+    };
+    let p0 = p("0");
+    let p1 = p("1");
+    let p2 = p("2");
+    let p3 = p("3");
+    let p01 = p0 + p1;
+    let p012 = p01 + p2;
+    let max_heavy_tail = 1.0 - DEFAULT_MIN_TIER_PROB;
+
+    if score <= DEFAULT_LIGHT_MAX_SCORE && p01 >= DEFAULT_MIN_TIER_PROB {
+        ComplexityTier::Light
+    } else if score < DEFAULT_HEAVY_MIN_SCORE && p012 > DEFAULT_MIN_TIER_PROB && p3 < max_heavy_tail
+    {
+        ComplexityTier::Standard
+    } else {
+        ComplexityTier::Heavy
+    }
+}
+
+/// Parse a Workers AI `@cf/cloudflare/clef-flash` `score` response for
+/// `spawn_task` complexity routing.
+///
+/// # Errors
+///
+/// Fails when the Workers AI envelope reports `success: false` or when the
+/// `complexity` score answer, numeric `score` in `0..=3`, or `probabilities`
+/// map is missing or malformed.
+pub fn parse_clef_complexity_response(payload: &Value) -> Result<ComplexityScore, String> {
+    let result = unwrap_workers_ai(payload)?;
+    let complexity = result
+        .get("answers")
+        .and_then(|a| a.get("complexity"))
+        .and_then(Value::as_object)
+        .ok_or_else(|| "Clef response missing answers.complexity object".to_string())?;
+
+    let raw_score = finite_f64(complexity.get("score"))
+        .filter(|s| (0.0..=3.0).contains(s))
+        .ok_or_else(|| "Clef answers.complexity missing valid 0..=3 score".to_string())?;
+
+    let probs_obj = complexity
+        .get("probabilities")
+        .and_then(Value::as_object)
+        .filter(|m| !m.is_empty())
+        .ok_or_else(|| "Clef answers.complexity missing probabilities map".to_string())?;
+
+    let mut raw_probs = BTreeMap::new();
+    let mut probabilities = BTreeMap::new();
+    for (k, v) in probs_obj {
+        let p = finite_f64(Some(v))
+            .ok_or_else(|| format!("non-numeric probability for Clef level {k:?}"))?;
+        raw_probs.insert(k.clone(), p);
+        probabilities.insert(k.clone(), round4(p));
+    }
+
+    let confidence = finite_f64(complexity.get("confidence")).unwrap_or(0.0);
+    let tier = classify_complexity_tier(raw_score, &raw_probs);
+    let model = normalize_clef_model(result.get("model").and_then(Value::as_str));
+
+    Ok(ComplexityScore {
+        score: round4(raw_score),
+        tier,
+        confidence: round4(confidence),
+        probabilities,
+        model,
+    })
+}
+
+fn normalize_clef_model(raw: Option<&str>) -> String {
+    raw.filter(|s| !s.trim().is_empty()).map_or_else(
+        || CLEF_FLASH_MODEL.to_string(),
+        |m| {
+            if m == "clef-flash" {
+                CLEF_FLASH_MODEL.to_string()
+            } else {
+                m.to_string()
+            }
+        },
+    )
+}
+
+/// Map a resolved default `HARNESS[:MODEL]` spec to the model for `tier`,
+/// keeping the same harness and never upgrading past the configured default.
+/// [`ComplexityTier::Heavy`] always keeps `base_spec` unchanged.
+#[must_use]
+pub fn route_harness_for_tier(base_spec: &str, tier: ComplexityTier) -> String {
+    if tier == ComplexityTier::Heavy {
+        return base_spec.to_string();
+    }
+    let (harness, base_model) = crate::naming::split_harness(base_spec);
+    let routed = match (harness, tier) {
+        ("claude", ComplexityTier::Light) => match base_model {
+            None | Some("opus" | "fable" | "sonnet") => Some("haiku"),
+            other => other,
+        },
+        ("claude", ComplexityTier::Standard) => match base_model {
+            None | Some("opus" | "fable") => Some("sonnet"),
+            other => other,
+        },
+        ("agy", ComplexityTier::Light) => match base_model {
+            Some(m) if m.starts_with("gemini-3.8-flash") => Some(m),
+            _ => Some("gemini-3.8-flash-high"),
+        },
+        ("agy", ComplexityTier::Standard) => match base_model {
+            None | Some("gemini-4-neon" | "gemini-4-neon-xhigh" | "gemini-4-neon-high") => {
+                Some("gemini-4-neon-medium")
+            }
+            Some("claude-opus-4-6-thinking") => Some("claude-sonnet-4-6"),
+            other => other,
+        },
+        ("pi", ComplexityTier::Light | ComplexityTier::Standard) => match base_model {
+            Some("anthropic/claude-opus-5-5") => Some("anthropic/claude-sonnet-5-5"),
+            other => other,
+        },
+        _ => base_model,
+    };
+    if routed.is_some_and(|m| !crate::naming::models(harness).contains(&m)) {
+        return base_spec.to_string();
+    }
+    crate::naming::harness_spec(harness, routed)
 }
 
 /// Build the `@cf/cloudflare/clef-flash` request payload for inbox triage.
@@ -409,20 +690,7 @@ pub fn parse_clef_triage_response(
         DEFAULT_TRIAGE_THRESHOLD
     };
     let confident = raw_top_prob >= threshold;
-    let model = result
-        .get("model")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map_or_else(
-            || CLEF_FLASH_MODEL.to_string(),
-            |m| {
-                if m == "clef-flash" {
-                    CLEF_FLASH_MODEL.to_string()
-                } else {
-                    m.to_string()
-                }
-            },
-        );
+    let model = normalize_clef_model(result.get("model").and_then(Value::as_str));
 
     Ok(TriageResult {
         label,
@@ -1226,5 +1494,126 @@ mod tests {
         assert_eq!(triage.label, TriageLabel::StuckInLoop);
         assert!(triage.confident);
         assert!((triage.top_prob - 0.86).abs() < 1e-6);
+    }
+
+    #[test]
+    fn clef_complexity_parses_tiers_and_fails_safe_on_uncertainty() {
+        let make = |score: f64, p0: f64, p1: f64, p2: f64, p3: f64| {
+            json!({
+                "success": true,
+                "result": {
+                    "model": "clef-flash",
+                    "answers": {
+                        "complexity": {
+                            "type": "score",
+                            "score": score,
+                            "confidence": 0.5,
+                            "probabilities": { "0": p0, "1": p1, "2": p2, "3": p3 }
+                        }
+                    }
+                }
+            })
+        };
+
+        let light = parse_clef_complexity_response(&make(0.98, 0.12, 0.80, 0.06, 0.02)).unwrap();
+        assert_eq!(light.tier, ComplexityTier::Light);
+        assert_eq!(light.model, CLEF_FLASH_MODEL);
+
+        let standard = parse_clef_complexity_response(&make(1.66, 0.06, 0.30, 0.54, 0.10)).unwrap();
+        assert_eq!(standard.tier, ComplexityTier::Standard);
+
+        let heavy = parse_clef_complexity_response(&make(2.86, 0.01, 0.01, 0.08, 0.90)).unwrap();
+        assert_eq!(heavy.tier, ComplexityTier::Heavy);
+
+        // High P(3) tail or uniform uncertainty fails safe to Heavy rather than downgrading.
+        let tail_heavy =
+            parse_clef_complexity_response(&make(1.87, 0.06, 0.31, 0.34, 0.29)).unwrap();
+        assert_eq!(tail_heavy.tier, ComplexityTier::Heavy);
+
+        let uniform = parse_clef_complexity_response(&make(1.50, 0.25, 0.25, 0.25, 0.25)).unwrap();
+        assert_eq!(uniform.tier, ComplexityTier::Heavy);
+
+        assert!(parse_clef_complexity_response(&make(3.5, 0.0, 0.0, 0.0, 1.0)).is_err());
+    }
+
+    #[test]
+    fn route_harness_for_tier_maps_models_and_never_upgrades_default() {
+        assert_eq!(
+            route_harness_for_tier("claude", ComplexityTier::Light),
+            "claude:haiku"
+        );
+        assert_eq!(
+            route_harness_for_tier("claude:opus", ComplexityTier::Standard),
+            "claude:sonnet"
+        );
+        assert_eq!(
+            route_harness_for_tier("claude:opus", ComplexityTier::Heavy),
+            "claude:opus"
+        );
+        assert_eq!(
+            route_harness_for_tier("claude:haiku", ComplexityTier::Standard),
+            "claude:haiku"
+        );
+
+        assert_eq!(
+            route_harness_for_tier("agy:gemini-4-neon-high", ComplexityTier::Light),
+            "agy:gemini-3.8-flash-high"
+        );
+        assert_eq!(
+            route_harness_for_tier("agy:gemini-4-neon-high", ComplexityTier::Standard),
+            "agy:gemini-4-neon-medium"
+        );
+        assert_eq!(
+            route_harness_for_tier("agy:gemini-4-neon-high", ComplexityTier::Heavy),
+            "agy:gemini-4-neon-high"
+        );
+        assert_eq!(
+            route_harness_for_tier("agy:gemini-3.8-flash-low", ComplexityTier::Light),
+            "agy:gemini-3.8-flash-low"
+        );
+        assert_eq!(
+            route_harness_for_tier("pi:anthropic/claude-opus-5-5", ComplexityTier::Light),
+            "pi:anthropic/claude-sonnet-5-5"
+        );
+    }
+
+    #[test]
+    fn score_complexity_with_sends_score_rubric_and_work_item() {
+        let client = WorkersAiClient::new(
+            "acct-1",
+            "tok-1",
+            DEFAULT_API_BASE,
+            0.75,
+            Duration::from_secs(5),
+        );
+        let scored = client
+            .score_complexity_with("Fix typo in README", Some("1699"), |url, _, body, _| {
+                assert!(url.ends_with(CLEF_FLASH_MODEL));
+                assert_eq!(body["questions"]["complexity"]["type"], "score");
+                assert_eq!(
+                    body["questions"]["complexity"]["criteria"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    4
+                );
+                assert!(body["state"].as_str().unwrap().contains("Work item: 1699"));
+                Ok(json!({
+                    "success": true,
+                    "result": {
+                        "model": "clef-flash",
+                        "answers": {
+                            "complexity": {
+                                "score": 0.2,
+                                "confidence": 0.7,
+                                "probabilities": { "0": 0.85, "1": 0.12, "2": 0.02, "3": 0.01 }
+                            }
+                        }
+                    }
+                }))
+            })
+            .unwrap();
+        assert_eq!(scored.tier, ComplexityTier::Light);
+        assert!((scored.score - 0.2).abs() < 1e-6);
     }
 }

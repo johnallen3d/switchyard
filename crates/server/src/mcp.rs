@@ -56,7 +56,9 @@ use switchyard_core::rex::{local_label, now};
 use switchyard_core::tasks::{
     in_window, live_tasks, load_tasks, record_nudge, set_brief, set_checkpoint, set_handoff,
 };
-use switchyard_core::workers_ai::TriageResult;
+use switchyard_core::workers_ai::{
+    ComplexityScore, TriageResult, WorkersAiClient, route_harness_for_tier,
+};
 use switchyard_core::{actions, changes, status_tags, transcript};
 
 use crate::api;
@@ -1899,11 +1901,80 @@ fn normalise(name: &str) -> String {
 fn model_help() -> String {
     let list = |h| models(h)[1..].join(", ");
     format!(
-        "Optional model for the harness; omit for its default (with no harness, the profile default's; a model alone picks the harness that lists it). claude: {}. pi: {}. agy: {}.",
+        "Optional model for the harness; explicit model skips complexity auto-routing. Omit for the profile/harness default (or Clef-flash complexity tiering when Workers AI is configured; a model alone picks the harness that lists it). claude: {}. pi: {}. agy: {}.",
         list("claude"),
         list("pi"),
         list("agy")
     )
+}
+
+/// Outcome of resolving `spawn_task`'s `HARNESS[:MODEL]` with optional
+/// Clef-flash complexity tiering.
+#[derive(Debug, PartialEq)]
+struct SpawnRouting {
+    harness: String,
+    default_spec: String,
+    score: Option<ComplexityScore>,
+}
+
+/// Resolve `spawn_task`'s `HARNESS[:MODEL]`: respect explicit `model` overrides
+/// (skipping auto-routing), otherwise score `prompt` with Clef-flash when
+/// configured and fail open to the default on any absence or error.
+fn resolve_spawn_harness_with(
+    harness: Option<&str>,
+    model: Option<&str>,
+    default: &str,
+    prompt: &str,
+    work_item: Option<&str>,
+    score: impl FnOnce(&str, Option<&str>) -> Option<Result<ComplexityScore, String>>,
+) -> SpawnRouting {
+    let base = spawn_harness(harness, model, default);
+    let explicit_model = model.is_some() || harness.is_some_and(|h| split_harness(h).1.is_some());
+    if explicit_model || !HARNESSES.contains(&split_harness(&base).0) {
+        return SpawnRouting {
+            harness: base.clone(),
+            default_spec: base,
+            score: None,
+        };
+    }
+    match score(prompt, work_item) {
+        None => SpawnRouting {
+            harness: base.clone(),
+            default_spec: base,
+            score: None,
+        },
+        Some(Err(e)) => {
+            crate::log(&format!(
+                "mcp: spawn_task complexity routing fell back to {base}: {e}"
+            ));
+            SpawnRouting {
+                harness: base.clone(),
+                default_spec: base,
+                score: None,
+            }
+        }
+        Some(Ok(scored)) => {
+            let routed = route_harness_for_tier(&base, scored.tier);
+            if routed == base {
+                crate::log(&format!(
+                    "mcp: spawn_task kept {routed} (tier={}, score={:.2})",
+                    scored.tier.as_str(),
+                    scored.score
+                ));
+            } else {
+                crate::log(&format!(
+                    "mcp: spawn_task routed {base} -> {routed} (tier={}, score={:.2})",
+                    scored.tier.as_str(),
+                    scored.score
+                ));
+            }
+            SpawnRouting {
+                harness: routed,
+                default_spec: base,
+                score: Some(scored),
+            }
+        }
+    }
 }
 
 /// `spawn_task`'s harness spec: the harness and model asked for, with the
@@ -1972,12 +2043,16 @@ fn spawn(args: &Value, caller: &Caller, endpoint: &Endpoint) -> Result<Value, St
         .iter()
         .find(|p| p.name == project || p.path == project)
         .ok_or_else(|| format!("{project} is not a catalog project (see list_projects)"))?;
-    let harness = spawn_harness(
+    let work_item = opt_arg(args, "work_item");
+    let routing = resolve_spawn_harness_with(
         opt_arg(args, "harness"),
         opt_arg(args, "model"),
         &default_harness(&found.profile),
+        prompt,
+        work_item,
+        |p, wi| WorkersAiClient::from_env_for_routing().map(|c| c.score_complexity(p, wi)),
     );
-    let harness = harness.as_str();
+    let harness = routing.harness.as_str();
     let parent_tab;
     let parent = match spawn_parent {
         SpawnParent::None => None,
@@ -2005,7 +2080,7 @@ fn spawn(args: &Value, caller: &Caller, endpoint: &Endpoint) -> Result<Value, St
         name,
         harness,
         prompt,
-        opt_arg(args, "work_item"),
+        work_item,
         Placement { parent, checkpoint },
     )?;
     let _ = endpoint.asks.refresh.send("mcp");
@@ -2020,7 +2095,23 @@ fn spawn(args: &Value, caller: &Caller, endpoint: &Endpoint) -> Result<Value, St
                 .map(label)
         })
         .unwrap_or_else(|| format!("{}/{name}", found.name));
-    Ok(json!({ "task": label, "host": host, "session_id": session, "window_id": window }))
+    let mut out = json!({
+        "task": label,
+        "host": host,
+        "session_id": session,
+        "window_id": window,
+    });
+    if let Some(score) = routing.score {
+        out["routing"] = json!({
+            "tier": score.tier,
+            "score": score.score,
+            "default": routing.default_spec,
+            "selected": routing.harness,
+            "routed": routing.harness != routing.default_spec,
+            "scorer": score.model,
+        });
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -2036,6 +2127,86 @@ mod tests {
             super::spawn_harness(None, Some("gemini-4-neon-xhigh"), d),
             "agy:gemini-4-neon-xhigh"
         );
+    }
+
+    #[test]
+    fn spawn_complexity_routing_respects_overrides_and_fails_open() {
+        use std::collections::BTreeMap;
+        use switchyard_core::workers_ai::{CLEF_FLASH_MODEL, ComplexityTier};
+
+        let scored = |tier: ComplexityTier, score: f64| ComplexityScore {
+            score,
+            tier,
+            confidence: 0.6,
+            probabilities: BTreeMap::new(),
+            model: CLEF_FLASH_MODEL.into(),
+        };
+
+        // Explicit model override skips auto-routing completely.
+        let explicit = super::resolve_spawn_harness_with(
+            None,
+            Some("opus"),
+            "agy:gemini-4-neon-high",
+            "Fix typo",
+            None,
+            |_, _| panic!("scorer must not run when model is explicitly specified"),
+        );
+        assert_eq!(explicit.harness, "claude:opus");
+        assert!(explicit.score.is_none());
+
+        // No model override: routes profile default by complexity tier.
+        let light = super::resolve_spawn_harness_with(
+            None,
+            None,
+            "agy:gemini-4-neon-high",
+            "Fix typo in README",
+            None,
+            |_, _| Some(Ok(scored(ComplexityTier::Light, 0.25))),
+        );
+        assert_eq!(light.harness, "agy:gemini-3.8-flash-high");
+        assert_eq!(light.default_spec, "agy:gemini-4-neon-high");
+        assert_eq!(light.score.unwrap().tier, ComplexityTier::Light);
+
+        // Explicit harness without model routes within that harness.
+        let harness_only = super::resolve_spawn_harness_with(
+            Some("claude"),
+            None,
+            "agy:gemini-4-neon-high",
+            "Fix typo",
+            None,
+            |_, _| Some(Ok(scored(ComplexityTier::Light, 0.3))),
+        );
+        assert_eq!(harness_only.harness, "claude:haiku");
+
+        // Heavy keeps configured default.
+        let heavy = super::resolve_spawn_harness_with(
+            None,
+            None,
+            "agy:gemini-4-neon-high",
+            "Design distributed consensus",
+            None,
+            |_, _| Some(Ok(scored(ComplexityTier::Heavy, 2.9))),
+        );
+        assert_eq!(heavy.harness, "agy:gemini-4-neon-high");
+
+        // Unconfigured or API error fails open to default.
+        let unconfigured = super::resolve_spawn_harness_with(
+            None,
+            None,
+            "agy:gemini-4-neon-high",
+            "Fix typo",
+            None,
+            |_, _| None,
+        );
+        assert_eq!(unconfigured.harness, "agy:gemini-4-neon-high");
+        assert!(unconfigured.score.is_none());
+
+        let errored =
+            super::resolve_spawn_harness_with(None, None, "claude", "Fix typo", None, |_, _| {
+                Some(Err("timeout".into()))
+            });
+        assert_eq!(errored.harness, "claude");
+        assert!(errored.score.is_none());
     }
 
     use super::*;

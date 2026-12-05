@@ -242,6 +242,14 @@ whenever credentials are absent or the API is unreachable):
   `>= 0.75`), never on Clef's normalized-entropy `confidence` field, and never
   override hard deterministic failures (`failing-checks`, `blocked-on-auth`,
   `stuck-in-clippy`) into `ready-to-wrap`.
+- **Task complexity routing (`@cf/cloudflare/clef-flash`):** Scores incoming
+  `spawn_task` prompts on a `0..3` complexity/ambiguity rubric to route
+  straightforward tasks to lighter models (`claude:haiku`,
+  `agy:gemini-3.8-flash-high`) and moderate tasks to mid-tier models
+  (`claude:sonnet`, `agy:gemini-4-neon-medium`), while reserving the configured
+  default (`opus`, `agy:gemini-4-neon-high`) for complex, ambiguous, or
+  uncertain work. Explicit `model` overrides skip auto-routing, and missing
+  credentials or API errors fail open to the configured default.
 - **Executive Brief extraction (`@cf/cloudflare/clairic`):** Extracts
   structured `{behavior_changed, failing_checks, root_cause, open_questions}`
   from git diffs, check output, and final agent messages on `settled` and
@@ -257,8 +265,9 @@ doppler run --project notes --config prd --only-secrets CLOUDFLARE_ACCOUNT_ID,CL
 ```
 
 Optional non-secret tuning lives under `[workers_ai]` in `config.toml`:
-`enabled` (default `true`), `triage_threshold` (default `0.75`), `timeout_secs`
-(default `10`), and `api_base` (defaults to
-`https://api.cloudflare.com/client/v4`, or `CLOUDFLARE_API_BASE`).
+`enabled` (default `true`), `route_complexity` (default `true`),
+`triage_threshold` (default `0.75`), `timeout_secs` (default `10`), and
+`api_base` (defaults to `https://api.cloudflare.com/client/v4`, or
+`CLOUDFLARE_API_BASE`).
 
 Development conventions and the source map are in [AGENTS.md](AGENTS.md).

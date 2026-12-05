@@ -185,10 +185,11 @@ in {
             default = {};
             description = ''
               Optional non-secret tuning for Cloudflare Workers AI System 1
-              triage (@cf/cloudflare/clef-flash) and Executive Brief extraction
-              (@cf/cloudflare/clairic). Credentials (CLOUDFLARE_ACCOUNT_ID and
-              CLOUDFLARE_API_TOKEN) are always read from the environment (e.g.
-              Doppler notes/prd), never stored in config.toml.
+              triage and task complexity routing (@cf/cloudflare/clef-flash)
+              and Executive Brief extraction (@cf/cloudflare/clairic).
+              Credentials (CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN) are
+              always read from the environment (e.g. Doppler notes/prd), never
+              stored in config.toml.
             '';
             type = types.submodule {
               options = {
@@ -196,6 +197,11 @@ in {
                   type = types.bool;
                   default = true;
                   description = "Enable Workers AI calls when credentials are set in the environment.";
+                };
+                route_complexity = mkOption {
+                  type = types.bool;
+                  default = true;
+                  description = "Enable Clef-flash complexity model tiering on spawn_task ingress when enabled and credentials are set.";
                 };
                 api_base = mkOption {
                   type = types.str;
