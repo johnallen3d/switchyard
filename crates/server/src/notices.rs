@@ -9,8 +9,10 @@
 //! Rex parent's tab (as `message_task` would), or `POST`ing a JSON payload to
 //! `parent_url` with retries on connect/network/5xx errors. A child that has
 //! set itself a timer or left a background job running will resume by itself,
-//! so it gets no notice until it settles for good. `notify_parent: false` on
-//! the task turns notices off.
+//! so it gets no notice until it settles for good. A child seen open that
+//! then ends (is archived, e.g. after `/wrap`) gets one `archived` notice,
+//! quoting its handoff (or recorded brief) when it left one.
+//! `notify_parent: false` on the task turns notices off.
 //!
 //! A child can also write to its parent itself, mid-work, with the MCP
 //! tool `message_parent` (see `send`), which transparently delivers either
@@ -63,6 +65,9 @@ const MAX_ERROR_BODY: usize = 512;
 const SETTLE_RETRY_DELAYS: &[Duration] = &[Duration::from_secs(2), Duration::from_secs(5)];
 /// Quick retry delay when synchronous `message_parent` hits connection refused.
 const SYNC_REFUSED_RETRY_DELAY: Duration = Duration::from_millis(250);
+
+/// The `Job` state for a child task that has ended (been archived).
+const ARCHIVED: &str = "archived";
 
 /// A notice to send: the child task and the status it settled in.
 #[derive(Debug)]
@@ -258,15 +263,32 @@ fn has_notifiable_parent(task: &Value) -> bool {
 /// task's status in `seen`. Transitions `working -> idle | done` are tracked
 /// for every open task so settled executive briefs are persisted even for
 /// standalone (`cmd+n`) tasks; `working -> blocked` is parent-only. Entries
-/// for tabs no open task has are dropped.
+/// for tabs no open task has are dropped; a task seen open that has ended
+/// since yields one `archived` job when it has a parent to tell.
 pub fn due(
     seen: &mut HashMap<String, String>,
     tasks: &[Value],
     live: &HashMap<String, TabStatus>,
 ) -> Vec<Job> {
     let open: Vec<&Value> = tasks.iter().filter(|t| t["ended_at"].is_null()).collect();
-    seen.retain(|window, _| open.iter().any(|t| t["window_id"].as_str() == Some(window)));
+    let is_open = |window: &str| open.iter().any(|t| t["window_id"].as_str() == Some(window));
     let mut jobs = Vec::new();
+    // A task seen open that has since ended is told to its parent once:
+    // its `seen` entry goes with the notice.
+    for task in tasks.iter().filter(|t| !t["ended_at"].is_null()) {
+        if let Some(window) = task["window_id"].as_str()
+            && !is_open(window)
+            && seen.remove(window).is_some()
+            && has_notifiable_parent(task)
+        {
+            jobs.push(Job {
+                task: task.clone(),
+                state: ARCHIVED.into(),
+                msg: String::new(),
+            });
+        }
+    }
+    seen.retain(|window, _| is_open(window));
     for task in open {
         let Some(window) = task["window_id"].as_str() else {
             continue;
@@ -299,6 +321,10 @@ pub fn start(shared: &Arc<Shared>, jobs: Vec<Job>) {
         let shared = Arc::clone(shared);
         thread::spawn(move || {
             let who = label(&job.task);
+            if job.state == ARCHIVED {
+                deliver_archived(job);
+                return;
+            }
             let notify_parent = has_notifiable_parent(&job.task);
             let Some(settled) = notice(&job) else {
                 if notify_parent {
@@ -347,6 +373,55 @@ pub fn start(shared: &Arc<Shared>, jobs: Vec<Job>) {
                 crate::log(&format!("brief: recorded for {who} (no parent to notify)"));
             }
         });
+    }
+}
+
+/// Tell the parent of an ended child task. The registry is read again
+/// first, since `stop_task` records the handoff just after archiving.
+fn deliver_archived(mut job: Job) {
+    let who = label(&job.task);
+    let window = job.task["window_id"].as_str().unwrap_or("").to_string();
+    if let Some(fresh) = tasks::load_tasks().ok().and_then(|list| {
+        list.into_iter().find(|t| {
+            !t["ended_at"].is_null()
+                && t["window_id"].as_str() == Some(window.as_str())
+                && label(t) == who
+        })
+    }) {
+        job.task = fresh;
+    }
+    let settled = archived_notice(&job.task);
+    match deliver_settled(&job, &settled, SETTLE_RETRY_DELAYS) {
+        Ok(_) => crate::log(&format!("notice: told the parent of {who} it was archived")),
+        Err(e) => crate::log(&format!("notice: {who}: {e}")),
+    }
+}
+
+/// The notice for an ended child task: its handoff when it left one, else
+/// the executive brief recorded for it.
+fn archived_notice(task: &Value) -> SettledNotice {
+    let handoff = task["handoff"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let brief = serde_json::from_value::<ExecutiveBrief>(task["brief"].clone())
+        .ok()
+        .filter(|b| !b.is_empty());
+    let mut summary = format!("[switchyard] Your child task {} was archived.", label(task));
+    let last_message = if let Some(h) = handoff {
+        let _ = write!(summary, " Its handoff: \"{}\"", truncate_chars(h, QUOTE));
+        Some(truncate_chars(h, CALLBACK_QUOTE))
+    } else if let Some(ref b) = brief {
+        let _ = write!(summary, "\n{}", truncate_chars(&b.format_compact(), QUOTE));
+        Some(truncate_chars(&b.format_compact(), CALLBACK_QUOTE))
+    } else {
+        None
+    };
+    SettledNotice {
+        summary,
+        last_message,
+        brief,
+        triage: None,
     }
 }
 
@@ -1039,6 +1114,34 @@ mod tests {
         let mut ended = child();
         ended["ended_at"] = 1.into();
         due(&mut seen, &[ended], &live("idle"));
+        assert!(seen.is_empty());
+    }
+
+    #[test]
+    fn an_archived_child_tells_its_parent_once_with_its_handoff() {
+        let mut seen = HashMap::new();
+        due(&mut seen, &[child()], &live("working"));
+        let mut ended = child();
+        ended["ended_at"] = 1.into();
+        ended["handoff"] = "Committed abc123.".into();
+        let jobs = due(&mut seen, std::slice::from_ref(&ended), &HashMap::new());
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].state, ARCHIVED);
+        assert!(due(&mut seen, std::slice::from_ref(&ended), &HashMap::new()).is_empty());
+        assert_eq!(
+            archived_notice(&ended).summary,
+            "[switchyard] Your child task p/n was archived. Its handoff: \"Committed abc123.\""
+        );
+        // Never seen open (e.g. after a restart), or no parent: nothing.
+        assert!(due(&mut HashMap::new(), &[ended], &HashMap::new()).is_empty());
+        let mut standalone = json!({"window_id":"w"});
+        due(
+            &mut seen,
+            std::slice::from_ref(&standalone),
+            &live("working"),
+        );
+        standalone["ended_at"] = 1.into();
+        assert!(due(&mut seen, &[standalone], &HashMap::new()).is_empty());
         assert!(seen.is_empty());
     }
 
