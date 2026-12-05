@@ -6,7 +6,7 @@ use crate::hosts::{AUTO, Project, catalog, choose_host};
 use crate::images::carry_from;
 use crate::links::{FIZZY_BOARD_SH, Tracker, parse_ref, refs_in_text, tracker_or_fizzy};
 use crate::naming::{
-    HARNESSES, branch_and_slug, default_harness, models, name_problem, split_harness,
+    HARNESSES, branch_and_slug, models, name_problem, next_default_harness, split_harness,
 };
 use crate::prompts::{PROMPT_DIR, discard_prompt, fetch_prompt, parse_prompt_ref};
 use crate::rex::{host_bash, host_home, local_label, log, now, rex_json, sh_quote};
@@ -136,7 +136,8 @@ fn work_item_problem(item: &str) -> Option<&'static str> {
 /// a new one, and `host` is used as is (never `auto`: the session lives there).
 /// An empty `name` is named here (see `autoname`), from the work item or the
 /// prompt; with neither, the launch fails. `harness` is `HARNESS` or
-/// `HARNESS:MODEL`, MODEL one of `naming::models`. A failure after the
+/// `HARNESS:MODEL`, MODEL one of `naming::models`, or empty or `auto` for
+/// the profile default (see `naming::next_default_harness`). A failure after the
 /// prompt was read says where its file is kept.
 ///
 /// # Errors
@@ -362,18 +363,7 @@ fn launch_with(
     placement: Placement,
 ) -> Result<(String, String, String), String> {
     let project = launch_project(host, path, resume)?;
-    // No harness means the project's profile default.
-    let default;
-    let harness = if harness.is_empty() {
-        default = default_harness(&project.profile);
-        default.as_str()
-    } else {
-        harness
-    };
     let work_item = check_request(name, harness, work_item, resume.is_some())?;
-    // `task run` takes the whole spec; the registry keeps its parts.
-    let spec = harness;
-    let (harness, model) = split_harness(spec);
     let (typed, prompt_ref, sources) = match prompt {
         Prompt::Ref(text, r, caller) => {
             let mut hosts = Vec::new();
@@ -392,6 +382,18 @@ fn launch_with(
     if name.is_empty() && typed.trim().is_empty() && work_item.is_none() {
         return Err("name the work, or give it a prompt or work item to name it from".into());
     }
+    // No harness, or `auto`, means the project's profile default, taking its
+    // round-robin turn once the request is known to be good; an explicit
+    // harness leaves the turn alone.
+    let default;
+    let spec = if wants_default(harness, resume.is_some()) {
+        default = next_default_harness(&project.profile);
+        default.as_str()
+    } else {
+        harness
+    };
+    // `task run` takes the whole spec; the registry keeps its parts.
+    let (harness, model) = split_harness(spec);
     let host = launch_host(host, &project, name)?;
     let host = host.as_str();
     // Images pasted into the prompt are files on the prompt's host (or the
@@ -599,8 +601,9 @@ fn launch_project(host: &str, path: &str, resume: Option<(&str, &str)>) -> Resul
 
 /// Check a launch's name, harness (`HARNESS[:MODEL]`, see `split_harness`)
 /// and work item before anything starts, and return the work item trimmed
-/// (None when blank). A resume keeps whatever model the task recorded, even
-/// one since dropped from the list.
+/// (None when blank). An empty or `auto` harness, the profile default, is
+/// left to the launch, except on a resume. A resume keeps whatever model the
+/// task recorded, even one since dropped from the list.
 fn check_request<'a>(
     name: &str,
     harness: &str,
@@ -613,18 +616,26 @@ fn check_request<'a>(
     {
         return Err(format!("{name}: {problem}"));
     }
-    let (harness, model) = split_harness(harness);
-    if !HARNESSES.contains(&harness) {
-        return Err(format!("unknown harness {harness}"));
-    }
-    if let Some(model) = model.filter(|m| !resume && !models(harness).contains(m)) {
-        return Err(format!("unknown {harness} model {model}"));
+    if !wants_default(harness, resume) {
+        let (harness, model) = split_harness(harness);
+        if !HARNESSES.contains(&harness) {
+            return Err(format!("unknown harness {harness}"));
+        }
+        if let Some(model) = model.filter(|m| !resume && !models(harness).contains(m)) {
+            return Err(format!("unknown {harness} model {model}"));
+        }
     }
     let work_item = work_item.map(str::trim).filter(|i| !i.is_empty());
     if let Some(problem) = work_item.and_then(work_item_problem) {
         return Err(format!("{}: {problem}", work_item.unwrap_or_default()));
     }
     Ok(work_item)
+}
+
+/// Whether a launch's harness asks for the profile default: empty or `auto`,
+/// never on a resume (which keeps the harness it recorded).
+fn wants_default(harness: &str, resume: bool) -> bool {
+    !resume && (harness.is_empty() || harness == "auto")
 }
 
 /// The agent's first prompt and the task's name: `name`, or one made from
@@ -939,6 +950,16 @@ mod tests {
         );
         assert!(work_item_problem("ENG-12").is_none());
         assert!(work_item_problem("two refs").is_some());
+    }
+
+    #[test]
+    fn requests_leave_only_an_empty_or_auto_harness_to_the_launch() {
+        assert!(check_request("w", "", None, false).is_ok());
+        assert!(check_request("w", "auto", None, false).is_ok());
+        assert!(check_request("w", "auto", None, true).is_err());
+        assert!(check_request("w", "auto:opus", None, false).is_err());
+        assert!(check_request("w", "nope", None, false).is_err());
+        assert!(check_request("w", "claude:opus", None, false).is_ok());
     }
 
     #[test]

@@ -40,8 +40,17 @@ pub struct Config {
     /// environment variables (`CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`).
     pub workers_ai: WorkersAiSettings,
     /// `[harnesses]`: each profile group's default `HARNESS[:MODEL]` for
-    /// new work (see `naming::default_harness`).
-    pub harnesses: HashMap<String, String>,
+    /// new work, or a list of them to take in turn (see
+    /// `naming::default_harness`).
+    pub harnesses: HashMap<String, HarnessDefault>,
+}
+
+/// A `[harnesses]` entry: one `HARNESS[:MODEL]`, or a round-robin pool.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum HarnessDefault {
+    Single(String),
+    Pool(Vec<String>),
 }
 
 /// `[control_plane]`: which host runs `switchyard-server` and owns the task
@@ -320,6 +329,23 @@ pub fn read() -> Result<Config, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn harnesses_take_a_spec_or_a_pool() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [harnesses]
+            work = "pi"
+            personal = ["claude", "agy:gemini-4-neon-high"]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.harnesses["work"], HarnessDefault::Single("pi".into()));
+        assert_eq!(
+            cfg.harnesses["personal"],
+            HarnessDefault::Pool(vec!["claude".into(), "agy:gemini-4-neon-high".into()])
+        );
+    }
 
     #[test]
     fn control_plane_defaults_to_legacy_behavior_when_unset() {

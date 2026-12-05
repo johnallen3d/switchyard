@@ -23,7 +23,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::process::Stdio;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
@@ -48,11 +48,12 @@ use switchyard_core::hosts::{AUTO, CONFIG, Project, catalog, compatible, dev_hos
 use switchyard_core::items::{self, OpenItem, OpenItems};
 use switchyard_core::launch::{WORK_ITEM_COMMAND, launch};
 use switchyard_core::naming::{
-    HARNESSES, branch_and_slug, default_harness_in, harness_spec, models, name_char, name_problem,
-    split_harness,
+    HARNESSES, branch_and_slug, default_harness_in, harness_pool_in, harness_spec, models,
+    name_char, name_problem, split_harness,
 };
 use switchyard_core::prompts::prune_prompts;
 use switchyard_core::rex::{local_label, log, rex_command, select};
+use switchyard_core::server;
 use switchyard_ui::Palette;
 use switchyard_ui::chrome;
 use switchyard_ui::draw::{self, cells, delete_word, highlight, pill, str_width};
@@ -248,8 +249,12 @@ struct App {
     tx: Sender<(String, Result<String, String>)>,
     rx: Receiver<(String, Result<String, String>)>,
     /// Each profile group's default `HARNESS[:MODEL]`, the config's
-    /// `[harnesses]` (see `naming::default_harness`).
+    /// `[harnesses]` (a pool's current turn, see `naming::default_harness`),
+    /// and the groups whose default is a round-robin pool. Away from the
+    /// control plane, which keeps the turns, they arrive on `defaults_rx`.
     defaults: HashMap<String, String>,
+    rotating: HashSet<String>,
+    defaults_rx: Option<Receiver<HashMap<String, String>>>,
     /// The harness and model picked with ctrl-t and ctrl-l, as indexes
     /// into `HARNESSES` and the harness's `models` (0 is its own default);
     /// None follows the highlighted target's profile default.
@@ -345,9 +350,9 @@ impl App {
             loads: HashMap::new(),
             tx,
             rx,
-            defaults: config::load()
-                .map(|c| c.harnesses.clone())
-                .unwrap_or_default(),
+            defaults: HashMap::new(),
+            rotating: HashSet::new(),
+            defaults_rx: None,
             picked: None,
             focus: Focus::Project,
             query: String::new(),
@@ -381,9 +386,41 @@ impl App {
             exit_note: None,
             started: Instant::now(),
         };
+        app.load_defaults();
         app.load_listed();
         app.refilter();
         app
+    }
+
+    /// Each profile's default from the config: a pool's current turn peeked
+    /// here on the control plane, else fetched from it in the background.
+    fn load_defaults(&mut self) {
+        let Ok(config) = config::load() else {
+            return;
+        };
+        let remote = server::remote_url().is_some();
+        for profile in config.harnesses.keys() {
+            let pool = harness_pool_in(&config.harnesses, profile);
+            if pool.len() > 1 {
+                self.rotating.insert(profile.clone());
+            }
+            let spec = if remote || pool.len() <= 1 {
+                pool[0].clone()
+            } else {
+                default_harness_in(&config.harnesses, profile)
+            };
+            self.defaults.insert(profile.clone(), spec);
+        }
+        if remote && !self.rotating.is_empty() {
+            let (tx, rx) = mpsc::channel();
+            self.defaults_rx = Some(rx);
+            std::thread::spawn(move || match server::default_harnesses() {
+                Ok(got) => {
+                    let _ = tx.send(got);
+                }
+                Err(e) => log(&format!("default harnesses: {e}")),
+            });
+        }
     }
 
     /// The host whose folders are listed: the host chip's, or this host
@@ -437,14 +474,20 @@ impl App {
         }
     }
 
+    /// The highlighted target's profile; personal with nothing highlighted.
+    fn target_profile(&self) -> String {
+        self.target_path()
+            .map_or_else(|| "personal".into(), |dir| self.profile_of(&dir))
+    }
+
     /// The highlighted target's profile default harness and model, as
-    /// indexes like `picked`'s; personal's with nothing highlighted.
+    /// indexes like `picked`'s.
     fn default_choice(&self) -> (usize, usize) {
-        let profile = self
-            .target_path()
-            .map_or_else(|| "personal".into(), |dir| self.profile_of(&dir));
-        let spec = default_harness_in(&self.defaults, &profile);
-        let (harness, model) = split_harness(&spec);
+        let spec = self
+            .defaults
+            .get(&self.target_profile())
+            .map_or(HARNESSES[0], String::as_str);
+        let (harness, model) = split_harness(spec);
         let h = HARNESSES.iter().position(|x| *x == harness).unwrap_or(0);
         let m = model
             .and_then(|m| models(HARNESSES[h]).iter().position(|x| *x == m))
@@ -470,6 +513,17 @@ impl App {
     /// The harness with its chosen model, as `task launch` takes it.
     fn harness_spec(&self) -> String {
         harness_spec(HARNESSES[self.choice().0], self.chosen_model())
+    }
+
+    /// The harness to launch with: `auto` while a round-robin default is
+    /// followed, so the launch takes the pool's turn rather than the one
+    /// shown; else `harness_spec`.
+    fn launch_harness(&self) -> String {
+        if self.picked.is_none() && self.rotating.contains(&self.target_profile()) {
+            "auto".into()
+        } else {
+            self.harness_spec()
+        }
     }
 
     /// Give the prompt the slash commands of where the work would run,
@@ -727,6 +781,19 @@ impl App {
     }
 
     fn receive(&mut self) {
+        // New defaults change the probe, so `sync_commands` refetches.
+        match self.defaults_rx.as_ref().map(Receiver::try_recv) {
+            Some(Ok(got)) => {
+                self.defaults_rx = None;
+                for (profile, spec) in got {
+                    if self.rotating.contains(&profile) {
+                        self.defaults.insert(profile, spec);
+                    }
+                }
+            }
+            Some(Err(TryRecvError::Disconnected)) => self.defaults_rx = None,
+            Some(Err(TryRecvError::Empty)) | None => {}
+        }
         let mut changed = false;
         while let Ok((host, r)) = self.rx.try_recv() {
             let load = match r {
@@ -1029,7 +1096,7 @@ impl App {
                     hex(self.agent_host()),
                     hex(&path),
                     hex(&name),
-                    hex(&self.harness_spec())
+                    hex(&self.launch_harness())
                 );
                 let Some(prompt_ref) = self.prompt.saved_ref() else {
                     return String::new();
@@ -2180,7 +2247,7 @@ fn standalone_launch(term: &mut DefaultTerminal, app: &mut App) -> io::Result<bo
         &host,
         &path,
         &name,
-        &app.harness_spec(),
+        &app.launch_harness(),
         prompt_ref.as_deref(),
         Some(item.as_str()).filter(|i| !i.is_empty()),
         None,
@@ -2339,6 +2406,8 @@ mod tests {
         app.name.insert_str("folder-work");
         // Claude on its own default, whatever this host's config says.
         app.defaults.clear();
+        app.rotating.clear();
+        app.defaults_rx = None;
         app.refilter();
         app
     }
@@ -2366,6 +2435,28 @@ mod tests {
         app.standalone = true;
         app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.request, Some(Request::Launch));
+    }
+
+    #[test]
+    fn a_followed_round_robin_default_launches_as_auto() {
+        let mut app = app();
+        app.defaults
+            .insert("personal".into(), "agy:gemini-4-neon-high".into());
+        app.rotating.insert("personal".into());
+        app.query = "repo".into();
+        app.refilter();
+        let harness = |app: &App| app.pick().rsplit('/').next().unwrap().to_string();
+        assert_eq!(harness(&app), hex("auto"));
+        assert_eq!(
+            app.harness_spec(),
+            "agy:gemini-4-neon-high",
+            "shown as peeked"
+        );
+        app.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        assert_eq!(harness(&app), hex(HARNESSES[0]), "a pick is launched as is");
+        app.picked = None;
+        app.rotating.clear();
+        assert_eq!(harness(&app), hex("agy:gemini-4-neon-high"));
     }
 
     #[test]

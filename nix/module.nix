@@ -242,17 +242,19 @@ in {
             '';
           };
           harnesses = mkOption {
-            type = types.attrsOf types.str;
+            type = types.attrsOf (types.either types.str (types.listOf types.str));
             default = {};
             example = {
-              personal = "agy:gemini-4-neon";
+              work = "agy:gemini-4-neon";
+              personal = ["claude" "agy:gemini-4-neon-high"];
             };
             description = ''
               Default agent for new work per profile group, as
               `HARNESS[:MODEL]` (harness claude, pi or agy; a model from the
-              picker's list). The new-session picker starts on it, and the
-              tab picker's Work view and MCP `spawn_task` use it when no
-              harness is given. Groups without an entry use claude.
+              picker's list), or a list of them taken in turn (round-robin).
+              The new-session picker starts on it, and the tab picker's Work
+              view and MCP `spawn_task` use it when no harness is given.
+              Groups without an entry use claude.
             '';
           };
           palette = mkOption {

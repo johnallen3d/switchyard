@@ -50,7 +50,8 @@ use switchyard_core::checkpoint::Checkpoint;
 use switchyard_core::hosts::{Project, catalog};
 use switchyard_core::launch::{Parent, Placement, launch_text};
 use switchyard_core::naming::{
-    HARNESSES, default_harness, harness_spec, models, name_char, split_harness,
+    HARNESSES, default_harness, harness_spec, models, name_char, next_default_harness,
+    split_harness,
 };
 use switchyard_core::rex::{local_label, now};
 use switchyard_core::tasks::{
@@ -2044,14 +2045,19 @@ fn spawn(args: &Value, caller: &Caller, endpoint: &Endpoint) -> Result<Value, St
         .find(|p| p.name == project || p.path == project)
         .ok_or_else(|| format!("{project} is not a catalog project (see list_projects)"))?;
     let work_item = opt_arg(args, "work_item");
-    let routing = resolve_spawn_harness_with(
-        opt_arg(args, "harness"),
-        opt_arg(args, "model"),
-        &default_harness(&found.profile),
-        prompt,
-        work_item,
-        |p, wi| WorkersAiClient::from_env_for_routing().map(|c| c.score_complexity(p, wi)),
-    );
+    let (harness, model) = (opt_arg(args, "harness"), opt_arg(args, "model"));
+    // Only a spawn that asks for nothing takes the profile's round-robin
+    // turn; a model alone goes with the default's harness, just peeked; an
+    // explicit harness needs no default.
+    let default = match (harness, model) {
+        (None, None) => next_default_harness(&found.profile),
+        (None, Some(_)) => default_harness(&found.profile),
+        (Some(_), _) => String::new(),
+    };
+    let routing =
+        resolve_spawn_harness_with(harness, model, &default, prompt, work_item, |p, wi| {
+            WorkersAiClient::from_env_for_routing().map(|c| c.score_complexity(p, wi))
+        });
     let harness = routing.harness.as_str();
     let parent_tab;
     let parent = match spawn_parent {

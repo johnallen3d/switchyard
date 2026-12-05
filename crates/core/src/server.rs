@@ -406,6 +406,26 @@ pub fn probes(project: &str) -> Result<Vec<Value>, String> {
         .ok_or_else(|| "switchyard-server: no probes".into())
 }
 
+/// Each configured profile's current default `HARNESS[:MODEL]` from the
+/// remote control plane, which keeps the round-robin turns (see
+/// `naming::default_harness`).
+///
+/// # Errors
+///
+/// Fails without a remote control plane, when it can't be reached, or when
+/// its reply has no harnesses.
+pub fn default_harnesses() -> Result<std::collections::HashMap<String, String>, String> {
+    let url = remote_url().ok_or("no remote control plane configured")?;
+    let reply = rpc_at(
+        &url,
+        &json!({ "cmd": "default_harnesses" }),
+        FAST_HTTP_TIMEOUT,
+    )
+    .map_err(|e| format!("switchyard-server: {e}"))?;
+    serde_json::from_value(reply["harnesses"].clone())
+        .map_err(|e| format!("switchyard-server: harnesses: {e}"))
+}
+
 /// Ask the server to check the task registry now, after an action changed
 /// it. Quietly does nothing without a server: the registry is read fresh
 /// on the direct path anyway.

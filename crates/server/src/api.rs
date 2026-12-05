@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use switchyard_core::links::Unlinked;
-use switchyard_core::{actions, changes, folders, launch, tasks, transcript};
+use switchyard_core::{actions, changes, config, folders, launch, naming, tasks, transcript};
 
 use crate::hostinfo::FOLDERS_STALE;
 use crate::mcp::{Endpoint, Request};
@@ -102,6 +102,7 @@ fn dispatch(cmd: &str, body: &Value, endpoint: &Endpoint) -> Result<Value, Strin
             let project = body["project"].as_str().unwrap_or("");
             Ok(endpoint.shared.lock().probes_reply(project, Instant::now()))
         }
+        "default_harnesses" => Ok(default_harnesses()),
         "refresh" => {
             let _ = endpoint.asks.refresh.send("refresh");
             Ok(json!({ "ok": true }))
@@ -253,6 +254,23 @@ fn log_rpc_action(
         started.elapsed().as_millis(),
         res,
     ));
+}
+
+/// Each configured profile's current default harness (a pool's turn,
+/// peeked), for pickers on other hosts.
+fn default_harnesses() -> Value {
+    let harnesses: serde_json::Map<String, Value> = config::read()
+        .map(|c| {
+            c.harnesses
+                .keys()
+                .map(|profile| {
+                    let spec = naming::default_harness_in(&c.harnesses, profile);
+                    (profile.clone(), Value::String(spec))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    json!({ "harnesses": harnesses })
 }
 
 fn rpc_launch(body: &Value, endpoint: &Endpoint) -> Result<Value, String> {
