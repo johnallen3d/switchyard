@@ -1194,6 +1194,7 @@ fn help_float_sections() -> Vec<help::Section> {
                 ("esc", "drop y, selection, search, then leave"),
                 ("q ⌃C ⌃V", "leave"),
                 ("⇥", "leave for the reply box"),
+                ("⌃J ⌃K", "leave for the list, next or previous"),
                 ("⌃S", "collapse or expand the sidebar"),
             ],
         ),
@@ -4229,6 +4230,18 @@ impl App {
             && self.view == View::Inbox
         {
             self.expanded = !self.expanded;
+            return;
+        }
+        // ctrl-j and ctrl-k, in Inbox, leave scrollback (and any reply box
+        // or question card underneath) and move through the sidebar.
+        if let KeyCode::Char(c @ ('j' | 'k')) = k.code
+            && k.modifiers.contains(KeyModifiers::CONTROL)
+            && self.view == View::Inbox
+        {
+            self.leave_scrollback();
+            self.close_reply();
+            self.close_question(true);
+            self.wrap_step(if c == 'j' { 1 } else { -1 });
             return;
         }
         let Some((lines, nav)) = self.transcript_text() else {
@@ -9785,6 +9798,99 @@ mod tests {
         app.key(ctrl_s);
         let sb = app.scrollback.as_ref().unwrap();
         assert!(app.expanded && sb.typing.as_ref().is_some_and(|t| t.query == "x"));
+    }
+
+    #[test]
+    fn ctrl_j_and_k_in_scrollback_change_inbox_selection() {
+        let mut app = inbox_with_lifecycle();
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        let plain = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+
+        // Load a preview on Tab(0) so plain j/k in scrollback can also be verified.
+        let entries: Vec<_> = (0..20)
+            .map(|i| serde_json::json!({"kind": "assistant", "text": format!("line {i}")}))
+            .collect();
+        app.selected = app.rows.iter().position(|&i| i == Item::Tab(0));
+        app.paste(&format!(
+            "rex-data:preview\n-/s/a\n{}",
+            serde_json::json!({"entries": entries})
+        ));
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+
+        // Enter scrollback; plain k moves the scrollback cursor without leaving.
+        app.key(ctrl('v'));
+        assert!(app.scrollback.is_some());
+        let cursor_before = app.scrollback.as_ref().unwrap().cursor;
+        app.key(plain('k'));
+        assert!(app.scrollback.is_some());
+        assert_eq!(app.selected_item(), Some(Item::Tab(0)));
+        assert!(app.scrollback.as_ref().unwrap().cursor < cursor_before);
+
+        // ctrl-j leaves scrollback and moves to the next awake Inbox item.
+        app.key(ctrl('j'));
+        assert!(app.scrollback.is_none());
+        assert_eq!(app.selected_item(), Some(Item::Tab(2)));
+
+        // ctrl-k in scrollback leaves scrollback and moves to the previous awake item.
+        app.scrollback = Some(scrollback::Scrollback::new(
+            app.preview_want().unwrap(),
+            10,
+            5,
+        ));
+        app.key(ctrl('k'));
+        assert!(app.scrollback.is_none());
+        assert_eq!(app.selected_item(), Some(Item::Tab(0)));
+
+        // ctrl-k wraps past the top (skipping snoozed) even while typing a search.
+        let mut sb = scrollback::Scrollback::new(app.preview_want().unwrap(), 10, 5);
+        sb.typing = Some(scrollback::Typing {
+            forward: true,
+            query: "foo".into(),
+        });
+        app.scrollback = Some(sb);
+        app.key(ctrl('k'));
+        assert!(app.scrollback.is_none());
+        assert_eq!(app.selected_item(), Some(Item::Tab(2)));
+
+        // Entered from the reply box (via ctrl-v), ctrl-j leaves both and keeps the draft.
+        app.selected = app.rows.iter().position(|&i| i == Item::Tab(0));
+        app.open_reply();
+        app.key(plain('h'));
+        app.key(plain('i'));
+        app.key(ctrl('v'));
+        assert!(app.scrollback.is_some() && app.reply.is_some());
+        app.key(ctrl('j'));
+        assert!(app.scrollback.is_none() && app.reply.is_none());
+        assert_eq!(app.selected_item(), Some(Item::Tab(2)));
+        assert_eq!(
+            app.drafts
+                .get(&("s".into(), "a".into()))
+                .map(String::as_str),
+            Some("hi")
+        );
+
+        // Entered from a question card (via ctrl-v), ctrl-j leaves both and keeps the draft.
+        app.selected = app.rows.iter().position(|&i| i == Item::Tab(0));
+        let qkey = ("s".to_string(), "a".to_string());
+        app.question = Some(question::QuestionCard::new(
+            qkey.clone(),
+            "pinned".into(),
+            vec![switchyard_core::transcript::PromptQuestion {
+                question: "Pick?".into(),
+                options: vec!["A".into(), "B".into()],
+                multi_select: false,
+            }],
+        ));
+        app.scrollback = Some(scrollback::Scrollback::new(
+            app.preview_want().unwrap(),
+            10,
+            5,
+        ));
+        app.key(ctrl('j'));
+        assert!(app.scrollback.is_none() && app.question.is_none());
+        assert!(app.question_drafts.contains_key(&qkey));
+        assert_eq!(app.selected_item(), Some(Item::Tab(2)));
     }
 
     #[test]

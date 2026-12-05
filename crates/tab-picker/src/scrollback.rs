@@ -30,7 +30,7 @@
 //!   Inbox for the reply box, to paste it in.
 //! - Escape drops a pending `y`, the selection, then the search, then
 //!   leaves; `q`, ctrl-c and ctrl-v again leave. Tab, in Inbox, leaves for
-//!   the reply box.
+//!   the reply box, and ctrl-j/ctrl-k leave for the list and move in it.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
