@@ -394,6 +394,10 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 
 fn brief_counts_meta(brief: &ExecutiveBrief) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
+    let questions = clean_prose_items(&brief.open_questions).len() as u64;
+    if questions > 0 {
+        parts.push(plural(questions, "question"));
+    }
     if !brief.checks_run.is_empty() {
         parts.push(plural(brief.checks_run.len() as u64, "check"));
     }
@@ -523,7 +527,26 @@ fn render_brief_sections(
             }
         };
 
+    let open_questions = clean_prose_items(&brief.open_questions);
+    let push_open_questions =
+        |out: &mut Vec<Line<'static>>,
+         section: &mut dyn FnMut(&mut Vec<Line<'static>>, &str, Color)| {
+            if !open_questions.is_empty() {
+                section(out, "Open questions", p.gold);
+                push_markdown_bullets(
+                    out,
+                    "? ",
+                    Style::new().fg(p.gold),
+                    &open_questions,
+                    width,
+                    Style::new().fg(p.gold),
+                    p,
+                );
+            }
+        };
+
     if order == SectionOrder::DescriptionFirst {
+        push_open_questions(out, &mut section);
         push_behavior(out, &mut section);
     }
 
@@ -560,20 +583,6 @@ fn render_brief_sections(
         );
     }
 
-    let open_questions = clean_prose_items(&brief.open_questions);
-    if !open_questions.is_empty() {
-        section(out, "Open questions", p.gold);
-        push_markdown_bullets(
-            out,
-            "? ",
-            Style::new().fg(p.gold),
-            &open_questions,
-            width,
-            Style::new().fg(p.gold),
-            p,
-        );
-    }
-
     let risks = clean_prose_items(&brief.shortcuts_risks);
     if !risks.is_empty() {
         section(out, "Shortcuts & risks", p.gold);
@@ -590,6 +599,7 @@ fn render_brief_sections(
 
     if order == SectionOrder::DescriptionLast {
         push_behavior(out, &mut section);
+        push_open_questions(out, &mut section);
     }
 }
 
@@ -1108,6 +1118,7 @@ mod tests {
             ..Default::default()
         };
         let rows: Vec<String> = brief_lines(&brief, 60, &p).iter().map(text).collect();
+        assert_eq!(brief_summary(&brief, 0), "1 question · 1 check");
         assert!(rows.contains(&"Failing checks".to_string()), "{rows:?}");
         assert!(rows.contains(&"✗ nix flake check".to_string()), "{rows:?}");
         assert!(rows.contains(&"Root cause".to_string()), "{rows:?}");
@@ -1122,6 +1133,19 @@ mod tests {
                 .any(|r| r.contains("? Should threshold default to 0.75?")),
             "{rows:?}"
         );
+        // In the top-anchored Brief lens, Open questions sits first (above Behavior changed and Checks run).
+        let lens_oq = rows.iter().position(|r| r == "Open questions").unwrap();
+        let lens_bh = rows.iter().position(|r| r == "Behavior changed").unwrap();
+        let lens_checks = rows.iter().position(|r| r == "Checks run").unwrap();
+        assert!(lens_oq < lens_bh && lens_bh < lens_checks, "{rows:?}");
+
+        // In the bottom-anchored transcript card, Open questions sits last (right above the input bar).
+        let card: Vec<String> = brief_card_lines(&brief, 60, &p).iter().map(text).collect();
+        assert!(card[1].contains("1 question · 1 check"), "{card:?}");
+        let card_checks = card.iter().position(|r| r == "Checks run").unwrap();
+        let card_bh = card.iter().position(|r| r == "Behavior changed").unwrap();
+        let card_oq = card.iter().position(|r| r == "Open questions").unwrap();
+        assert!(card_checks < card_bh && card_bh < card_oq, "{card:?}");
 
         let confident = TriageResult {
             label: TriageLabel::NeedsHumanDecision,

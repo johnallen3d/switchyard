@@ -840,7 +840,29 @@ pub fn build_brief_state(
     let mut sections: Vec<String> = Vec::new();
 
     if let Some(h) = handoff.map(str::trim).filter(|s| !s.is_empty()) {
-        sections.push(format!("Handoff:\n{}", truncate_head(h, MAX_MESSAGE_CHARS)));
+        sections.push(format!(
+            "Handoff:\n{}",
+            truncate_head_and_tail(h, MAX_MESSAGE_CHARS)
+        ));
+    }
+
+    if let Some(questions) = transcript["question"].as_array().filter(|q| !q.is_empty()) {
+        let mut q_lines = Vec::new();
+        for q in questions.iter().take(6) {
+            if let Some(text) = q["question"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                q_lines.push(format!("- {}", truncate_head(text, 240)));
+            }
+        }
+        if !q_lines.is_empty() {
+            sections.push(format!(
+                "Interactive prompt questions:\n{}",
+                q_lines.join("\n")
+            ));
+        }
     }
 
     let turn = current_turn_entries(transcript);
@@ -859,7 +881,7 @@ pub fn build_brief_state(
             let kind = entry["kind"].as_str().unwrap_or("assistant");
             messages.push(format!(
                 "[{kind}] {}",
-                truncate_head(text, MAX_MESSAGE_CHARS)
+                truncate_head_and_tail(text, MAX_MESSAGE_CHARS)
             ));
         }
     }
@@ -1106,6 +1128,18 @@ fn truncate_head(text: &str, max_chars: usize) -> String {
         out.push('…');
     }
     out
+}
+
+fn truncate_head_and_tail(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    let head_len = max_chars / 2;
+    let tail_len = max_chars.saturating_sub(head_len);
+    let head: String = text.chars().take(head_len).collect();
+    let tail: String = text.chars().skip(count.saturating_sub(tail_len)).collect();
+    format!("{head}\n…\n{tail}")
 }
 
 fn truncate_tail_or_head(text: &str, max_chars: usize, prefer_tail: bool) -> String {
@@ -1615,5 +1649,27 @@ mod tests {
             .unwrap();
         assert_eq!(scored.tier, ComplexityTier::Light);
         assert!((scored.score - 0.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn build_brief_state_includes_prompt_questions_and_preserves_closing_question() {
+        let long_body = format!(
+            "Implemented the cache rewrite.\n{}\nShould we migrate old entries?",
+            "x".repeat(MAX_MESSAGE_CHARS + 500)
+        );
+        let transcript = json!({
+            "question": [{"question": "Use strict mode?"}],
+            "entries": [
+                {"kind": "user", "text": "Rewrite cache"},
+                {"kind": "assistant", "text": long_body}
+            ]
+        });
+        let state = build_brief_state(&transcript, None, None).unwrap();
+        assert!(
+            state.contains("Interactive prompt questions:\n- Use strict mode?"),
+            "{state}"
+        );
+        assert!(state.contains("Implemented the cache rewrite."), "{state}");
+        assert!(state.contains("Should we migrate old entries?"), "{state}");
     }
 }

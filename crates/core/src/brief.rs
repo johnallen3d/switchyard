@@ -17,6 +17,7 @@ use crate::workers_ai::{ClairicBriefExtraction, WorkersAiClient};
 const MAX_BEHAVIOR: usize = 4;
 const MAX_CHECKS: usize = 8;
 const MAX_RISKS: usize = 6;
+const MAX_QUESTIONS: usize = 6;
 const MAX_BULLET_CHARS: usize = 180;
 
 const BOILERPLATE_PHRASES: &[&str] = &[
@@ -119,6 +120,7 @@ impl ExecutiveBrief {
         let (checks_run, failed_checks) = extract_checks(transcript);
         let assistant_text = substantive_assistant_text(transcript);
         let behavior_changed = extract_behavior(handoff, assistant_text.as_deref(), valid_changes);
+        let open_questions = extract_open_questions(transcript, handoff, assistant_text.as_deref());
         let shortcuts_risks = extract_risks(
             handoff,
             assistant_text.as_deref(),
@@ -130,7 +132,7 @@ impl ExecutiveBrief {
             checks_run,
             failing_checks: failed_checks,
             root_cause: None,
-            open_questions: Vec::new(),
+            open_questions,
             shortcuts_risks,
             generated_at,
             source: source.to_string(),
@@ -223,6 +225,7 @@ impl ExecutiveBrief {
             brief.root_cause = Some(clip_markdown(&rc, MAX_BULLET_CHARS));
         }
 
+        let mut clairic_questions = Vec::new();
         for q in ext.open_questions {
             let trimmed = q.trim();
             if trimmed.is_empty()
@@ -231,12 +234,15 @@ impl ExecutiveBrief {
             {
                 continue;
             }
-            push_unique(
-                &mut brief.open_questions,
+            push_unique_ci(
+                &mut clairic_questions,
                 clip_markdown(trimmed, MAX_BULLET_CHARS),
             );
         }
-        brief.open_questions.truncate(MAX_RISKS);
+        clairic_questions.truncate(MAX_QUESTIONS);
+        if !clairic_questions.is_empty() {
+            brief.open_questions = clairic_questions;
+        }
 
         brief
     }
@@ -388,17 +394,24 @@ fn extract_checks(transcript: &Value) -> (Vec<String>, Vec<String>) {
     (checks, failed)
 }
 
-/// Walk backwards through assistant entries in the current turn (since the last
-/// `user` entry) to find the last non-boilerplate assistant message.
-fn substantive_assistant_text(transcript: &Value) -> Option<String> {
-    let entries = transcript["entries"].as_array()?;
+/// Slice of transcript entries after the last `user` entry.
+fn current_turn_entries(transcript: &Value) -> &[Value] {
+    let entries = transcript["entries"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
     let mut turn_start = 0;
     for (i, e) in entries.iter().enumerate() {
         if e["kind"] == "user" {
             turn_start = i + 1;
         }
     }
-    entries[turn_start..]
+    &entries[turn_start..]
+}
+
+/// Walk backwards through assistant entries in the current turn (since the last
+/// `user` entry) to find the last non-boilerplate assistant message.
+fn substantive_assistant_text(transcript: &Value) -> Option<String> {
+    current_turn_entries(transcript)
         .iter()
         .rev()
         .filter(|e| e["kind"] == "assistant")
@@ -465,6 +478,371 @@ fn extract_risks(
     risks
 }
 
+fn extract_open_questions(
+    transcript: &Value,
+    handoff: Option<&str>,
+    assistant_text: Option<&str>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(questions) = transcript["question"].as_array() {
+        for q in questions {
+            if let Some(text) = q["question"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                push_question_item(&mut out, text);
+            }
+        }
+    }
+    for entry in current_turn_entries(transcript) {
+        if entry["kind"] == "ask"
+            && let Some(text) = entry["text"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            for item in extract_text_questions(text, Section::Question) {
+                push_question_item(&mut out, &item);
+            }
+        }
+    }
+    for source in [handoff, assistant_text].into_iter().flatten() {
+        for item in extract_text_questions(source, Section::Behavior) {
+            push_question_item(&mut out, &item);
+        }
+    }
+    out.truncate(MAX_QUESTIONS);
+    out
+}
+
+fn push_question_item(out: &mut Vec<String>, raw: &str) {
+    if out.len() >= MAX_QUESTIONS {
+        return;
+    }
+    let cleaned = strip_trailing_colon(&unwrap_file_links(raw.trim()));
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let visible = visible_inline_text(trimmed);
+    let lower = visible.trim().to_ascii_lowercase();
+    if lower.is_empty()
+        || matches!(lower.as_str(), "none" | "none." | "n/a" | "n/a.")
+        || is_generic_boilerplate(&visible)
+        || is_wrap_or_handoff_offer(&lower)
+    {
+        return;
+    }
+    push_unique_ci(out, clip_markdown(trimmed, MAX_BULLET_CHARS));
+}
+
+struct MarkdownScan {
+    in_fence: bool,
+    section: Section,
+    in_table: bool,
+    skip_deeper_than: Option<usize>,
+}
+
+struct ScannedLine<'a> {
+    indent: usize,
+    line: &'a str,
+    is_table_data: bool,
+}
+
+impl MarkdownScan {
+    fn new(section: Section) -> Self {
+        Self {
+            in_fence: false,
+            section,
+            in_table: false,
+            skip_deeper_than: None,
+        }
+    }
+
+    /// Advance past fences, blank lines, horizontal rules, table headers/dividers,
+    /// and section headings. Returns `Some(ScannedLine)` for content lines, or
+    /// `None` when the line was structural (with `heading_changed = true` when a
+    /// heading switched sections).
+    fn step<'a>(
+        &mut self,
+        lines: &[&'a str],
+        idx: usize,
+        heading_changed: &mut bool,
+    ) -> Option<ScannedLine<'a>> {
+        *heading_changed = false;
+        let raw = lines[idx];
+        let trimmed = raw.trim();
+        if trimmed.starts_with("```") {
+            self.in_fence = !self.in_fence;
+            self.in_table = false;
+            self.skip_deeper_than = None;
+            return None;
+        }
+        if self.in_fence || trimmed.is_empty() {
+            self.in_table = false;
+            return None;
+        }
+        let (indent, line) = strip_blockquote_indent(raw);
+        if line.is_empty() || is_horizontal_rule(line) {
+            self.in_table = false;
+            self.skip_deeper_than = None;
+            return None;
+        }
+        if is_table_separator(line) {
+            self.in_table = true;
+            self.skip_deeper_than = None;
+            return None;
+        }
+        if line.contains('|') && next_is_table_separator(lines, idx) {
+            self.in_table = false;
+            self.skip_deeper_than = None;
+            return None;
+        }
+        if let Some(heading) = heading_text(line) {
+            self.section = classify_heading(heading);
+            self.in_table = false;
+            self.skip_deeper_than = None;
+            *heading_changed = true;
+            return None;
+        }
+        let is_table_data = if self.in_table && has_unquoted_pipe(line) {
+            true
+        } else {
+            self.in_table = false;
+            looks_like_table_row(line)
+        };
+        Some(ScannedLine {
+            indent,
+            line,
+            is_table_data,
+        })
+    }
+}
+
+fn extract_text_questions(text: &str, default_section: Section) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut scan = MarkdownScan::new(default_section);
+    let mut saw_question_in_section = false;
+
+    for i in 0..lines.len() {
+        let mut heading_changed = false;
+        let Some(scanned) = scan.step(&lines, i, &mut heading_changed) else {
+            if heading_changed {
+                saw_question_in_section = false;
+            }
+            continue;
+        };
+        if scanned.is_table_data || scan.section == Section::Skip {
+            continue;
+        }
+        if let Some(parent_indent) = scan.skip_deeper_than {
+            if scanned.indent > parent_indent {
+                continue;
+            }
+            scan.skip_deeper_than = None;
+        }
+        let (is_bullet, body) = strip_bullet_flag(scanned.line);
+        let cleaned = unwrap_file_links(body);
+        let cleaned = cleaned.trim();
+        if cleaned.is_empty() || is_lead_in_label(cleaned) {
+            continue;
+        }
+        if scan.section == Section::Question {
+            if saw_question_in_section && is_option_bullet(cleaned) {
+                continue;
+            }
+            out.push(cleaned.to_string());
+            saw_question_in_section = true;
+            scan.skip_deeper_than = is_bullet.then_some(scanned.indent);
+        } else {
+            let questions = extract_question_sentences(cleaned);
+            if !questions.is_empty() {
+                out.extend(questions);
+                scan.skip_deeper_than = is_bullet.then_some(scanned.indent);
+            }
+        }
+        if out.len() >= MAX_QUESTIONS {
+            break;
+        }
+    }
+    out
+}
+
+fn extract_question_sentences(line: &str) -> Vec<String> {
+    if !line.contains('?') {
+        return Vec::new();
+    }
+    let bytes = line.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut clause_start = 0usize;
+    let mut in_double_quote = false;
+    let mut paren_depth = 0usize;
+
+    while i < line.len() {
+        match bytes[i] {
+            b'\\' => {
+                i = next_escaped_end(line, i);
+                continue;
+            }
+            b'`' => {
+                if let Some((end, _, _)) = parse_code_span(line, i) {
+                    i = end;
+                    continue;
+                }
+            }
+            b'[' => {
+                if let Some((end, _, _, _)) = parse_link(line, i) {
+                    i = end;
+                    continue;
+                }
+            }
+            b'"' => {
+                if in_double_quote {
+                    in_double_quote = false;
+                } else {
+                    let prev_ok = i == 0
+                        || line[..i].chars().next_back().is_some_and(|c| {
+                            c.is_whitespace() || matches!(c, '(' | '[' | ':' | '-' | '—' | '–')
+                        });
+                    if prev_ok && line[i + 1..].contains('"') {
+                        in_double_quote = true;
+                    }
+                }
+            }
+            b'(' if !in_double_quote => paren_depth += 1,
+            b')' if !in_double_quote => paren_depth = paren_depth.saturating_sub(1),
+            b'.' | b'!' if !in_double_quote && paren_depth == 0 => {
+                if is_sentence_boundary(line, i, clause_start) {
+                    clause_start = i + 1;
+                }
+            }
+            b'?' if !in_double_quote => {
+                let next_ch = line[i + 1..].chars().next();
+                let closing_paren = next_ch == Some(')') && paren_depth > 0;
+                let next_ok = !closing_paren
+                    && next_ch.is_none_or(|c| {
+                        c.is_whitespace() || matches!(c, ')' | ']' | '*' | '_' | '\'')
+                    });
+                let mut end = i + 1;
+                while end < line.len() && matches!(bytes[end], b'*' | b'_') {
+                    end += 1;
+                }
+                let raw_clause = line[clause_start..end].trim();
+                let before_q = line[clause_start..i].trim();
+                let in_url = before_q
+                    .split_whitespace()
+                    .last()
+                    .is_some_and(|w| w.contains("://") || w.starts_with("www."));
+                if next_ok && !in_url && is_substantive_question_clause(raw_clause) {
+                    out.push(raw_clause.to_string());
+                }
+                clause_start = end;
+                paren_depth = 0;
+                i = end;
+                continue;
+            }
+            _ => {}
+        }
+        i += line[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    out
+}
+
+fn is_sentence_boundary(line: &str, punct_idx: usize, clause_start: usize) -> bool {
+    if !line[punct_idx + 1..]
+        .chars()
+        .next()
+        .is_some_and(char::is_whitespace)
+    {
+        return false;
+    }
+    let word = line[clause_start..=punct_idx]
+        .split_whitespace()
+        .last()
+        .unwrap_or("");
+    if word.ends_with("..") {
+        return false;
+    }
+    if line.as_bytes()[punct_idx] == b'.' {
+        let lower = word
+            .trim_matches(|c: char| matches!(c, '*' | '_' | '(' | ')' | '"'))
+            .to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "e.g." | "i.e." | "etc." | "vs." | "mr." | "mrs." | "ms." | "dr."
+        ) {
+            return false;
+        }
+        let stem = lower.trim_end_matches('.');
+        if !stem.is_empty() && stem.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_substantive_question_clause(clause: &str) -> bool {
+    let visible = visible_inline_text(clause);
+    let trimmed = visible.trim();
+    if trimmed.is_empty() || !trimmed.chars().any(|c| c.is_ascii_alphabetic()) {
+        return false;
+    }
+    if trimmed.split_whitespace().count() < 2 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    !is_wrap_or_handoff_offer(&lower) && !is_rhetorical_heading_question(trimmed)
+}
+
+fn is_pure_question_line(cleaned: &str) -> bool {
+    let qs = extract_question_sentences(cleaned);
+    qs.first().is_some_and(|first| {
+        let trimmed = cleaned.trim();
+        trimmed.starts_with(first.as_str())
+    })
+}
+
+fn is_option_bullet(cleaned: &str) -> bool {
+    let visible = visible_inline_text(cleaned);
+    let lower = visible.trim_start().to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("option ") else {
+        return false;
+    };
+    let mut chars = rest.chars();
+    let Some(tag) = chars.next() else {
+        return false;
+    };
+    tag.is_ascii_alphanumeric()
+        && chars
+            .next()
+            .is_some_and(|c| matches!(c, ':' | ')' | '.' | ' ' | '-' | '—' | '–'))
+}
+
+fn is_rhetorical_heading_question(text: &str) -> bool {
+    let trimmed = text.trim().trim_end_matches('?').trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    if words.is_empty() || words.len() > 4 {
+        return false;
+    }
+    matches!(
+        lower.as_str(),
+        "why"
+            | "what changed"
+            | "what was fixed"
+            | "what was changed"
+            | "what's next"
+            | "whats next"
+            | "what next"
+            | "how it works"
+            | "how does it work"
+            | "so what"
+    )
+}
+
 fn extract_heading_risks(text: &str) -> Vec<String> {
     extract_markdown_items(text, true, MAX_RISKS)
 }
@@ -472,84 +850,62 @@ fn extract_heading_risks(text: &str) -> Vec<String> {
 fn extract_markdown_items(text: &str, want_risks: bool, max: usize) -> Vec<String> {
     let lines: Vec<&str> = text.lines().collect();
     let mut out: Vec<String> = Vec::new();
-    let mut in_fence = false;
-    let mut section = Section::Behavior;
-    let mut in_table = false;
-    let mut skip_deeper_than: Option<usize> = None;
-    for (i, raw) in lines.iter().enumerate() {
-        let trimmed = raw.trim();
-        if trimmed.starts_with("```") {
-            in_fence = !in_fence;
-            in_table = false;
-            skip_deeper_than = None;
+    let mut scan = MarkdownScan::new(Section::Behavior);
+    let mut after_question = false;
+    for i in 0..lines.len() {
+        let mut heading_changed = false;
+        let Some(scanned) = scan.step(&lines, i, &mut heading_changed) else {
+            if heading_changed {
+                after_question = false;
+            }
             continue;
-        }
-        if in_fence || trimmed.is_empty() {
-            in_table = false;
-            continue;
-        }
-        let (indent, line) = strip_blockquote_indent(raw);
-        if line.is_empty() || is_horizontal_rule(line) {
-            in_table = false;
-            skip_deeper_than = None;
-            continue;
-        }
-        if is_table_separator(line) {
-            in_table = true;
-            skip_deeper_than = None;
-            continue;
-        }
-        if line.contains('|') && next_is_table_separator(&lines, i) {
-            in_table = false;
-            skip_deeper_than = None;
-            continue;
-        }
-        if let Some(heading) = heading_text(line) {
-            section = classify_heading(heading);
-            in_table = false;
-            skip_deeper_than = None;
-            continue;
-        }
-        let is_table_data = if in_table && has_unquoted_pipe(line) {
-            true
-        } else {
-            in_table = false;
-            looks_like_table_row(line)
         };
         let target_section = if want_risks {
-            section == Section::Risk
+            scan.section == Section::Risk
         } else {
-            section == Section::Behavior
+            scan.section == Section::Behavior
         };
         if !target_section {
             continue;
         }
-        let (is_bullet, cleaned) = if is_table_data {
-            skip_deeper_than = None;
-            let Some(row) = format_table_row(line) else {
+        let (is_bullet, cleaned) = if scanned.is_table_data {
+            scan.skip_deeper_than = None;
+            let Some(row) = format_table_row(scanned.line) else {
                 continue;
             };
             (false, unwrap_file_links(&row))
         } else {
-            if let Some(parent_indent) = skip_deeper_than {
-                if indent > parent_indent {
+            if let Some(parent_indent) = scan.skip_deeper_than {
+                if scanned.indent > parent_indent {
                     if let Some(prev) = out.last_mut() {
                         *prev = strip_trailing_colon(prev);
                     }
                     continue;
                 }
-                skip_deeper_than = None;
+                scan.skip_deeper_than = None;
             }
-            let (is_bullet, body) = strip_bullet_flag(line);
+            let (is_bullet, body) = strip_bullet_flag(scanned.line);
             (is_bullet, unwrap_file_links(body))
         };
         let cleaned = cleaned.trim();
-        if !is_table_data && is_lead_in_label(cleaned) {
+        if !scanned.is_table_data && is_lead_in_label(cleaned) {
             continue;
+        }
+        if !want_risks && !scanned.is_table_data {
+            if is_pure_question_line(cleaned) {
+                after_question = true;
+                scan.skip_deeper_than = is_bullet.then_some(scanned.indent);
+                continue;
+            }
+            if after_question && is_option_bullet(cleaned) {
+                scan.skip_deeper_than = is_bullet.then_some(scanned.indent);
+                continue;
+            }
+            after_question = false;
         }
         if should_keep_item(cleaned, want_risks) {
             out.push(cleaned.to_string());
-            skip_deeper_than = is_bullet.then_some(indent);
+            scan.skip_deeper_than = is_bullet.then_some(scanned.indent);
             if out.len() >= max {
                 break;
             }
@@ -585,17 +941,65 @@ fn should_keep_item(cleaned: &str, want_risks: bool) -> bool {
 enum Section {
     Behavior,
     Risk,
+    Question,
     Skip,
 }
 
 fn classify_heading(heading: &str) -> Section {
-    if is_risk_heading(heading) {
+    if is_question_heading(heading) {
+        Section::Question
+    } else if is_risk_heading(heading) {
         Section::Risk
     } else if is_skip_heading(heading) {
         Section::Skip
     } else {
         Section::Behavior
     }
+}
+
+fn is_question_heading(heading: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "question",
+        "questions",
+        "open question",
+        "open questions",
+        "one question",
+        "a question",
+        "decision needed",
+        "decisions needed",
+        "needs decision",
+        "need decision",
+        "needs your decision",
+        "needs input",
+        "needs your input",
+        "you decide",
+        "your decision",
+        "your call",
+        "clarification needed",
+        "needs clarification",
+    ];
+    let lower = heading.trim().trim_end_matches(':').to_ascii_lowercase();
+    if EXACT.contains(&lower.as_str()) {
+        return true;
+    }
+    [
+        "open question",
+        "unresolved question",
+        "question for ",
+        "questions for ",
+        "decision needed",
+        "decisions needed",
+        "needs decision",
+        "needs your decision",
+        "needs input",
+        "needs your input",
+        "you decide",
+        "for you to decide",
+        "clarification needed",
+        "needs clarification",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
 }
 
 fn is_skip_heading(heading: &str) -> bool {
@@ -661,7 +1065,10 @@ fn heading_text(line: &str) -> Option<&str> {
         .and_then(|s| s.strip_suffix("**:").or_else(|| s.strip_suffix("**")))
     {
         let text = inner.trim_end_matches(':').trim();
-        if !text.is_empty() && !text.contains("**") {
+        if !text.is_empty()
+            && !text.contains("**")
+            && (!text.ends_with('?') || is_rhetorical_heading_question(text))
+        {
             return Some(text);
         }
     }
@@ -894,11 +1301,7 @@ pub fn unwrap_file_links(s: &str) -> String {
     out
 }
 
-/// Whether `s` is a pure label or short lead-in ending in `:` (such as
-/// `Today:`, `What the helpers found:`, `**These break for sure:**`, or
-/// `**a.rs** & **b.rs**:`) rather than a substantive standalone summary item.
-#[must_use]
-pub fn is_lead_in_label(s: &str) -> bool {
+fn visible_inline_text(s: &str) -> String {
     let mut segs = Vec::new();
     tokenize_inline(s.trim(), &mut segs);
     let mut visible = String::new();
@@ -910,6 +1313,17 @@ pub fn is_lead_in_label(s: &str) -> bool {
             Seg::Open(_) | Seg::Close(_) => {}
         }
     }
+    visible
+}
+
+/// Whether `s` is a pure label or short lead-in ending in `:` (such as
+/// `Today:`, `What the helpers found:`, `**These break for sure:**`, or
+/// `**a.rs** & **b.rs**:`) rather than a substantive standalone summary item.
+#[must_use]
+pub fn is_lead_in_label(s: &str) -> bool {
+    let mut segs = Vec::new();
+    tokenize_inline(s.trim(), &mut segs);
+    let visible = visible_inline_text(s);
     let trimmed = visible.trim();
     let Some(body) = trimmed.strip_suffix(':') else {
         return false;
@@ -965,6 +1379,16 @@ pub fn strip_trailing_colon(s: &str) -> String {
 
 fn push_unique(list: &mut Vec<String>, item: String) {
     if !item.is_empty() && !list.iter().any(|existing| existing == &item) {
+        list.push(item);
+    }
+}
+
+fn push_unique_ci(list: &mut Vec<String>, item: String) {
+    if !item.is_empty()
+        && !list
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&item))
+    {
         list.push(item);
     }
 }
@@ -1822,5 +2246,139 @@ I told her to:
         assert_eq!(fallback.failing_checks, vec!["cargo clippy --workspace"]);
         assert_eq!(fallback.root_cause, None);
         assert_eq!(fallback.open_questions, Vec::<String>::new());
+    }
+
+    #[test]
+    fn extract_captures_open_questions_from_prose_sections_asks_and_prompts() {
+        // Real-world regression: agent asked a decision question below 4 behavior bullets.
+        let transcript = json!({
+            "entries": [
+                {"kind": "user", "text": "Trim and run real-world tests"},
+                {
+                    "kind": "assistant",
+                    "text": "\
+I made the cuts and ran the real-world tests. PR #2762 is updated: https://github.com/amfaro/global-catalog/pull/2762
+
+**What I did**
+- Sol (`gpt-6.1-sol`) reviewed the code and found about 125 lines to cut. It did not change files.
+- A second agent made the cuts. The diff went from +391 −176 to +265 −173. All 324 tests pass.
+- The cuts:
+  - The benchmark script is gone. Its results stay in the PR text.
+  - Request files no longer store the extra Clairic data.
+- I pushed the commit to the PR and updated the PR text.
+
+**You decide (one question):** should \"USA\" or \"Plant Care\" count as words to drop?
+- **Option A:** add them to the naming rule. That is one line of text, and Clef will then pick \"Andermatt\" and \"Lallemand\".
+- **Option B:** leave it as it is. A person checks each request PR anyway.
+
+I would pick **A** if you want the short brand name every time.
+
+**Credit:** Claude Opus 5.5 wrote both commits.
+
+The two helper agents are done but still open in Switchyard. Tell me if you want me to archive them."
+                }
+            ]
+        });
+        let brief = ExecutiveBrief::extract(&transcript, None, None, "settled", 600);
+        assert_eq!(
+            brief.open_questions,
+            vec![
+                "**You decide (one question):** should \"USA\" or \"Plant Care\" count as words to drop?"
+            ]
+        );
+        assert!(brief.format_compact().contains("Open questions:"));
+
+        // Clairic replaces deterministic phrasing when non-empty (no duplicate), and
+        // preserves deterministic questions when Clairic returns empty or None.
+        let with_clairic = ExecutiveBrief::extract_with_clairic_fn(
+            &transcript,
+            None,
+            None,
+            "settled",
+            600,
+            |_, _, _| {
+                Some(ClairicBriefExtraction {
+                    open_questions: vec![
+                        "should \"USA\" or \"Plant Care\" count as words to drop?".into(),
+                    ],
+                    ..Default::default()
+                })
+            },
+        );
+        assert_eq!(
+            with_clairic.open_questions,
+            vec!["should \"USA\" or \"Plant Care\" count as words to drop?"]
+        );
+
+        let clairic_empty = ExecutiveBrief::extract_with_clairic_fn(
+            &transcript,
+            None,
+            None,
+            "settled",
+            600,
+            |_, _, _| Some(ClairicBriefExtraction::default()),
+        );
+        assert_eq!(
+            clairic_empty.open_questions,
+            vec![
+                "**You decide (one question):** should \"USA\" or \"Plant Care\" count as words to drop?"
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_open_questions_handles_sections_bold_prompts_and_avoids_false_positives() {
+        let transcript = json!({
+            "question": [
+                {"question": "Target staging or production first?"}
+            ],
+            "entries": [
+                {"kind": "user", "text": "Ship update"},
+                {"kind": "ask", "text": "Keep legacy v1 endpoint during rollout?"},
+                {
+                    "kind": "assistant",
+                    "text": "\
+**What changed?**
+- Fixed the confirmation prompt \"Are you sure?\" when archiving tasks.
+- Fetched team news (`?team={id}`) from https://example.com/api?q=open and [docs](https://example.com/docs?v=2).
+- Uses a fallback timeout (maybe 10s?) when unset.
+- Updated config parsing. Should `timeout_secs` default to 10 or 15?
+
+**Should we also backfill existing records?**
+- **Option A:** backfill now.
+- **Option B:** leave old records alone.
+
+## Open questions
+- Whether to drop the deprecated `v0` flag in the next release
+  - Option 1: keep for one cycle
+- None
+
+## Checks run
+- Should this section be ignored? Yes.
+
+All checks pass. Want me to /wrap?"
+                }
+            ]
+        });
+        let brief = ExecutiveBrief::extract(&transcript, None, None, "settled", 601);
+        assert_eq!(
+            brief.open_questions,
+            vec![
+                "Target staging or production first?",
+                "Keep legacy v1 endpoint during rollout?",
+                "Should `timeout_secs` default to 10 or 15?",
+                "**Should we also backfill existing records?**",
+                "Whether to drop the deprecated `v0` flag in the next release",
+            ]
+        );
+        // Standalone bold question + its options and Open questions section stay out of behavior_changed.
+        assert!(
+            !brief
+                .behavior_changed
+                .iter()
+                .any(|b| b.contains("backfill") || b.contains("Option A") || b.contains("v0")),
+            "{:?}",
+            brief.behavior_changed
+        );
     }
 }
