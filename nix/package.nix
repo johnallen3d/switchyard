@@ -17,6 +17,7 @@
 #
 # The Lua ships separately (the Home Manager module links it on the Mac).
 {
+  curl,
   git,
   lib,
   makeWrapper,
@@ -43,11 +44,12 @@ rustPlatform.buildRustPackage {
   # Compiled in for `switchyard --version`.
   env = lib.optionalAttrs (buildVersion != null) {SWITCHYARD_BUILD_VERSION = buildVersion;};
   nativeBuildInputs = [makeWrapper];
-  # core's launch tests make throwaway repos with git.
-  nativeCheckInputs = [git];
+  # core's launch tests make throwaway repos with git, and workers_ai's
+  # transport test exercises curl against a local mock server.
+  nativeCheckInputs = [curl git];
   postInstall = ''
-    # The picker lists this host's folders with zoxide; rex, ssh and git stay
-    # the caller's (the server's service sets its PATH).
+    # The picker lists this host's folders with zoxide; rex, ssh, git and curl
+    # stay the caller's (the server's service sets its PATH).
     wrapProgram $out/bin/switchyard --prefix PATH : ${lib.makeBinPath [zoxide]}
   '';
   meta = {
