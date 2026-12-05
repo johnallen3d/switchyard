@@ -19,7 +19,7 @@ use switchyard_ui::Palette;
 use switchyard_ui::draw::str_width;
 use switchyard_ui::protocol::DATA;
 
-use crate::scrollback::Nav;
+use crate::scrollback::{ContentAnchor, Nav, proportional_index};
 
 /// How often a highlighted agent's transcript is fetched again.
 pub const REFRESH: Duration = Duration::from_secs(2);
@@ -75,6 +75,28 @@ pub struct Preview {
     drawn: Option<(u16, Drawn)>,
 }
 
+/// A width-independent location within a rendered `Preview`, keyed by entry
+/// and markdown block so re-wrapping keeps the line anchored without drift
+/// from clipped tool lines or diagrams.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Anchor {
+    entry: usize,
+    range: Range<usize>,
+    /// Which contiguous run of `(entry, range)` in the drawn lines (0 for
+    /// normal blocks; 1 for a multi-block user message's bottom band).
+    run: usize,
+    pos: AnchorPos,
+    old_idx: usize,
+    old_len: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AnchorPos {
+    Before,
+    After,
+    Inside(ContentAnchor),
+}
+
 /// Drawn lines, and for each the entry and the bytes of its text it was
 /// drawn from (none for the blank lines between turns and blocks).
 #[derive(Default)]
@@ -91,6 +113,135 @@ impl Drawn {
         self.lines.push(line);
         self.from.push(from);
     }
+
+    fn anchor(&self, idx: usize) -> Option<Anchor> {
+        if self.lines.is_empty() {
+            return None;
+        }
+        let idx = idx.min(self.lines.len() - 1);
+        let old_len = self.lines.len();
+        if let Some(b) = run_bounds(&self.from, idx) {
+            let inner = ContentAnchor::capture(&self.lines[b.start..b.end], idx - b.start, 2);
+            return Some(Anchor {
+                entry: b.entry,
+                range: b.range,
+                run: b.run,
+                pos: AnchorPos::Inside(inner),
+                old_idx: idx,
+                old_len,
+            });
+        }
+        if let Some(j) = (idx + 1..self.from.len()).find(|&j| self.from[j].is_some())
+            && let Some(b) = run_bounds(&self.from, j)
+        {
+            return Some(Anchor {
+                entry: b.entry,
+                range: b.range,
+                run: b.run,
+                pos: AnchorPos::Before,
+                old_idx: idx,
+                old_len,
+            });
+        }
+        if let Some(j) = (0..idx).rev().find(|&j| self.from[j].is_some())
+            && let Some(b) = run_bounds(&self.from, j)
+        {
+            return Some(Anchor {
+                entry: b.entry,
+                range: b.range,
+                run: b.run,
+                pos: AnchorPos::After,
+                old_idx: idx,
+                old_len,
+            });
+        }
+        None
+    }
+
+    fn resolve(&self, anchor: &Anchor) -> usize {
+        if self.lines.is_empty() {
+            return 0;
+        }
+        let key = (anchor.entry, anchor.range.clone());
+        let Some((start, end)) = find_run(&self.from, &key, anchor.run) else {
+            return proportional_index(anchor.old_idx, anchor.old_len, self.lines.len());
+        };
+        match anchor.pos {
+            AnchorPos::Before => start.saturating_sub(1),
+            AnchorPos::After => end.min(self.lines.len() - 1),
+            AnchorPos::Inside(inner) => start + inner.resolve(&self.lines[start..end], 2),
+        }
+    }
+}
+
+struct RunBounds {
+    start: usize,
+    end: usize,
+    run: usize,
+    entry: usize,
+    range: Range<usize>,
+}
+
+/// Bounds, 0-based run index among identical keys, and key for the contiguous
+/// run in `from` containing `idx`.
+fn run_bounds(from: &[Option<(usize, Range<usize>)>], idx: usize) -> Option<RunBounds> {
+    let key = from.get(idx)?.as_ref()?;
+    let mut start = idx;
+    while start > 0 && from[start - 1].as_ref() == Some(key) {
+        start -= 1;
+    }
+    let mut end = idx + 1;
+    while end < from.len() && from[end].as_ref() == Some(key) {
+        end += 1;
+    }
+    let mut run = 0usize;
+    let mut i = 0;
+    while i < start {
+        if from[i].as_ref() == Some(key) {
+            run += 1;
+            while i < start && from[i].as_ref() == Some(key) {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    Some(RunBounds {
+        start,
+        end,
+        run,
+        entry: key.0,
+        range: key.1.clone(),
+    })
+}
+
+/// Bounds `(start, end)` of the `target_run`-th contiguous run matching `key`
+/// in `from`, or the last matching run if fewer exist.
+fn find_run(
+    from: &[Option<(usize, Range<usize>)>],
+    key: &(usize, Range<usize>),
+    target_run: usize,
+) -> Option<(usize, usize)> {
+    let mut run = 0usize;
+    let mut last = None;
+    let mut i = 0;
+    while i < from.len() {
+        if from[i].as_ref() == Some(key) {
+            let start = i;
+            while i < from.len() && from[i].as_ref() == Some(key) {
+                i += 1;
+            }
+            let bounds = (start, i);
+            if run == target_run {
+                return Some(bounds);
+            }
+            last = Some(bounds);
+            run += 1;
+        } else {
+            i += 1;
+        }
+    }
+    last
 }
 
 impl Preview {
@@ -105,6 +256,27 @@ impl Preview {
             .as_ref()
             .map(|(_, d)| d.lines.as_slice())
             .unwrap_or_default())
+    }
+
+    /// The lines last rendered by `lines`, or empty if none.
+    pub fn drawn_lines(&self) -> &[Line<'static>] {
+        self.drawn
+            .as_ref()
+            .map(|(_, d)| d.lines.as_slice())
+            .unwrap_or_default()
+    }
+
+    /// Capture a width-independent anchor for `idx` in the lines last drawn by
+    /// `lines`.
+    pub fn anchor_drawn(&self, idx: usize) -> Option<Anchor> {
+        let (_, drawn) = self.drawn.as_ref()?;
+        drawn.anchor(idx)
+    }
+
+    /// Resolve `anchor` against the lines last drawn by `lines`.
+    pub fn resolve(&self, anchor: &Anchor) -> Option<usize> {
+        let (_, drawn) = self.drawn.as_ref()?;
+        Some(drawn.resolve(anchor))
     }
 
     /// Where John's messages start, as last drawn, for scrollback's
@@ -1327,5 +1499,79 @@ mod tests {
             pv.lines(20, &Palette::load()).unwrap_err(),
             "no agent in this tab"
         );
+    }
+
+    #[test]
+    fn anchors_survive_rewrapping_across_paragraphs_tools_and_code() {
+        let p = Palette::load();
+        let json = serde_json::json!({
+            "entries": [
+                {
+                    "kind": "user",
+                    "text": "First paragraph of a user message that wraps at narrow widths.\n\nSecond paragraph of the same user message."
+                },
+                {
+                    "kind": "tool",
+                    "text": "bash: cargo test --workspace --all-targets --some-very-long-argument-that-gets-clipped"
+                },
+                {
+                    "kind": "assistant",
+                    "text": "Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda.\n\n```rust\nfn example() {\n    let value = some_very_long_expression_name_that_wraps_narrow();\n\n    println!(\"{value}\");\n}\n```\n\nClosing sentence with unique marker ZEBRA."
+                }
+            ]
+        });
+        let mut pv = parse(&format!("-/s/w\n{json}")).unwrap();
+
+        let narrow: Vec<String> = pv.lines(36, &p).unwrap().iter().map(text).collect();
+        let closing_narrow = narrow
+            .iter()
+            .position(|l| l.contains("Closing sentence"))
+            .unwrap();
+        let zebra_narrow = narrow.iter().position(|l| l.contains("ZEBRA")).unwrap();
+        let println_narrow = narrow.iter().position(|l| l.contains("println!")).unwrap();
+        let tool_narrow = narrow.iter().position(|l| l.contains("bash:")).unwrap();
+        let second_para_narrow = narrow
+            .iter()
+            .position(|l| l.contains("Second paragraph"))
+            .unwrap();
+
+        let a_closing = pv.anchor_drawn(closing_narrow).unwrap();
+        let a_zebra = pv.anchor_drawn(zebra_narrow).unwrap();
+        let a_println = pv.anchor_drawn(println_narrow).unwrap();
+        let a_tool = pv.anchor_drawn(tool_narrow).unwrap();
+        let a_second_para = pv.anchor_drawn(second_para_narrow).unwrap();
+        let a_blank_before_closing = pv.anchor_drawn(closing_narrow - 1).unwrap();
+
+        let wide: Vec<String> = pv.lines(90, &p).unwrap().iter().map(text).collect();
+        assert!(wide.len() < narrow.len(), "wider layout should wrap less");
+
+        let closing_wide = pv.resolve(&a_closing).unwrap();
+        let zebra_wide = pv.resolve(&a_zebra).unwrap();
+        let println_wide = pv.resolve(&a_println).unwrap();
+        let tool_wide = pv.resolve(&a_tool).unwrap();
+        let second_para_wide = pv.resolve(&a_second_para).unwrap();
+        let blank_wide = pv.resolve(&a_blank_before_closing).unwrap();
+
+        assert_eq!(closing_wide, zebra_wide);
+        assert!(wide[zebra_wide].contains("ZEBRA"), "{:?}", wide[zebra_wide]);
+        assert!(
+            wide[println_wide].contains("println!"),
+            "{:?}",
+            wide[println_wide]
+        );
+        assert!(wide[tool_wide].contains("bash:"), "{:?}", wide[tool_wide]);
+        assert!(
+            wide[second_para_wide].contains("Second paragraph"),
+            "{:?}",
+            wide[second_para_wide]
+        );
+        assert_eq!(blank_wide, closing_wide - 1);
+
+        // And wide -> narrow returns to the exact same lines.
+        let back_closing = pv.anchor_drawn(closing_wide).unwrap();
+        let back_println = pv.anchor_drawn(println_wide).unwrap();
+        let _ = pv.lines(36, &p).unwrap();
+        assert_eq!(pv.resolve(&back_closing).unwrap(), closing_narrow);
+        assert_eq!(pv.resolve(&back_println).unwrap(), println_narrow);
     }
 }

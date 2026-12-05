@@ -844,6 +844,7 @@ pub(crate) fn draw_scrollback(
 ) {
     let h = text.height as usize;
     sb.sync(lines.len(), h);
+    sb.width = text.width;
     let sel = sb.selection().filter(|_| sb.linewise());
     let width = |i: usize| {
         lines
@@ -906,6 +907,233 @@ pub(crate) fn draw_scrollback(
     }
     if lines.len() > h {
         draw::scrollbar(f, p, screen, sb.top, lines.len());
+    }
+}
+
+/// A width-independent anchor in Inbox's transcript lens (either inside the
+/// `Preview` entries or inside an appended settled Executive Brief card).
+enum TranscriptAnchor {
+    Preview(preview::Anchor),
+    BriefHead(usize),
+    BriefBody(scrollback::ContentAnchor),
+}
+
+impl TranscriptAnchor {
+    fn capture(
+        pv: &preview::Preview,
+        old_base_len: usize,
+        old_card: &[Line<'static>],
+        idx: usize,
+    ) -> Option<Self> {
+        if idx < old_base_len {
+            return pv.anchor_drawn(idx).map(Self::Preview);
+        }
+        let rel = idx - old_base_len;
+        if rel < 3 || old_card.len() <= 3 {
+            Some(Self::BriefHead(rel))
+        } else {
+            Some(Self::BriefBody(scrollback::ContentAnchor::capture(
+                &old_card[3..],
+                rel - 3,
+                0,
+            )))
+        }
+    }
+
+    fn resolve(
+        &self,
+        pv: &preview::Preview,
+        new_base_len: usize,
+        new_card: &[Line<'static>],
+    ) -> usize {
+        match self {
+            Self::Preview(a) => pv.resolve(a).unwrap_or(0),
+            Self::BriefHead(rel) => new_base_len + (*rel).min(new_card.len().saturating_sub(1)),
+            Self::BriefBody(a) => {
+                new_base_len
+                    + if new_card.len() > 3 {
+                        3 + a.resolve(&new_card[3..], 0)
+                    } else {
+                        new_card.len().saturating_sub(1)
+                    }
+            }
+        }
+    }
+}
+
+/// Anchors captured before re-wrapping the transcript at a new width.
+#[derive(Default)]
+struct TranscriptAnchors {
+    remap_sb: bool,
+    old_cursor: usize,
+    cursor: Option<TranscriptAnchor>,
+    selection: Option<TranscriptAnchor>,
+    skip: Option<TranscriptAnchor>,
+}
+
+impl TranscriptAnchors {
+    fn capture(
+        pv: &mut preview::Preview,
+        settled_brief: Option<&switchyard_core::brief::ExecutiveBrief>,
+        sb: Option<&scrollback::Scrollback>,
+        scroll: (usize, u16),
+        old_h: usize,
+        new_w: u16,
+        p: &Palette,
+    ) -> Self {
+        let mut out = Self::default();
+        if let Some(sb) = sb {
+            if sb.width == 0 || sb.width == new_w {
+                return out;
+            }
+            out.remap_sb = true;
+            out.old_cursor = sb.cursor;
+            if sb.at_bottom() && sb.anchor.is_none() {
+                return out;
+            }
+            let Ok(old_base) = pv.lines(sb.width, p) else {
+                return out;
+            };
+            let old_base_len = old_base.len();
+            let cursor_idx = (!sb.at_bottom()).then_some(sb.cursor);
+            let sel_idx = sb.anchor.map(|a| a.line);
+            let need_card = cursor_idx.is_some_and(|i| i >= old_base_len)
+                || sel_idx.is_some_and(|i| i >= old_base_len);
+            let old_card = settled_brief
+                .filter(|_| need_card)
+                .map(|b| changes::brief_card_lines(b, usize::from(sb.width), p))
+                .unwrap_or_default();
+            out.cursor =
+                cursor_idx.and_then(|i| TranscriptAnchor::capture(pv, old_base_len, &old_card, i));
+            out.selection =
+                sel_idx.and_then(|i| TranscriptAnchor::capture(pv, old_base_len, &old_card, i));
+            return out;
+        }
+        let (back, old_w) = scroll;
+        if back == 0 || old_w == 0 || old_w == new_w {
+            return out;
+        }
+        let Ok(old_base) = pv.lines(old_w, p) else {
+            return out;
+        };
+        let old_base_len = old_base.len();
+        let old_card = settled_brief
+            .map(|b| changes::brief_card_lines(b, usize::from(old_w), p))
+            .unwrap_or_default();
+        let old_total = old_base_len + old_card.len();
+        let old_skip = old_total.saturating_sub(old_h).saturating_sub(back);
+        out.skip = TranscriptAnchor::capture(pv, old_base_len, &old_card, old_skip);
+        out
+    }
+
+    fn apply(
+        &self,
+        pv: &preview::Preview,
+        new_base_len: usize,
+        new_card: &[Line<'static>],
+        text: Rect,
+        sb: Option<&mut scrollback::Scrollback>,
+        scroll_back: &mut usize,
+    ) {
+        let total = new_base_len + new_card.len();
+        let h = text.height as usize;
+        if let Some(sb) = sb {
+            if self.remap_sb {
+                sb.remap(text.width, total, h, |old| {
+                    let anchor = if old == self.old_cursor {
+                        self.cursor.as_ref()
+                    } else {
+                        self.selection.as_ref()
+                    };
+                    anchor.map_or(old, |a| a.resolve(pv, new_base_len, new_card))
+                });
+            }
+            return;
+        }
+        if let Some(a) = &self.skip {
+            let new_skip = a.resolve(pv, new_base_len, new_card);
+            let new_top = total.saturating_sub(h);
+            *scroll_back = new_top.saturating_sub(new_skip);
+        }
+    }
+}
+
+/// Anchors captured before re-wrapping `Changes` (`Diff`/`Commits`) at a new width.
+#[derive(Default)]
+struct ChangesAnchors {
+    remap_sb: bool,
+    old_cursor: usize,
+    cursor: Option<scrollback::ContentAnchor>,
+    selection: Option<scrollback::ContentAnchor>,
+    top: Option<scrollback::ContentAnchor>,
+}
+
+impl ChangesAnchors {
+    fn capture(
+        ch: &mut changes::Changes,
+        lens: changes::Lens,
+        now: u64,
+        sb: Option<&scrollback::Scrollback>,
+        changes_top: (usize, u16),
+        new_w: u16,
+        p: &Palette,
+    ) -> Self {
+        let mut out = Self::default();
+        if let Some(sb) = sb {
+            if sb.width == 0 || sb.width == new_w {
+                return out;
+            }
+            out.remap_sb = true;
+            out.old_cursor = sb.cursor;
+            if lens == changes::Lens::Commits || (sb.at_bottom() && sb.anchor.is_none()) {
+                return out;
+            }
+            let Ok(old_lines) = ch.lines(lens, sb.width, now, p) else {
+                return out;
+            };
+            if !sb.at_bottom() {
+                out.cursor = Some(scrollback::ContentAnchor::capture(old_lines, sb.cursor, 0));
+            }
+            if let Some(a) = sb.anchor {
+                out.selection = Some(scrollback::ContentAnchor::capture(old_lines, a.line, 0));
+            }
+            return out;
+        }
+        let (top, old_w) = changes_top;
+        if lens == changes::Lens::Commits || top == 0 || old_w == 0 || old_w == new_w {
+            return out;
+        }
+        if let Ok(old_lines) = ch.lines(lens, old_w, now, p) {
+            out.top = Some(scrollback::ContentAnchor::capture(old_lines, top, 0));
+        }
+        out
+    }
+
+    fn apply(
+        &self,
+        lines: &[Line<'static>],
+        text: Rect,
+        sb: Option<&mut scrollback::Scrollback>,
+        top: &mut usize,
+        width: &mut u16,
+    ) {
+        if let Some(sb) = sb {
+            if self.remap_sb {
+                sb.remap(text.width, lines.len(), text.height as usize, |old| {
+                    let anchor = if old == self.old_cursor {
+                        self.cursor
+                    } else {
+                        self.selection
+                    };
+                    anchor.map_or(old, |a| a.resolve(lines, 0))
+                });
+            }
+            return;
+        }
+        if let Some(a) = self.top {
+            *top = a.resolve(lines, 0);
+        }
+        *width = text.width;
     }
 }
 
@@ -1205,18 +1433,18 @@ struct App {
     changes: Option<changes::Changes>,
     /// The tab a standalone picker last asked its feed for changes of.
     asked_changes: Option<preview::Pane>,
-    /// The first line of the changes shown, from the top, and the tab and
-    /// lens that is for.
-    changes_top: (usize, Option<(preview::Pane, changes::Lens)>),
+    /// The first line of the changes shown, from the top, the tab and
+    /// lens that is for, and the width in columns it was last drawn at.
+    changes_top: (usize, Option<(preview::Pane, changes::Lens)>, u16),
     /// The preview fills the picker (ctrl-s), for reading: with the
     /// sidebar, it is collapsed.
     expanded: bool,
     /// Inbox is drawn as the sidebar and the highlighted row (see
     /// `draw_split`), as of the last frame.
     sidebar: bool,
-    /// How far the preview is scrolled back from its bottom, in lines, and
-    /// the pane that is for.
-    scroll: (usize, Option<preview::Pane>),
+    /// How far the preview is scrolled back from its bottom, in lines,
+    /// the pane that is for, and the width in columns it was last drawn at.
+    scroll: (usize, Option<preview::Pane>, u16),
     /// Scrollback over the transcript (ctrl-v; see scrollback.rs), while
     /// it has the keys.
     scrollback: Option<scrollback::Scrollback>,
@@ -1310,8 +1538,8 @@ impl App {
             lens: changes::Lens::Transcript,
             changes: None,
             asked_changes: None,
-            changes_top: (0, None),
-            scroll: (0, None),
+            changes_top: (0, None, 0),
+            scroll: (0, None, 0),
             scrollback: None,
             transcript: Rect::default(),
             copied: None,
@@ -3932,6 +4160,7 @@ impl App {
         let h = self.work.detail.text_area().height as usize;
         let top = self.work.detail.top();
         let mut sb = scrollback::Scrollback::new(self.work.detail.pane(&link), lines.len(), h);
+        sb.width = self.work.detail.text_area().width;
         sb.cursor = top.min(lines.len() - 1);
         sb.top = top;
         sb.nav = nav;
@@ -3972,6 +4201,7 @@ impl App {
             0
         };
         let mut sb = scrollback::Scrollback::new(pane, lines.len(), h);
+        sb.width = self.transcript.width;
         sb.nav = nav;
         sb.cursor = sb.cursor.saturating_sub(back);
         sb.sync(lines.len(), h);
@@ -4076,6 +4306,7 @@ impl App {
             Some(sb) if sb.pane.target == "work" => self.work.detail.set_top(sb.top),
             Some(sb) if sb.pane.target == "brief" || self.lens != changes::Lens::Transcript => {
                 self.changes_top.0 = sb.top;
+                self.changes_top.2 = sb.width;
             }
             _ => {}
         }
@@ -4634,7 +4865,7 @@ impl App {
         };
         // A new agent starts at the end of its transcript.
         if self.scroll.1.as_ref() != Some(&pane) {
-            self.scroll = (0, Some(pane.clone()));
+            self.scroll = (0, Some(pane.clone()), 0);
         }
         if self.lens == changes::Lens::Brief {
             let brief = self.saved_brief().cloned();
@@ -4648,6 +4879,7 @@ impl App {
             width: screen.width.saturating_sub(2),
             ..screen
         };
+        let old_h = self.transcript.height as usize;
         self.transcript = text;
         let settled_brief = self
             .selected_is_settled()
@@ -4656,33 +4888,56 @@ impl App {
         let Some(pv) = self.preview.as_mut().filter(|pv| pv.pane == pane) else {
             return draw::centered(f, screen, muted("Loading the transcript…"));
         };
-        match pv.lines(text.width, p) {
-            Err(e) => draw::centered(f, screen, muted(e)),
-            Ok(base_lines) => {
-                let combined;
-                let lines: &[Line<'static>] = if let Some(ref brief) = settled_brief {
-                    let mut all = base_lines.to_vec();
-                    all.extend(changes::brief_card_lines(brief, usize::from(text.width), p));
-                    combined = all;
-                    &combined
-                } else {
-                    base_lines
-                };
-                let h = text.height as usize;
-                if let Some(sb) = &mut self.scrollback {
-                    return draw_scrollback(f, p, screen, text, lines, sb);
-                }
-                let top = lines.len().saturating_sub(h);
-                self.scroll.0 = self.scroll.0.min(top);
-                let skip = top - self.scroll.0;
-                f.render_widget(
-                    Paragraph::new(lines[skip..lines.len().min(skip + h)].to_vec()),
-                    text,
-                );
-                if lines.len() > h {
-                    draw::scrollbar(f, p, screen, skip, lines.len());
-                }
-            }
+        let anchors = TranscriptAnchors::capture(
+            pv,
+            settled_brief.as_ref(),
+            self.scrollback.as_ref(),
+            (self.scroll.0, self.scroll.2),
+            old_h,
+            text.width,
+            p,
+        );
+        if let Err(e) = pv.lines(text.width, p) {
+            return draw::centered(f, screen, muted(e));
+        }
+        let base_lines = pv.drawn_lines();
+        let new_base_len = base_lines.len();
+        let new_card = settled_brief
+            .as_ref()
+            .map(|b| changes::brief_card_lines(b, usize::from(text.width), p))
+            .unwrap_or_default();
+        let combined;
+        let lines: &[Line<'static>] = if new_card.is_empty() {
+            base_lines
+        } else {
+            let mut all = Vec::with_capacity(new_base_len + new_card.len());
+            all.extend_from_slice(base_lines);
+            all.extend_from_slice(&new_card);
+            combined = all;
+            &combined
+        };
+        let h = text.height as usize;
+        anchors.apply(
+            pv,
+            new_base_len,
+            &new_card,
+            text,
+            self.scrollback.as_mut(),
+            &mut self.scroll.0,
+        );
+        if let Some(sb) = &mut self.scrollback {
+            return draw_scrollback(f, p, screen, text, lines, sb);
+        }
+        let top = lines.len().saturating_sub(h);
+        self.scroll.0 = self.scroll.0.min(top);
+        self.scroll.2 = text.width;
+        let skip = top - self.scroll.0;
+        f.render_widget(
+            Paragraph::new(lines[skip..lines.len().min(skip + h)].to_vec()),
+            text,
+        );
+        if lines.len() > h {
+            draw::scrollbar(f, p, screen, skip, lines.len());
         }
     }
 
@@ -4713,7 +4968,7 @@ impl App {
         self.transcript = text;
         let key = (pane.clone(), changes::Lens::Brief);
         if self.changes_top.1.as_ref() != Some(&key) {
-            self.changes_top = (0, Some(key));
+            self.changes_top = (0, Some(key), text.width);
         }
         let mut spans = Vec::new();
         if show_lenses {
@@ -4758,7 +5013,47 @@ impl App {
             return draw::centered(f, screen, msg);
         };
         let lines = changes::brief_lines(brief, usize::from(text.width), p);
+        self.remap_brief_scroll(brief, text, &lines);
         self.render_top_lines(f, screen, text, &lines);
+    }
+
+    fn remap_brief_scroll(
+        &mut self,
+        brief: &switchyard_core::brief::ExecutiveBrief,
+        text: Rect,
+        new_lines: &[Line<'static>],
+    ) {
+        let p = self.p;
+        if let Some(sb) = &mut self.scrollback {
+            if sb.width != 0 && sb.width != text.width {
+                let old_lines = (!sb.at_bottom() || sb.anchor.is_some())
+                    .then(|| changes::brief_lines(brief, usize::from(sb.width), &p));
+                let cursor_a = old_lines
+                    .as_deref()
+                    .filter(|_| !sb.at_bottom())
+                    .map(|old| scrollback::ContentAnchor::capture(old, sb.cursor, 0));
+                let sel_a = old_lines
+                    .as_deref()
+                    .zip(sb.anchor)
+                    .map(|(old, a)| scrollback::ContentAnchor::capture(old, a.line, 0));
+                let old_cursor = sb.cursor;
+                sb.remap(text.width, new_lines.len(), text.height as usize, |old| {
+                    if old == old_cursor {
+                        cursor_a.map_or(old, |a| a.resolve(new_lines, 0))
+                    } else {
+                        sel_a.map_or(old, |a| a.resolve(new_lines, 0))
+                    }
+                });
+            }
+            return;
+        }
+        let old_w = self.changes_top.2;
+        if self.changes_top.0 > 0 && old_w != 0 && old_w != text.width {
+            let old_lines = changes::brief_lines(brief, usize::from(old_w), &p);
+            let anchor = scrollback::ContentAnchor::capture(&old_lines, self.changes_top.0, 0);
+            self.changes_top.0 = anchor.resolve(new_lines, 0);
+        }
+        self.changes_top.2 = text.width;
     }
 
     fn render_top_lines(
@@ -4802,7 +5097,7 @@ impl App {
         let lens = self.lens;
         let key = (pane.clone(), lens);
         if self.changes_top.1.as_ref() != Some(&key) {
-            self.changes_top = (0, Some(key));
+            self.changes_top = (0, Some(key), text.width);
         }
         let ch = self.changes.as_mut().filter(|c| c.pane == *pane);
         let mut spans = Vec::new();
@@ -4827,9 +5122,25 @@ impl App {
         let Some(ch) = ch else {
             return draw::centered(f, screen, muted("Reading the changes…"));
         };
+        let anchors = ChangesAnchors::capture(
+            ch,
+            lens,
+            self.now,
+            self.scrollback.as_ref(),
+            (self.changes_top.0, self.changes_top.2),
+            text.width,
+            p,
+        );
         match ch.lines(lens, text.width, self.now, p) {
             Err(e) => draw::centered(f, screen, muted(e)),
             Ok(lines) => {
+                anchors.apply(
+                    lines,
+                    text,
+                    self.scrollback.as_mut(),
+                    &mut self.changes_top.0,
+                    &mut self.changes_top.2,
+                );
                 if let Some(sb) = &mut self.scrollback {
                     return draw_scrollback(f, p, screen, text, lines, sb);
                 }
@@ -11507,6 +11818,322 @@ mod tests {
             app.note
                 .as_ref()
                 .is_some_and(|n| n.text.contains("already suspended"))
+        );
+    }
+
+    #[test]
+    fn toggling_sidebar_preserves_scrollback_position_in_transcript() {
+        let mut app = App::new((String::new(), String::new()), View::Inbox);
+        app.follow = false;
+        app.paste("rex-data:rows\nS\t-\tlocal\ts\tdemo\nT\tagent\tdone\tclaude\t~/r\n");
+        app.paste("rex-data:tasks\n[]");
+        app.selected = app.rows.iter().position(|&i| i == Item::Tab(0));
+        // Wrapping entries that take 2 lines with the sidebar open (~75 cols)
+        // and 1 line with the sidebar collapsed (~112 cols), so narrow_cursor
+        // exceeds wide_len.
+        let entries: Vec<_> = (0..30)
+            .map(|i| {
+                serde_json::json!({
+                    "kind": "assistant",
+                    "text": format!(
+                        "ENTRY_{i:02} carries enough prose to wrap across two lines beside the sidebar yet fit on one wide line."
+                    )
+                })
+            })
+            .collect();
+        app.paste(&format!(
+            "rex-data:preview\n-/s/agent\n{}",
+            serde_json::json!({"entries": entries})
+        ));
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        let mut render = |app: &mut App| {
+            terminal.draw(|f| app.draw(f)).unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect::<String>()
+        };
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        let plain = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+
+        // Initial draw with sidebar open.
+        let text = render(&mut app);
+        assert!(app.sidebar && !app.expanded && text.contains("ENTRY_29"));
+
+        // Enter scrollback and jump back to ENTRY_20 (well below narrow len,
+        // yet its line index in narrow layout is GREATER than wide total len).
+        app.key(ctrl('v'));
+        for c in "?ENTRY_20\n".chars() {
+            app.key(if c == '\n' {
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+            } else {
+                plain(c)
+            });
+        }
+        let before = render(&mut app);
+        assert!(
+            before.contains("ENTRY_20") && !before.contains("ENTRY_29"),
+            "{before}"
+        );
+        let (narrow_cursor, narrow_top, narrow_len) = {
+            let sb = app.scrollback.as_ref().unwrap();
+            assert!(!sb.at_bottom());
+            (sb.cursor, sb.top, sb.len())
+        };
+
+        // Collapse the sidebar (ctrl-s) -> preview widens and total lines shrink.
+        app.key(ctrl('s'));
+        assert!(app.expanded && app.scrollback.is_some());
+        let after_hide = render(&mut app);
+        let (wide_cursor, wide_len) = {
+            let sb = app.scrollback.as_ref().unwrap();
+            (sb.cursor, sb.len())
+        };
+        assert!(
+            narrow_cursor >= wide_len,
+            "test should exercise old cursor ({narrow_cursor}) >= wide len ({wide_len}); narrow len was {narrow_len}"
+        );
+        assert!(
+            !app.scrollback.as_ref().unwrap().at_bottom(),
+            "collapsing sidebar must not jump scrollback to the bottom"
+        );
+        assert!(
+            after_hide.contains("ENTRY_20") && !after_hide.contains("ENTRY_29"),
+            "view should stay anchored on ENTRY_20 after hiding sidebar:\n{after_hide}"
+        );
+        let wide_lines = app.transcript_text().unwrap().0;
+        assert!(
+            wide_lines[wide_cursor].contains("ENTRY_20"),
+            "cursor line should stay on ENTRY_20, got: {:?}",
+            wide_lines[wide_cursor]
+        );
+
+        // Expand the sidebar back (ctrl-s) -> returns to the same line & viewport.
+        app.key(ctrl('s'));
+        assert!(!app.expanded && app.scrollback.is_some());
+        let after_show = render(&mut app);
+        assert!(
+            after_show.contains("ENTRY_20") && !after_show.contains("ENTRY_29"),
+            "{after_show}"
+        );
+        let sb = app.scrollback.as_ref().unwrap();
+        assert_eq!(sb.cursor, narrow_cursor);
+        assert_eq!(sb.top, narrow_top);
+    }
+
+    #[test]
+    fn toggling_sidebar_keeps_bottom_scrollback_at_bottom_and_preserves_selection() {
+        let mut app = App::new((String::new(), String::new()), View::Inbox);
+        app.follow = false;
+        app.paste("rex-data:rows\nS\t-\tlocal\ts\tdemo\nT\tagent\tdone\tclaude\t~/r\n");
+        app.paste("rex-data:tasks\n[]");
+        app.selected = app.rows.iter().position(|&i| i == Item::Tab(0));
+        let entries: Vec<_> = (0..25)
+            .map(|i| {
+                serde_json::json!({
+                    "kind": "assistant",
+                    "text": format!(
+                        "ITEM_{i:02} has long wrapped content so collapsing the sidebar significantly reduces total line count."
+                    )
+                })
+            })
+            .collect();
+        app.paste(&format!(
+            "rex-data:preview\n-/s/agent\n{}",
+            serde_json::json!({"entries": entries})
+        ));
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        let plain = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+
+        terminal.draw(|f| app.draw(f)).unwrap();
+        // Bottom-following scrollback stays at the bottom across ctrl-s.
+        app.key(ctrl('v'));
+        terminal.draw(|f| app.draw(f)).unwrap();
+        assert!(app.scrollback.as_ref().unwrap().at_bottom());
+        app.key(ctrl('s'));
+        terminal.draw(|f| app.draw(f)).unwrap();
+        assert!(app.scrollback.as_ref().unwrap().at_bottom());
+        app.key(ctrl('s'));
+        terminal.draw(|f| app.draw(f)).unwrap();
+        assert!(app.scrollback.as_ref().unwrap().at_bottom());
+
+        // Linewise visual selection stays anchored on the selected entries across ctrl-s.
+        for c in "?ITEM_10\n".chars() {
+            app.key(if c == '\n' {
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+            } else {
+                plain(c)
+            });
+        }
+        app.key(plain('V'));
+        for c in "/ITEM_11\n".chars() {
+            app.key(if c == '\n' {
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+            } else {
+                plain(c)
+            });
+        }
+        terminal.draw(|f| app.draw(f)).unwrap();
+        app.key(ctrl('s'));
+        terminal.draw(|f| app.draw(f)).unwrap();
+        app.key(plain('y'));
+        let copied = app.copied.as_deref().unwrap_or("");
+        assert!(
+            copied.contains("ITEM_10") && copied.contains("ITEM_11") && !copied.contains("ITEM_12"),
+            "{copied}"
+        );
+    }
+
+    fn inbox_with_brief_and_diff() -> App {
+        let mut app = App::new((String::new(), String::new()), View::Inbox);
+        app.follow = false;
+        app.paste("rex-data:rows\nS\t-\tlocal\ts\tdemo\nT\tagent\tdone\tclaude\t~/r\n");
+        let bullets: Vec<String> = (0..20)
+            .map(|i| {
+                format!(
+                    "BRIEF_{i:02} describes a detailed change that wraps across multiple rows when the sidebar is shown."
+                )
+            })
+            .collect();
+        let tasks = serde_json::json!([{
+            "name": "claude",
+            "host": "local",
+            "session_id": "s",
+            "window_id": "agent",
+            "project": "demo",
+            "status": "done",
+            "ended_at": null,
+            "brief": {
+                "behavior_changed": bullets,
+                "source": "settled",
+                "generated_at": 100
+            }
+        }])
+        .to_string();
+        app.paste(&format!("rex-data:tasks\n{tasks}"));
+        app.selected = app.rows.iter().position(|&i| i == Item::Tab(0));
+        let entries: Vec<_> = (0..25)
+            .map(|i| {
+                serde_json::json!({
+                    "kind": "assistant",
+                    "text": format!(
+                        "REPLY_{i:02} wraps across multiple lines in the narrow sidebar layout for reply-box scroll tests."
+                    )
+                })
+            })
+            .collect();
+        app.paste(&format!(
+            "rex-data:preview\n-/s/agent\n{}",
+            serde_json::json!({"entries": entries})
+        ));
+        let mut patch = String::from(
+            "diff --git a/src/lib.rs b/src/lib.rs\nindex 1..2 100644\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,30 +1,30 @@\n",
+        );
+        for i in 0..30 {
+            use std::fmt::Write as _;
+            let _ = writeln!(
+                patch,
+                "+let diff_marker_{i:02} = \"a_very_long_diff_line_that_wraps_when_the_inbox_sidebar_is_open_on_the_left\";"
+            );
+        }
+        let changes = serde_json::json!({
+            "base": "main",
+            "branch": "feature/x",
+            "dirty": 0,
+            "commits": [],
+            "files": [{"path": "src/lib.rs", "added": 30, "removed": 0, "binary": false, "untracked": false}],
+            "patch": patch,
+            "truncated": false
+        });
+        app.paste(&format!("rex-data:changes\n-/s/agent\n{changes}"));
+        app
+    }
+
+    #[test]
+    fn toggling_sidebar_preserves_scrollback_in_diff_brief_and_reply_scroll() {
+        let mut app = inbox_with_brief_and_diff();
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        let mut render = |app: &mut App| {
+            terminal.draw(|f| app.draw(f)).unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect::<String>()
+        };
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        let plain = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+
+        // 1. Reply-box non-scrollback scroll (PageUp) preserves content across ctrl-s.
+        render(&mut app);
+        app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        for _ in 0..4 {
+            app.key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        }
+        let before_reply = render(&mut app);
+        assert!(app.scroll.0 > 0 && !before_reply.contains("REPLY_24"));
+        app.key(ctrl('s'));
+        let after_reply = render(&mut app);
+        assert!(
+            app.scroll.0 > 0 && !after_reply.contains("REPLY_24"),
+            "reply scroll should not jump to bottom on ctrl-s:\n{after_reply}"
+        );
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.key(ctrl('s'));
+        render(&mut app);
+
+        // 2. Brief lens scrollback preserves content across ctrl-s.
+        app.key(ctrl('l'));
+        assert_eq!(app.lens, changes::Lens::Brief);
+        render(&mut app);
+        app.key(ctrl('v'));
+        for c in "?BRIEF_12\n".chars() {
+            app.key(if c == '\n' {
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+            } else {
+                plain(c)
+            });
+        }
+        render(&mut app);
+        app.key(ctrl('s'));
+        let brief_after = render(&mut app);
+        assert!(
+            brief_after.contains("BRIEF_12") && !app.scrollback.as_ref().unwrap().at_bottom(),
+            "{brief_after}"
+        );
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.key(ctrl('s'));
+        render(&mut app);
+
+        // 3. Diff lens scrollback preserves content across ctrl-s.
+        app.key(ctrl('l'));
+        assert_eq!(app.lens, changes::Lens::Diff);
+        render(&mut app);
+        app.key(ctrl('v'));
+        for c in "?diff_marker_18\n".chars() {
+            app.key(if c == '\n' {
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+            } else {
+                plain(c)
+            });
+        }
+        render(&mut app);
+        let diff_narrow_cursor = app.scrollback.as_ref().unwrap().cursor;
+        app.key(ctrl('s'));
+        let diff_after = render(&mut app);
+        let diff_sb = app.scrollback.as_ref().unwrap();
+        assert!(
+            !diff_sb.at_bottom() && diff_after.contains("diff_marker_18"),
+            "diff scrollback jumped (old cursor {diff_narrow_cursor}, new cursor {}/{})\n{diff_after}",
+            diff_sb.cursor,
+            diff_sb.len()
         );
     }
 }

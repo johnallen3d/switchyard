@@ -129,6 +129,9 @@ pub struct Scrollback {
     pub found: Option<(String, bool)>,
     /// Lines as of the last sync, to follow new output from the end.
     len: usize,
+    /// Width in columns of the wrapped lines `cursor`, `top`, `anchor`, and
+    /// `len` were last synced against (`0` until drawn at a width).
+    pub width: u16,
     /// Why the last search or copy came to nothing, for the footer.
     pub note: Option<String>,
     /// The text's sections, as the picker last gave them.
@@ -151,11 +154,51 @@ impl Scrollback {
             typing: None,
             found: None,
             len,
+            width: 0,
             note: None,
             nav: Nav::default(),
         };
         s.sync(len, height);
         s
+    }
+
+    /// Whether the cursor is currently following the last line.
+    pub fn at_bottom(&self) -> bool {
+        self.cursor + 1 >= self.len
+    }
+
+    /// Remap `cursor`, `top`, and any active selection `anchor` after the
+    /// underlying lines re-wrap from `self.width` to `new_width` (`new_len`
+    /// lines in a view `height` rows tall), using `map` to translate each old
+    /// line index to its closest new line index.
+    pub fn remap(
+        &mut self,
+        new_width: u16,
+        new_len: usize,
+        height: usize,
+        mut map: impl FnMut(usize) -> usize,
+    ) {
+        let last = new_len.saturating_sub(1);
+        let h = height.max(1);
+        if self.at_bottom() {
+            self.cursor = last;
+            self.top = new_len.saturating_sub(h);
+        } else {
+            let row = self
+                .cursor
+                .saturating_sub(self.top)
+                .min(h.saturating_sub(1));
+            let new_cursor = map(self.cursor).min(last);
+            self.cursor = new_cursor;
+            self.top = new_cursor
+                .saturating_sub(row)
+                .min(new_len.saturating_sub(h));
+        }
+        if let Some(a) = &mut self.anchor {
+            a.line = map(a.line).min(last);
+        }
+        self.len = new_len;
+        self.width = new_width;
     }
 
     /// Keep up with the transcript, now `len` lines in a view `height`
@@ -933,6 +976,135 @@ pub fn line_text(line: &Line) -> String {
     line.spans.iter().map(|s| s.content.as_ref()).collect()
 }
 
+/// Non-whitespace, non-box-drawing/block characters in `line` after skipping
+/// `skip_chars` leading gutter characters, invariant across line wrapping.
+fn line_content_len(line: &Line<'_>, skip_chars: usize) -> usize {
+    let text = line_text(line);
+    let body = if skip_chars == 0 {
+        text.as_str()
+    } else {
+        match text.char_indices().nth(skip_chars) {
+            Some((byte, _)) => &text[byte..],
+            None => "",
+        }
+    };
+    body.chars()
+        .filter(|&c| !c.is_whitespace() && !('\u{2500}'..='\u{259F}').contains(&c))
+        .count()
+}
+
+/// Proportional fallback index in `0..new_len` for `old_idx` in `0..old_len`.
+pub(crate) fn proportional_index(old_idx: usize, old_len: usize, new_len: usize) -> usize {
+    let last_old = old_len.saturating_sub(1);
+    let last_new = new_len.saturating_sub(1);
+    if last_old == 0 || last_new == 0 {
+        return 0;
+    }
+    let idx = old_idx.min(last_old) as u128;
+    let num = idx * (last_new as u128) + (last_old / 2) as u128;
+    usize::try_from(num / (last_old as u128)).unwrap_or(last_new)
+}
+
+/// A width-independent position within a slice of wrapped lines, tracked by
+/// cumulative content characters before the line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ContentAnchor {
+    idx: usize,
+    old_len: usize,
+    before: usize,
+    this: usize,
+    blank_ord: usize,
+    at_end_blank: bool,
+}
+
+impl ContentAnchor {
+    /// Capture the position of `idx` inside `lines`, skipping `skip_chars`
+    /// leading gutter characters on each line.
+    pub(crate) fn capture(lines: &[Line<'_>], idx: usize, skip_chars: usize) -> Self {
+        let old_len = lines.len();
+        if old_len == 0 {
+            return Self {
+                idx: 0,
+                old_len: 0,
+                before: 0,
+                this: 0,
+                blank_ord: 0,
+                at_end_blank: false,
+            };
+        }
+        let idx = idx.min(old_len - 1);
+        let mut before = 0usize;
+        let mut blank_ord = 0usize;
+        for line in &lines[..idx] {
+            let n = line_content_len(line, skip_chars);
+            if n == 0 {
+                blank_ord += 1;
+            } else {
+                before += n;
+                blank_ord = 0;
+            }
+        }
+        let this = line_content_len(&lines[idx], skip_chars);
+        Self {
+            idx,
+            old_len,
+            before,
+            this,
+            blank_ord: if this == 0 { blank_ord } else { 0 },
+            at_end_blank: this == 0 && idx + 1 == old_len,
+        }
+    }
+
+    /// Resolve this position inside `new_lines` wrapped at a different width.
+    pub(crate) fn resolve(self, new_lines: &[Line<'_>], skip_chars: usize) -> usize {
+        if new_lines.is_empty() || self.old_len == 0 || self.idx == 0 {
+            return 0;
+        }
+        if self.at_end_blank
+            && new_lines
+                .last()
+                .is_some_and(|l| line_content_len(l, skip_chars) == 0)
+        {
+            return new_lines.len() - 1;
+        }
+        let mut cum = 0usize;
+        if self.this > 0 {
+            for (i, line) in new_lines.iter().enumerate() {
+                let n = line_content_len(line, skip_chars);
+                if n > 0 && cum + n > self.before {
+                    return i;
+                }
+                cum += n;
+            }
+            return proportional_index(self.idx, self.old_len, new_lines.len());
+        }
+        let mut seen_blank = 0usize;
+        let mut last_blank = None;
+        let mut first_after = None;
+        for (i, line) in new_lines.iter().enumerate() {
+            let n = line_content_len(line, skip_chars);
+            if n == 0 && cum == self.before {
+                if seen_blank == self.blank_ord {
+                    return i;
+                }
+                seen_blank += 1;
+                last_blank = Some(i);
+            } else if n > 0 {
+                if cum >= self.before && first_after.is_none() {
+                    first_after = Some(i);
+                }
+                cum += n;
+                if cum > self.before {
+                    break;
+                }
+            }
+        }
+        last_blank
+            .or(first_after)
+            .unwrap_or_else(|| proportional_index(self.idx, self.old_len, new_lines.len()))
+    }
+}
+
 /// `line` with `style` patched over the chars in `ranges`.
 pub fn mark(line: Line<'static>, ranges: &[(usize, usize)], style: Style) -> Line<'static> {
     if ranges.is_empty() {
@@ -1296,5 +1468,76 @@ mod tests {
     fn copies_by_osc52() {
         assert_eq!(osc52("hi"), "\x1b]52;c;aGk=\x07");
         assert_eq!(osc52("hey"), "\x1b]52;c;aGV5\x07");
+    }
+
+    #[test]
+    fn content_anchor_maps_wrapped_lines_and_blanks() {
+        let narrow: Vec<Line<'static>> = [
+            "● The quick brown fox",
+            "  jumps over the lazy",
+            "  dog today.",
+            "  ",
+            "  Second paragraph here.",
+        ]
+        .into_iter()
+        .map(Line::from)
+        .collect();
+        let wide: Vec<Line<'static>> = [
+            "● The quick brown fox jumps over the lazy",
+            "  dog today.",
+            "  ",
+            "  Second paragraph here.",
+        ]
+        .into_iter()
+        .map(Line::from)
+        .collect();
+        // Narrow -> wide.
+        assert_eq!(ContentAnchor::capture(&narrow, 0, 2).resolve(&wide, 2), 0);
+        assert_eq!(ContentAnchor::capture(&narrow, 1, 2).resolve(&wide, 2), 0);
+        assert_eq!(ContentAnchor::capture(&narrow, 2, 2).resolve(&wide, 2), 1);
+        assert_eq!(ContentAnchor::capture(&narrow, 3, 2).resolve(&wide, 2), 2);
+        assert_eq!(ContentAnchor::capture(&narrow, 4, 2).resolve(&wide, 2), 3);
+        // Wide -> narrow round-trips exact line starts.
+        assert_eq!(ContentAnchor::capture(&wide, 1, 2).resolve(&narrow, 2), 2);
+        assert_eq!(ContentAnchor::capture(&wide, 2, 2).resolve(&narrow, 2), 3);
+        assert_eq!(ContentAnchor::capture(&wide, 3, 2).resolve(&narrow, 2), 4);
+    }
+
+    #[test]
+    fn remap_preserves_viewport_row_and_does_not_jump_to_bottom() {
+        let mut s = Scrollback::new(pane(), 400, 30);
+        s.width = 70;
+        s.cursor = 340;
+        s.top = 311;
+        s.anchor = Some(Anchor {
+            line: 300,
+            col: 0,
+            linewise: true,
+        });
+        // Width grows -> total lines shrink below old cursor (340 > 259).
+        s.remap(110, 260, 30, |old| match old {
+            340 => 220,
+            300 => 190,
+            _ => old,
+        });
+        assert_eq!(s.cursor, 220);
+        assert_eq!(s.top, 191);
+        assert_eq!(s.anchor.unwrap().line, 190);
+        assert_eq!(s.len(), 260);
+        assert_eq!(s.width, 110);
+        assert!(!s.at_bottom());
+        // Follow-up sync must keep the remapped position.
+        s.sync(260, 30);
+        assert_eq!((s.cursor, s.top), (220, 191));
+    }
+
+    #[test]
+    fn remap_keeps_bottom_following_cursor_at_bottom() {
+        let mut s = Scrollback::new(pane(), 400, 30);
+        s.width = 70;
+        assert!(s.at_bottom());
+        s.remap(110, 260, 30, |_| 0);
+        assert_eq!((s.cursor, s.top, s.len(), s.width), (259, 230, 260, 110));
+        assert!(s.at_bottom());
     }
 }
