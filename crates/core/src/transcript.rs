@@ -1633,9 +1633,14 @@ const NIX_THREE_ARG: &[&str] = &["--option", "--override-input", "--arg", "--arg
 const MISE_TWO_ARG: &[&str] = &["-C", "--cd", "-E", "--env", "-j", "--jobs", "--profile"];
 
 fn extract_verification_checks(command: &str) -> Vec<ExtractedCheck> {
+    extract_checks_with_tail(command).0
+}
+
+fn extract_checks_with_tail(command: &str) -> (Vec<ExtractedCheck>, bool) {
     let mut out = Vec::new();
-    extract_checks_inner(command, true, 0, &mut out);
-    out
+    let mut trailing_non_check = false;
+    extract_checks_inner(command, true, 0, &mut out, &mut trailing_non_check);
+    (out, trailing_non_check)
 }
 
 fn extract_checks_inner(
@@ -1643,6 +1648,7 @@ fn extract_checks_inner(
     outer_checked: bool,
     depth: usize,
     out: &mut Vec<ExtractedCheck>,
+    trailing_non_check: &mut bool,
 ) {
     if depth >= 8 {
         return;
@@ -1665,15 +1671,28 @@ fn extract_checks_inner(
         let Some(head) = skip_env_prefix(&words) else {
             continue;
         };
+        if words[head].text.starts_with('#') {
+            continue;
+        }
         let bin = head_basename(&words[head].text);
         if let Some(inner) = unwrap_wrapper(bin, seg, &words, head) {
-            extract_checks_inner(inner, checked, depth + 1, out);
+            let before = out.len();
+            let mut inner_trailing = false;
+            extract_checks_inner(inner, checked, depth + 1, out, &mut inner_trailing);
+            if out.len() > before {
+                *trailing_non_check = inner_trailing;
+            } else if !out.is_empty() {
+                *trailing_non_check = true;
+            }
         } else if let Some((command, spec)) = parse_verification(bin, seg, &words, head) {
             out.push(ExtractedCheck {
                 command,
                 spec,
                 checked,
             });
+            *trailing_non_check = false;
+        } else if !out.is_empty() {
+            *trailing_non_check = true;
         }
     }
 }
@@ -1947,10 +1966,8 @@ fn claude_checks(log: &str) -> Vec<CheckRun> {
                     {
                         let text = tool_result_text(&part["content"]);
                         if part["is_error"] == true {
-                            if is_setup_failure(&text) {
+                            if !apply_failed_check(&mut runs[pos].1, &text) {
                                 runs.remove(pos);
-                            } else {
-                                runs[pos].1.passed = Some(false);
                             }
                         } else if !text.contains("running in background") {
                             runs[pos].1.passed = Some(true);
@@ -2002,10 +2019,9 @@ fn pi_checks(log: &str) -> Vec<CheckRun> {
                     && let Some(pos) = runs.iter().rposition(|(rid, _)| rid == id)
                 {
                     if m["isError"] == true {
-                        if is_setup_failure(&tool_result_text(&m["content"])) {
+                        let text = tool_result_text(&m["content"]);
+                        if !apply_failed_check(&mut runs[pos].1, &text) {
                             runs.remove(pos);
-                        } else {
-                            runs[pos].1.passed = Some(false);
                         }
                     } else {
                         runs[pos].1.passed = Some(true);
@@ -2046,56 +2062,48 @@ fn agy_checks(log: &str) -> Vec<CheckRun> {
                     pending.push_back((cmd.to_string(), run_idx));
                 }
             }
-            Some("GENERIC") => match agy_command_outcome(v["content"].as_str().unwrap_or("")) {
-                AgyOutcome::NotCommand => {}
-                AgyOutcome::Background {
-                    task_id,
-                    description,
-                } => {
-                    let run_idx = if let Some(desc) = description.as_deref() {
-                        if let Some(pos) = pending.iter().position(|(c, _)| c.trim() == desc) {
-                            pending.remove(pos).and_then(|(_, idx)| idx)
+            Some("GENERIC") => {
+                let outcome = agy_command_outcome(v["content"].as_str().unwrap_or(""));
+                match outcome {
+                    AgyOutcome::NotCommand => {}
+                    AgyOutcome::Background {
+                        task_id,
+                        description,
+                    } => {
+                        let run_idx = if let Some(desc) = description.as_deref() {
+                            if let Some(pos) = pending.iter().position(|(c, _)| c.trim() == desc) {
+                                pending.remove(pos).and_then(|(_, idx)| idx)
+                            } else {
+                                (0..runs.len()).rev().find(|&i| {
+                                    !ignored.contains(&i)
+                                        && runs[i].passed.is_none()
+                                        && !bg_tasks.values().any(|&v| v == i)
+                                        && runs[i].command.trim() == desc
+                                })
+                            }
                         } else {
-                            (0..runs.len()).rev().find(|&i| {
-                                !ignored.contains(&i)
-                                    && runs[i].passed.is_none()
-                                    && !bg_tasks.values().any(|&v| v == i)
-                                    && runs[i].command.trim() == desc
-                            })
+                            pending.pop_front().and_then(|(_, idx)| idx)
+                        };
+                        if let (Some(id), Some(idx)) = (task_id, run_idx) {
+                            bg_tasks.insert(id, idx);
                         }
-                    } else {
-                        pending.pop_front().and_then(|(_, idx)| idx)
-                    };
-                    if let (Some(id), Some(idx)) = (task_id, run_idx) {
-                        bg_tasks.insert(id, idx);
+                    }
+                    AgyOutcome::Unknown => {
+                        let _ = pending.pop_front();
+                    }
+                    AgyOutcome::Passed | AgyOutcome::Failed(_) => {
+                        if let Some((_, Some(idx))) = pending.pop_front() {
+                            apply_agy_outcome(&mut runs, &mut ignored, idx, &outcome);
+                        }
                     }
                 }
-                AgyOutcome::Unknown => {
-                    let _ = pending.pop_front();
-                }
-                AgyOutcome::Done(passed) => {
-                    if let Some((_, Some(idx))) = pending.pop_front() {
-                        runs[idx].passed = Some(passed);
-                    }
-                }
-                AgyOutcome::Ignored => {
-                    if let Some((_, Some(idx))) = pending.pop_front() {
-                        ignored.insert(idx);
-                    }
-                }
-            },
+            }
             Some("SYSTEM_MESSAGE") => {
                 for (task_id, outcome) in
                     agy_system_task_outcomes(v["content"].as_str().unwrap_or(""))
                 {
                     if let Some(&idx) = bg_tasks.get(&task_id) {
-                        match outcome {
-                            AgyOutcome::Done(passed) => runs[idx].passed = Some(passed),
-                            AgyOutcome::Ignored => {
-                                ignored.insert(idx);
-                            }
-                            _ => {}
-                        }
+                        apply_agy_outcome(&mut runs, &mut ignored, idx, &outcome);
                     }
                 }
             }
@@ -2109,7 +2117,7 @@ fn agy_checks(log: &str) -> Vec<CheckRun> {
         .collect()
 }
 
-fn agy_system_task_outcomes(text: &str) -> Vec<(String, AgyOutcome)> {
+fn agy_system_task_outcomes(text: &str) -> Vec<(String, AgyOutcome<'_>)> {
     const MARKER: &str = "Task id \"";
     const FINISHED: &str = "\" finished with result:";
     let mut out = Vec::new();
@@ -2132,7 +2140,7 @@ fn agy_system_task_outcomes(text: &str) -> Vec<(String, AgyOutcome)> {
             .unwrap_or(body.len());
         if !task_id.is_empty() {
             let outcome = agy_command_outcome(&body[..body_end]);
-            if matches!(outcome, AgyOutcome::Done(_) | AgyOutcome::Ignored) {
+            if matches!(outcome, AgyOutcome::Passed | AgyOutcome::Failed(_)) {
                 out.push((task_id.to_string(), outcome));
             }
         }
@@ -2141,25 +2149,112 @@ fn agy_system_task_outcomes(text: &str) -> Vec<(String, AgyOutcome)> {
     out
 }
 
-enum AgyOutcome {
+enum AgyOutcome<'a> {
     NotCommand,
     Background {
         task_id: Option<String>,
         description: Option<String>,
     },
     Unknown,
-    Done(bool),
+    Passed,
+    Failed(&'a str),
+}
+
+enum FailedCheckDisposition {
+    Failed,
+    Passed,
+    Unknown,
     Ignored,
 }
 
-fn agy_exit_outcome(code: i32, output: &str) -> AgyOutcome {
-    if code == 0 {
-        AgyOutcome::Done(true)
-    } else if is_setup_failure(output) {
-        AgyOutcome::Ignored
-    } else {
-        AgyOutcome::Done(false)
+fn apply_agy_outcome(
+    runs: &mut [CheckRun],
+    ignored: &mut HashSet<usize>,
+    idx: usize,
+    outcome: &AgyOutcome<'_>,
+) {
+    match outcome {
+        AgyOutcome::Passed => runs[idx].passed = Some(true),
+        AgyOutcome::Failed(output) => match classify_failed_check(&runs[idx].command, output) {
+            FailedCheckDisposition::Failed => runs[idx].passed = Some(false),
+            FailedCheckDisposition::Passed => runs[idx].passed = Some(true),
+            FailedCheckDisposition::Unknown => runs[idx].passed = None,
+            FailedCheckDisposition::Ignored => {
+                ignored.insert(idx);
+            }
+        },
+        AgyOutcome::NotCommand | AgyOutcome::Background { .. } | AgyOutcome::Unknown => {}
     }
+}
+
+fn apply_failed_check(run: &mut CheckRun, output: &str) -> bool {
+    match classify_failed_check(&run.command, output) {
+        FailedCheckDisposition::Failed => {
+            run.passed = Some(false);
+            true
+        }
+        FailedCheckDisposition::Passed => {
+            run.passed = Some(true);
+            true
+        }
+        FailedCheckDisposition::Unknown => {
+            run.passed = None;
+            true
+        }
+        FailedCheckDisposition::Ignored => false,
+    }
+}
+
+/// Classify a non-zero exit for a command containing verification checks.
+///
+/// Setup failures are ignored. When a verification check is followed by
+/// trailing non-verification commands (e.g. `cargo build --bin app && bash -c
+/// '... node ...'`), a non-zero exit alone does not prove the check failed:
+/// attribute failure only when the output shows a real check failure, promote a
+/// single `cargo build`/`check`/`clippy` check to passed when Cargo printed its
+/// `Finished ... target(s) in ...` line, and otherwise leave the outcome
+/// unknown.
+fn classify_failed_check(command: &str, output: &str) -> FailedCheckDisposition {
+    if is_setup_failure(output) {
+        return FailedCheckDisposition::Ignored;
+    }
+    let (extracted, trailing_non_check) = extract_checks_with_tail(command);
+    if !trailing_non_check {
+        return FailedCheckDisposition::Failed;
+    }
+    if output
+        .lines()
+        .any(|line| has_real_check_failure_line(line.trim()))
+    {
+        return FailedCheckDisposition::Failed;
+    }
+    if let [single] = extracted.as_slice()
+        && matches!(
+            single.spec,
+            CheckSpec::Cargo(CargoSpec {
+                subcmd: "build" | "check" | "clippy",
+                ..
+            })
+        )
+        && output
+            .lines()
+            .any(|line| is_cargo_finished_line(line.trim()))
+    {
+        return FailedCheckDisposition::Passed;
+    }
+    FailedCheckDisposition::Unknown
+}
+
+fn agy_exit_outcome(code: i32, output: &str) -> AgyOutcome<'_> {
+    if code == 0 {
+        AgyOutcome::Passed
+    } else {
+        AgyOutcome::Failed(output)
+    }
+}
+
+fn is_cargo_finished_line(line: &str) -> bool {
+    line.starts_with("Finished ") && line.contains(" target(s) in ")
 }
 
 /// Whether command failure output shows only a tool/wrapper/invocation setup
@@ -2196,7 +2291,22 @@ fn has_real_check_failure_line(line: &str) -> bool {
         || line.starts_with("error: could not compile ")
         || line.starts_with("error: aborting due to ")
         || line.starts_with("error: test failed")
+        || line.starts_with("error: doctest failed")
+        || line.starts_with("error: linking with ")
+        || line.starts_with("error: builder for ")
+        || line.starts_with("error: build of ")
         || line.starts_with("Diff in ")
+        || line.starts_with("--- FAIL:")
+        || line.starts_with("FAIL\t")
+        || line.starts_with("FAILED ")
+        || line.starts_with("FAIL ")
+        || line.starts_with("✖ ")
+        || line.ends_with("ERROR task failed")
+        || line.contains(" error TS")
+        || line.starts_with("error TS")
+        || line
+            .strip_prefix("ℹ fail ")
+            .is_some_and(|n| n.trim().parse::<u64>().is_ok_and(|c| c > 0))
 }
 
 fn strip_agy_headers(text: &str) -> &str {
@@ -2232,7 +2342,7 @@ fn extract_agy_task_description(body: &str) -> Option<String> {
     (!desc.is_empty()).then(|| desc.to_string())
 }
 
-fn agy_command_outcome(text: &str) -> AgyOutcome {
+fn agy_command_outcome(text: &str) -> AgyOutcome<'_> {
     let body = strip_agy_headers(text);
     if let Some(code) = leading_exit_code(body) {
         return agy_exit_outcome(code, body);
@@ -2261,11 +2371,7 @@ fn agy_command_outcome(text: &str) -> AgyOutcome {
         return AgyOutcome::Unknown;
     }
     if body.starts_with("Command timed out") || body.starts_with("Command failed") {
-        return if is_setup_failure(body) {
-            AgyOutcome::Ignored
-        } else {
-            AgyOutcome::Done(false)
-        };
+        return AgyOutcome::Failed(body);
     }
     AgyOutcome::NotCommand
 }
@@ -3327,6 +3433,100 @@ mod tests {
                     passed: Some(true),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn trailing_non_check_failure_does_not_mark_passing_check_failed() {
+        // Agy: `cargo build --bin marvin` finishes cleanly, then the trailing
+        // Playwright bash script fails with ERR_MODULE_NOT_FOUND; a real failure
+        // before `git status -sb` still fails, and an inconclusive trailing script
+        // failure (no Cargo Finished line, no check failure) stays unknown.
+        let agy_log = [
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","tool_calls":[
+                {"name":"run_command","args":{"CommandLine":"cargo build --bin marvin && mkdir -p /tmp/scratch && bash -c '\n  set -euo pipefail\n  node -e \"import(\\\"playwright\\\")\"\n'"}},
+                {"name":"run_command","args":{"CommandLine":"npm run build && ./scripts/smoke.sh"}},
+                {"name":"run_command","args":{"CommandLine":"mise run lint && mise run test && git status -sb"}},
+                {"name":"run_command","args":{"CommandLine":"bash -c 'cargo build --bin tool && ./target/debug/tool --check'"}}
+            ]}),
+            json!({"step_index":2,"type":"GENERIC","content":"Created At: 2026-12-07T11:53:10-05:00\nCompleted At: 2026-12-07T11:53:14-05:00\nCommand exited with code 1.\n\nCommand output:\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.11s\nnode:internal/modules/package_json_reader:331\nError [ERR_MODULE_NOT_FOUND]: Cannot find package 'playwright'"}),
+            json!({"step_index":3,"type":"GENERIC","content":"Command exited with code 7.\n\nCommand output:\n✓ built in 1.2s\ncurl: (7) Failed to connect to 127.0.0.1 port 4491"}),
+            json!({"step_index":4,"type":"GENERIC","content":"Command exited with code 1.\n\nCommand output:\n[test] $ cargo test\ntest result: FAILED. 10 passed; 1 failed; 0 ignored\n[test] ERROR task failed"}),
+            json!({"step_index":5,"type":"GENERIC","content":"Tool is running as a background task with task id: conv/bg-build\nTask Description: bash -c 'cargo build --bin tool && ./target/debug/tool --check'\nTask logs are available at: /tmp/bg.log"}),
+            json!({"step_index":6,"type":"SYSTEM_MESSAGE","content":"<SYSTEM_MESSAGE>\n[Message] content=Task id \"conv/bg-build\" finished with result:\nCommand exited with code 1.\n\nCommand output:\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.25s\nerror: unknown flag --check\n</SYSTEM_MESSAGE>"}),
+        ]
+        .map(|v| v.to_string())
+        .join("\n");
+
+        assert_eq!(
+            checks(&agy_log, "agy"),
+            vec![
+                CheckRun {
+                    command: "cargo build --bin marvin".into(),
+                    passed: Some(true),
+                },
+                CheckRun {
+                    command: "npm run build".into(),
+                    passed: None,
+                },
+                CheckRun {
+                    command: "mise run lint && mise run test".into(),
+                    passed: Some(false),
+                },
+                CheckRun {
+                    command: "cargo build --bin tool".into(),
+                    passed: Some(true),
+                },
+            ]
+        );
+
+        // Claude: `cargo build` succeeds before trailing script fails, while a
+        // real compile error before the trailing script remains failed.
+        let claude_log = [
+            json!({"type":"assistant","message":{"content":[
+                {"type":"tool_use","id":"c1","name":"Bash","input":{"command":"cargo build --bin ok && ./smoke.sh"}},
+                {"type":"tool_use","id":"c2","name":"Bash","input":{"command":"cargo build --bin bad && ./smoke.sh"}}
+            ]}}),
+            json!({"type":"user","message":{"content":[
+                {"type":"tool_result","tool_use_id":"c1","is_error":true,"content":"    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.20s\nError: Cannot find module 'playwright'"},
+                {"type":"tool_result","tool_use_id":"c2","is_error":true,"content":"error[E0308]: mismatched types\nerror: could not compile `bad` (bin \"bad\") due to 1 previous error"}
+            ]}}),
+        ]
+        .map(|v| v.to_string())
+        .join("\n");
+
+        assert_eq!(
+            checks(&claude_log, "claude"),
+            vec![
+                CheckRun {
+                    command: "cargo build --bin ok".into(),
+                    passed: Some(true),
+                },
+                CheckRun {
+                    command: "cargo build --bin bad".into(),
+                    passed: Some(false),
+                },
+            ]
+        );
+
+        // Pi: `cargo test` followed by a failing `git commit` stays unknown (never
+        // promoted to pass just because Cargo printed `Finished`, and never marked
+        // failed without a test failure line).
+        let pi_log = [
+            json!({"type":"message","message":{"role":"assistant","content":[
+                {"type":"toolCall","id":"p1","name":"bash","arguments":{"command":"cargo test --workspace && git commit -m wip"}}
+            ]}}),
+            json!({"type":"message","message":{"role":"toolResult","toolCallId":"p1","isError":true,"content":[{"type":"text","text":"    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.40s\ntest result: ok. 12 passed; 0 failed;\nnothing to commit, working tree clean"}]}}),
+        ]
+        .map(|v| v.to_string())
+        .join("\n");
+
+        assert_eq!(
+            checks(&pi_log, "pi"),
+            vec![CheckRun {
+                command: "cargo test --workspace".into(),
+                passed: None,
+            }]
         );
     }
 
