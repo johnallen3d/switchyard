@@ -29,6 +29,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::brief::current_turn_entries;
 use crate::transcript::{CheckRun, normalize_checks};
 
 /// Default Cloudflare REST API base URL.
@@ -1022,17 +1023,6 @@ fn format_changes_section(diff: &Value) -> String {
     out.trim_end().to_string()
 }
 
-fn current_turn_entries(log: &Value) -> &[Value] {
-    let entries = log["entries"].as_array().map_or(&[][..], Vec::as_slice);
-    let mut start = 0;
-    for (i, entry) in entries.iter().enumerate() {
-        if entry["kind"] == "user" {
-            start = i + 1;
-        }
-    }
-    &entries[start..]
-}
-
 fn unwrap_workers_ai(payload: &Value) -> Result<&serde_json::Map<String, Value>, String> {
     let obj = payload
         .as_object()
@@ -1697,5 +1687,44 @@ mod tests {
         );
         assert!(state.contains("Implemented the cache rewrite."), "{state}");
         assert!(state.contains("Should we migrate old entries?"), "{state}");
+    }
+
+    #[test]
+    fn build_brief_state_excludes_answered_ask_and_pre_answer_messages() {
+        let transcript = json!({
+            "entries": [
+                {"kind": "user", "text": "Clean up bottom sheets"},
+                {"kind": "assistant", "text": "Before editing, should we remove the grabber?"},
+                {
+                    "kind": "ask",
+                    "text": "What should happen to the bottom-sheet grabber?\n  - (Recommended) Remove the grabber pill\n  - Make it drag down to dismiss"
+                },
+                {"kind": "tool", "text": "edit_file: index.html"},
+                {"kind": "assistant", "text": "Removed the decorative `.grabber` pill from all bottom sheets in index.html."}
+            ]
+        });
+        let brief_state = build_brief_state(&transcript, None, None).unwrap();
+        assert!(
+            brief_state.contains("Removed the decorative `.grabber` pill"),
+            "{brief_state}"
+        );
+        assert!(
+            !brief_state.contains("What should happen to the bottom-sheet grabber?"),
+            "{brief_state}"
+        );
+        assert!(
+            !brief_state.contains("Before editing, should we remove the grabber?"),
+            "{brief_state}"
+        );
+
+        let triage_state = build_triage_state(&json!({"status": "done"}), &transcript).unwrap();
+        assert!(
+            !triage_state.contains("What should happen to the bottom-sheet grabber?"),
+            "{triage_state}"
+        );
+        assert!(
+            triage_state.contains("Removed the decorative `.grabber` pill"),
+            "{triage_state}"
+        );
     }
 }

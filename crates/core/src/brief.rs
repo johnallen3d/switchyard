@@ -464,8 +464,10 @@ fn extract_checks(transcript: &Value) -> (Vec<String>, Vec<String>) {
     (checks, failed)
 }
 
-/// Slice of transcript entries after the last `user` entry.
-fn current_turn_entries(transcript: &Value) -> &[Value] {
+/// Slice of transcript entries in the active turn phase: after the last `user`
+/// entry, and after any answered `ask` entry (an `ask` followed by a later
+/// non-`ask` entry such as a tool call or assistant response).
+pub(crate) fn current_turn_entries(transcript: &Value) -> &[Value] {
     let entries = transcript["entries"]
         .as_array()
         .map_or(&[][..], Vec::as_slice);
@@ -475,7 +477,19 @@ fn current_turn_entries(transcript: &Value) -> &[Value] {
             turn_start = i + 1;
         }
     }
-    &entries[turn_start..]
+    let turn = &entries[turn_start..];
+    // Answering an interactive `ask_question` / `AskUserQuestion` tool call
+    // records a tool result rather than a `user` entry, so `turn` still spans
+    // both sides of the answer. Advance past any `ask` that has a subsequent
+    // non-`ask` entry (meaning the agent received the answer and continued).
+    if let Some(last_non_ask) = turn.iter().rposition(|e| e["kind"] != "ask")
+        && let Some(answered_ask) = turn[..last_non_ask]
+            .iter()
+            .rposition(|e| e["kind"] == "ask")
+    {
+        return &turn[answered_ask + 1..];
+    }
+    turn
 }
 
 /// Walk backwards through assistant entries in the current turn (since the last
@@ -572,7 +586,7 @@ fn extract_open_questions(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         {
-            for item in extract_text_questions(text, Section::Question) {
+            for item in extract_ask_questions(text) {
                 push_question_item(&mut out, &item);
             }
         }
@@ -583,6 +597,28 @@ fn extract_open_questions(
         }
     }
     out.truncate(MAX_QUESTIONS);
+    out
+}
+
+/// Extract question prompts from a transcript `ask` entry while skipping the
+/// indented multiple-choice option lines (`  - ...`) emitted by `push_tool`.
+fn extract_ask_questions(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let (indent, line) = strip_blockquote_indent(raw);
+        if line.is_empty() || indent > 0 {
+            continue;
+        }
+        let (_, body) = strip_bullet_flag(line);
+        let cleaned = unwrap_file_links(body);
+        let cleaned = cleaned.trim();
+        if !cleaned.is_empty() {
+            out.push(cleaned.to_string());
+            if out.len() >= MAX_QUESTIONS {
+                break;
+            }
+        }
+    }
     out
 }
 
@@ -725,7 +761,7 @@ fn extract_text_questions(text: &str, default_section: Section) -> Vec<String> {
             }
             out.push(cleaned.to_string());
             saw_question_in_section = true;
-            scan.skip_deeper_than = is_bullet.then_some(scanned.indent);
+            scan.skip_deeper_than = Some(scanned.indent);
         } else {
             let questions = extract_question_sentences(cleaned);
             if !questions.is_empty() {
@@ -2477,7 +2513,6 @@ The two helper agents are done but still open in Switchyard. Tell me if you want
             ],
             "entries": [
                 {"kind": "user", "text": "Ship update"},
-                {"kind": "ask", "text": "Keep legacy v1 endpoint during rollout?"},
                 {
                     "kind": "assistant",
                     "text": "\
@@ -2500,7 +2535,8 @@ The two helper agents are done but still open in Switchyard. Tell me if you want
 - Should this section be ignored? Yes.
 
 All checks pass. Want me to /wrap?"
-                }
+                },
+                {"kind": "ask", "text": "Keep legacy v1 endpoint during rollout?"}
             ]
         });
         let brief = ExecutiveBrief::extract(&transcript, None, None, "settled", 601);
@@ -2522,6 +2558,106 @@ All checks pass. Want me to /wrap?"
                 .any(|b| b.contains("backfill") || b.contains("Option A") || b.contains("v0")),
             "{:?}",
             brief.behavior_changed
+        );
+    }
+
+    #[test]
+    fn extract_open_questions_ignores_answered_ask_and_excludes_ask_options() {
+        // Real-world regression: an `ask_question` prompt was answered via tool
+        // result (no `user` entry) and the agent then implemented the choice.
+        let answered = json!({
+            "entries": [
+                {"kind": "user", "text": "Clean up bottom sheets"},
+                {"kind": "assistant", "text": "Before changing anything, should we remove the grabber?"},
+                {
+                    "kind": "ask",
+                    "text": "\
+What should happen to the bottom-sheet grabber?
+  - (Recommended) Remove the grabber pill from all sheets (keep × button, scrim click, and Escape)
+  - Make it drag down to dismiss on both mobile and desktop
+  - Hide it on desktop and wire touch drag-down to dismiss on mobile
+  - Make it drag to resize sheet height (and dismiss when pulled down)"
+                },
+                {"kind": "tool", "text": "edit_file: index.html"},
+                {
+                    "kind": "assistant",
+                    "text": "\
+- Removed the decorative `.grabber` pill from all bottom sheets in index.html.
+- Balanced top padding on `#sheet`."
+                }
+            ]
+        });
+        let brief = ExecutiveBrief::extract(&answered, None, None, "settled", 700);
+        assert_eq!(brief.open_questions, Vec::<String>::new());
+        assert_eq!(
+            brief.behavior_changed,
+            vec![
+                "Removed the decorative `.grabber` pill from all bottom sheets in index.html.",
+                "Balanced top padding on `#sheet`."
+            ]
+        );
+
+        // Even if the post-answer reply is short boilerplate, do not reach back
+        // across the answered `ask` into pre-answer assistant text.
+        let answered_boilerplate = json!({
+            "entries": [
+                {"kind": "user", "text": "Clean up bottom sheets"},
+                {"kind": "assistant", "text": "Should we remove the grabber?"},
+                {"kind": "ask", "text": "Remove grabber?\n  - Yes\n  - No"},
+                {"kind": "tool", "text": "edit_file: index.html"},
+                {"kind": "assistant", "text": "Done."}
+            ]
+        });
+        let brief_bp = ExecutiveBrief::extract(&answered_boilerplate, None, None, "settled", 701);
+        assert_eq!(brief_bp.open_questions, Vec::<String>::new());
+
+        // When an `ask` IS still pending (trailing), extract only the prompt
+        // questions and never their indented multiple-choice options.
+        let pending = json!({
+            "entries": [
+                {"kind": "user", "text": "Clean up bottom sheets"},
+                {"kind": "ask", "text": "Old answered question?\n  - A\n  - B"},
+                {"kind": "tool", "text": "edit_file: index.html"},
+                {
+                    "kind": "ask",
+                    "text": "\
+What should happen to the bottom-sheet grabber?
+  - (Recommended) Remove the grabber pill from all sheets
+  - Make it drag down to dismiss
+Select rollout target:
+  - Staging
+  - Production"
+                }
+            ]
+        });
+        let brief_pending = ExecutiveBrief::extract(&pending, None, None, "settled", 702);
+        assert_eq!(
+            brief_pending.open_questions,
+            vec![
+                "What should happen to the bottom-sheet grabber?",
+                "Select rollout target",
+            ]
+        );
+
+        // Prose `## Open questions` with a non-bullet question and indented
+        // option bullets also keeps only the question.
+        let prose_indented = json!({
+            "entries": [
+                {"kind": "user", "text": "Review options"},
+                {
+                    "kind": "assistant",
+                    "text": "\
+## Open questions
+What should happen to the bottom-sheet grabber?
+  - (Recommended) Remove the grabber pill
+  - Make it drag down to dismiss"
+                }
+            ]
+        });
+        let brief_prose = ExecutiveBrief::extract(&prose_indented, None, None, "settled", 703);
+        assert_eq!(
+            brief_prose.open_questions,
+            vec!["What should happen to the bottom-sheet grabber?"]
         );
     }
 }
