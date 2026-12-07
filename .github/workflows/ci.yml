@@ -9,6 +9,15 @@ on:
 permissions:
   contents: read
 
+# A newer run for the same ref and event cancels an older one still in
+# progress, so rapid pushes or PR updates don't queue superseded macOS jobs.
+# The event is part of the group so a manual dispatch on main never cancels
+# the push run that Release waits on. Cancelled runs are neither released nor
+# retried (see release.yml and ci-retry.yml).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   lint:
     name: rustfmt and clippy
@@ -30,7 +39,7 @@ jobs:
       matrix:
         include:
           - system: aarch64-darwin
-            runner: macos-15
+            runner: macos-26
           - system: x86_64-linux
             runner: ubuntu-24.04
     runs-on: ${{ matrix.runner }}
