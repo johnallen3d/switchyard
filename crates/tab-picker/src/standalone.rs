@@ -14,9 +14,9 @@
 //! it; closing its tab quits it. The registry is on the Mac; elsewhere it
 //! shows tabs only.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -106,13 +106,15 @@ impl Feed {
         let (tx, rx) = mpsc::channel();
         let (poke, poked) = mpsc::channel();
         let on_server = Arc::new(AtomicBool::new(false));
+        let newest = Arc::new(Newest::default());
         // Try the server before anything starts, so a running one fills the
         // picker without a direct fetch beside it.
         let first = server::subscribe().ok();
         on_server.store(first.is_some(), Ordering::Relaxed);
         {
-            let (tx, poke, on_server) = (tx.clone(), poke.clone(), on_server.clone());
-            thread::spawn(move || follow_server(first, &tx, &poke, &on_server));
+            let (tx, poke, on_server, newest) =
+                (tx.clone(), poke.clone(), on_server.clone(), newest.clone());
+            thread::spawn(move || follow_server(first, &tx, &poke, &on_server, &newest));
         }
         let (preview, wants) = mpsc::channel();
         let (changes, changes_wanted) = mpsc::channel();
@@ -134,7 +136,7 @@ impl Feed {
             let changes_tx = tx.clone();
             thread::spawn(move || changes::follow(&changes_wanted, &changes_tx));
         }
-        thread::spawn(move || fetch_when_needed(&tx, &poked, &on_server));
+        thread::spawn(move || fetch_when_needed(&tx, &poked, &on_server, &newest));
         Feed {
             rx,
             poke,
@@ -165,13 +167,14 @@ fn follow_server(
     tx: &Sender<String>,
     poke: &Sender<()>,
     on_server: &AtomicBool,
+    newest: &Newest,
 ) {
     loop {
         if let Some(sub) = sub.take() {
             on_server.store(true, Ordering::Relaxed);
             for snap in sub {
                 let Ok(snap) = snap else { break };
-                if !send_pastes(tx, &snap) {
+                if !newest.send(tx, &snap, true) {
                     return;
                 }
             }
@@ -182,6 +185,34 @@ fn follow_server(
         }
         thread::sleep(RETRY);
         sub = server::subscribe().ok();
+    }
+}
+
+/// The newest server snapshot sent to the picker, by `seq`. Pushes arrive in
+/// order on the subscription, but the snapshot a poke asks for comes on its
+/// own connection and can land after a newer push: one taken just before an
+/// archive's registry write would then put the archived task back as open
+/// until the next push.
+#[derive(Default)]
+struct Newest(Mutex<Option<u64>>);
+
+impl Newest {
+    /// Send `snap`'s pastes unless it is a polled snapshot older than one
+    /// already sent; a push always goes, and resets the order should the
+    /// server have restarted. False once the picker has gone.
+    fn send(&self, tx: &Sender<String>, snap: &serde_json::Value, pushed: bool) -> bool {
+        let mut newest = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let seq = snap["seq"].as_u64();
+        if !pushed && seq.zip(*newest).is_some_and(|(seq, newest)| seq < newest) {
+            return true;
+        }
+        if seq.is_some() {
+            *newest = seq;
+        }
+        send_pastes(tx, snap)
     }
 }
 
@@ -202,14 +233,19 @@ const NO_REGISTRY: &str = "no control plane configured for the task registry";
 
 /// Fetch directly whenever the server isn't answering: at once, after
 /// REFRESH and on a poke. With it answering, a poke gets one snapshot.
-fn fetch_when_needed(tx: &Sender<String>, poked: &Receiver<()>, on_server: &AtomicBool) {
+fn fetch_when_needed(
+    tx: &Sender<String>,
+    poked: &Receiver<()>,
+    on_server: &AtomicBool,
+    newest: &Newest,
+) {
     let mut due = !on_server.load(Ordering::Relaxed);
     loop {
         if due {
             let sent = if on_server.load(Ordering::Relaxed) {
                 // Should the server have just gone, follow_server's poke
                 // fetches directly.
-                server::snapshot().map_or(true, |snap| send_pastes(tx, &snap))
+                server::snapshot().map_or(true, |snap| newest.send(tx, &snap, false))
             } else {
                 fetch(tx)
             };
@@ -582,4 +618,30 @@ fn logged(action: &str, r: Result<String, String>) -> Result<String, String> {
         Err(e) => log(&format!("{action} failed: {e}")),
     }
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Newest;
+    use std::sync::mpsc::{Receiver, channel};
+
+    #[test]
+    fn a_polled_snapshot_older_than_a_push_is_dropped() {
+        let (tx, rx) = channel();
+        let newest = Newest::default();
+        let snap = |seq: u64| serde_json::json!({ "seq": seq, "tasks": [], "tasks_checked": true });
+        let got = |rx: &Receiver<String>| rx.try_iter().count();
+        assert!(newest.send(&tx, &snap(206), true));
+        let pushed = got(&rx);
+        assert!(pushed > 0);
+        // The poke's snapshot, taken before the push, arrives after it.
+        assert!(newest.send(&tx, &snap(205), false));
+        assert_eq!(got(&rx), 0);
+        // One as new still goes; a push after a server restart resets the order.
+        assert!(newest.send(&tx, &snap(206), false));
+        assert_eq!(got(&rx), pushed);
+        assert!(newest.send(&tx, &snap(3), true));
+        assert!(newest.send(&tx, &snap(4), false));
+        assert_eq!(got(&rx), 2 * pushed);
+    }
 }
