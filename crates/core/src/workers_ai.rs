@@ -745,7 +745,7 @@ pub fn build_clairic_brief_request(state: &str) -> Value {
             "open_questions": {
                 "type": "list",
                 "items": "text",
-                "instructions": "Substantive unresolved questions, ambiguities, or design decisions requiring human or coordinator input before wrapping. Exclude routine offers like 'want me to /wrap?' or 'shall I push?'. Null or empty if none."
+                "instructions": "Substantive unresolved questions, ambiguities, or design decisions requiring human or coordinator input before wrapping. Each question must make sense on its own and include the context it refers to (do not leave unresolved references like 'that', 'this', or 'it'). Exclude routine offers like 'want me to /wrap?' or 'shall I push?'. Null or empty if none."
             }
         }
     })

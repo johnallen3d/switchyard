@@ -777,11 +777,16 @@ fn extract_text_questions(text: &str, default_section: Section) -> Vec<String> {
 }
 
 fn extract_question_sentences(line: &str) -> Vec<String> {
+    extract_question_clauses(line, true)
+}
+
+fn extract_question_clauses(line: &str, include_context: bool) -> Vec<String> {
     if !line.contains('?') {
         return Vec::new();
     }
     let bytes = line.as_bytes();
     let mut out = Vec::new();
+    let mut prev_sentences: Vec<&str> = Vec::new();
     let mut i = 0usize;
     let mut clause_start = 0usize;
     let mut in_double_quote = false;
@@ -822,6 +827,10 @@ fn extract_question_sentences(line: &str) -> Vec<String> {
             b')' if !in_double_quote => paren_depth = paren_depth.saturating_sub(1),
             b'.' | b'!' if !in_double_quote && paren_depth == 0 => {
                 if is_sentence_boundary(line, i, clause_start) {
+                    let prev = line[clause_start..=i].trim();
+                    if !prev.is_empty() {
+                        prev_sentences.push(prev);
+                    }
                     clause_start = i + 1;
                 }
             }
@@ -843,8 +852,14 @@ fn extract_question_sentences(line: &str) -> Vec<String> {
                     .last()
                     .is_some_and(|w| w.contains("://") || w.starts_with("www."));
                 if next_ok && !in_url && is_substantive_question_clause(raw_clause) {
-                    out.push(raw_clause.to_string());
+                    let item = if include_context {
+                        prepend_question_context(raw_clause, &prev_sentences)
+                    } else {
+                        raw_clause.to_string()
+                    };
+                    out.push(item);
                 }
+                prev_sentences.clear();
                 clause_start = end;
                 paren_depth = 0;
                 i = end;
@@ -855,6 +870,76 @@ fn extract_question_sentences(line: &str) -> Vec<String> {
         i += line[i..].chars().next().map_or(1, char::len_utf8);
     }
     out
+}
+
+fn question_needs_context(clause: &str) -> bool {
+    let visible = visible_inline_text(clause);
+    let words: Vec<String> = visible
+        .split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’')
+                .to_ascii_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.len() <= 3 {
+        return true;
+    }
+    if words
+        .first()
+        .is_some_and(|w| matches!(w.as_str(), "so" | "or"))
+    {
+        return true;
+    }
+    words.iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "that"
+                | "that's"
+                | "that’s"
+                | "this"
+                | "it"
+                | "it's"
+                | "it’s"
+                | "its"
+                | "these"
+                | "those"
+                | "them"
+        )
+    })
+}
+
+fn visible_len(s: &str) -> usize {
+    let mut segs = Vec::new();
+    tokenize_inline(s, &mut segs);
+    segs.iter().map(Seg::vis).sum()
+}
+
+fn prepend_question_context(raw_clause: &str, prev_sentences: &[&str]) -> String {
+    const MAX_CONTEXT_SENTENCES: usize = 2;
+
+    if prev_sentences.is_empty() || !question_needs_context(raw_clause) {
+        return raw_clause.to_string();
+    }
+    let mut used = visible_len(raw_clause);
+    let mut chosen: Vec<&str> = Vec::new();
+    for &sent in prev_sentences.iter().rev().take(MAX_CONTEXT_SENTENCES) {
+        let sent_vis = visible_len(sent);
+        if used + 1 + sent_vis <= MAX_BULLET_CHARS {
+            chosen.push(sent);
+            used += 1 + sent_vis;
+        } else {
+            break;
+        }
+    }
+    if chosen.is_empty() {
+        return raw_clause.to_string();
+    }
+    chosen.reverse();
+    let mut combined = chosen.join(" ");
+    combined.push(' ');
+    combined.push_str(raw_clause);
+    combined
 }
 
 fn is_sentence_boundary(line: &str, punct_idx: usize, clause_start: usize) -> bool {
@@ -904,7 +989,7 @@ fn is_substantive_question_clause(clause: &str) -> bool {
 }
 
 fn is_pure_question_line(cleaned: &str) -> bool {
-    let qs = extract_question_sentences(cleaned);
+    let qs = extract_question_clauses(cleaned, false);
     qs.first().is_some_and(|first| {
         let trimmed = cleaned.trim();
         trimmed.starts_with(first.as_str())
@@ -2659,5 +2744,32 @@ What should happen to the bottom-sheet grabber?
             brief_prose.open_questions,
             vec!["What should happen to the bottom-sheet grabber?"]
         );
+    }
+
+    #[test]
+    fn extract_open_questions_prepends_context_for_back_references_within_bullet_limit() {
+        // Real-world regression (#1787): a closing question referring to "that"/"it"
+        // keeps preceding sentence context from the same line within MAX_BULLET_CHARS,
+        // while a self-contained question stays unchanged.
+        let transcript = json!({
+            "entries": [
+                {"kind": "user", "text": "Fix remote parent archive"},
+                {
+                    "kind": "assistant",
+                    "text": "\
+I haven't opened a review build in a Rex tab. Checking it for real means archiving a throwaway parent task on a remote host from the Mac. Should I set that up, or will you try it after it's deployed?
+Updated config parsing. Should `timeout_secs` default to 10 or 15?"
+                }
+            ]
+        });
+        let brief = ExecutiveBrief::extract(&transcript, None, None, "settled", 704);
+        assert_eq!(
+            brief.open_questions,
+            vec![
+                "Checking it for real means archiving a throwaway parent task on a remote host from the Mac. Should I set that up, or will you try it after it's deployed?",
+                "Should `timeout_secs` default to 10 or 15?",
+            ]
+        );
+        assert!(brief.open_questions[0].chars().count() <= MAX_BULLET_CHARS);
     }
 }
