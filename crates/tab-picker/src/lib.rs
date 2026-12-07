@@ -353,6 +353,10 @@ struct Gone {
     /// When the background action finished, bounding how long stale entries
     /// can stay hidden if a task unexpectedly remains open.
     finished: Option<Instant>,
+    /// Whether a full tasks read, begun after the action ended, no longer lists
+    /// the row(s) as open. The tab list can lag behind it, so the row(s) stay
+    /// hidden until it drops their tabs too (see `settle_gone`).
+    tasks_settled: bool,
 }
 
 /// Add every open task in `tasks` spawned from `seeds` (at any depth) to `out`.
@@ -1584,6 +1588,7 @@ impl App {
                     app.tabs = tabs;
                     app.failed = failed;
                     app.load = Load::Ready;
+                    app.settle_gone();
                 });
             }
             "error" => self.load = Load::Failed(body.trim().to_string()),
@@ -1605,7 +1610,10 @@ impl App {
                         app.tasks = tasks;
                         app.tasks_load = next;
                         if settled {
-                            app.gone = None;
+                            if let Some(gone) = &mut app.gone {
+                                gone.tasks_settled = true;
+                            }
+                            app.settle_gone();
                         } else if app.archiving.is_some()
                             && let Some(gone) = &mut app.gone
                             && gone.cascade
@@ -7284,6 +7292,31 @@ impl App {
         }
     }
 
+    /// Clear `gone` once the full tasks read has settled it and no tab for
+    /// a row it waits on is left: the tab list can lag the registry by a
+    /// refresh, and clearing early would bring the closed tab's row back
+    /// until then.
+    fn settle_gone(&mut self) {
+        let Some(gone) = &self.gone else { return };
+        if !gone.tasks_settled {
+            return;
+        }
+        let expired = gone.finished.is_some_and(|at| at.elapsed() > GONE_TTL);
+        let waits = |k: &Key| {
+            if gone.partial {
+                k == &gone.root
+            } else {
+                gone.keys.contains(k)
+            }
+        };
+        let tab_left = (0..self.tabs.len())
+            .filter_map(|t| self.key_of(Item::Tab(t)))
+            .any(|k| waits(&k));
+        if expired || !tab_left {
+            self.gone = None;
+        }
+    }
+
     /// Clear `gone` if a finished archive somehow never settled within
     /// `GONE_TTL`, so no row can remain hidden indefinitely.
     fn expire_gone(&mut self) {
@@ -7333,6 +7366,7 @@ impl App {
             cascade,
             partial: false,
             finished: None,
+            tasks_settled: false,
         });
         self.refilter_to(want);
     }
@@ -10392,6 +10426,45 @@ mod tests {
             key.0, key.1
         );
         app.paste(&format!("rex-data:tasks\n{ended}"));
+        assert!(app.gone.is_none());
+        assert!(!shows(&app));
+    }
+
+    #[test]
+    fn archived_row_stays_hidden_while_the_tab_list_lags_the_registry() {
+        let mut app = App::new((String::new(), String::new()), View::Inbox);
+        app.follow = false;
+        let both = "rex-data:rows\nS\t-\tlocal\ts\tdemo\nT\ta\tdone\tclaude\t~/r\nT\tb\tdone\tclaude\t~/r\n";
+        app.paste(both);
+        app.selected = app.rows.iter().position(|&i| i == Item::Tab(0));
+        let key = app.selected_key().unwrap();
+        let task = |extra: &str| {
+            format!(
+                r#"rex-data:tasks
+[{{"session_id":"{}","window_id":"{}","name":"a"{extra}}}]"#,
+                key.0, key.1
+            )
+        };
+        app.paste(&task(""));
+        let shows = |app: &App| {
+            app.rows
+                .iter()
+                .any(|&i| app.key_of(i).as_ref() == Some(&key))
+        };
+        app.hide_for_archive(true);
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.archiving = Some(rx);
+        tx.send(Ok("archived a".into())).unwrap();
+        app.take_archived();
+        // The full read shows the task ended before the tab list drops its
+        // closed tab: still hidden, rather than back as a tab row.
+        app.paste(&task(r#","ended_at":50,"ended_reason":"archived""#));
+        assert!(app.gone.is_some());
+        assert!(!shows(&app), "{:?}", app.rows);
+        app.paste(both);
+        assert!(!shows(&app), "{:?}", app.rows);
+        // The tab list catches up: settled.
+        app.paste("rex-data:rows\nS\t-\tlocal\ts\tdemo\nT\tb\tdone\tclaude\t~/r\n");
         assert!(app.gone.is_none());
         assert!(!shows(&app));
     }
