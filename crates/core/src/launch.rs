@@ -356,6 +356,57 @@ pub fn launch_text_from(
     )
 }
 
+/// Relaunch the agent session `resume` (`AGENT_SESSION`, `PROFILE`) of the
+/// registry record `task` with no prompt, keeping its parent and checkpoint
+/// placement so a resumed child stays a child (muted bell, checkpoint note).
+///
+/// # Errors
+///
+/// Fails as `launch` does.
+pub fn relaunch(
+    host: &str,
+    path: &str,
+    name: &str,
+    harness: &str,
+    resume: (&str, &str),
+    task: &serde_json::Value,
+) -> Result<(String, String, String), String> {
+    launch_with(
+        host,
+        path,
+        name,
+        harness,
+        Prompt::Ref("", None, None),
+        None,
+        Some(resume),
+        recorded_placement(task),
+    )
+}
+
+/// The `Placement` a registry record was launched with.
+fn recorded_placement(task: &serde_json::Value) -> Placement<'_> {
+    let field = |k: &str| task[k].as_str().filter(|v| !v.is_empty());
+    let notify = task["notify_parent"].as_bool() != Some(false);
+    let parent = match (field("parent_window"), field("parent_url")) {
+        (Some(window), _) => Some(Parent::Rex {
+            host: field("parent_host").unwrap_or_default(),
+            session: field("parent_session").unwrap_or_default(),
+            window,
+            notify,
+        }),
+        (None, Some(url)) => Some(Parent::Callback {
+            url,
+            label: field("parent_label"),
+            notify,
+        }),
+        (None, None) => None,
+    };
+    Placement {
+        parent,
+        checkpoint: task["checkpoint_hook"].as_bool() == Some(true),
+    }
+}
+
 /// Where a launch's prompt comes from.
 #[derive(Clone, Copy)]
 enum Prompt<'a> {
@@ -451,7 +502,7 @@ fn launch_with(
         &agent_session,
         mode,
         &prompt,
-        placement.checkpoint,
+        placement,
     );
     let (session, window_id) = open_tab(host, existing, &project.name, &slug, &cwd, &run)?;
     // The tab holds the prompt now.
@@ -493,14 +544,17 @@ fn task_run_args<'a>(
     agent_session: &'a str,
     mode: &'a str,
     prompt: &'a str,
-    checkpoint: bool,
+    placement: Placement,
 ) -> Vec<&'a str> {
     let mut run = vec!["switchyard", "task", "run"];
     if !project.worktree {
         run.push("--in-place");
     }
-    if checkpoint {
+    if placement.checkpoint {
         run.push("--checkpoint");
+    }
+    if placement.parent.is_some() {
+        run.push("--child");
     }
     run.extend([
         project.profile.as_str(),
@@ -1130,6 +1184,16 @@ mod tests {
         assert!(cb_quiet.get("parent_label").is_none());
         assert!(cb_quiet.get("parent_window").is_none());
         assert!(cb_quiet.get("checkpoint_hook").is_none());
+
+        // A relaunch recovers the placement the record was made with.
+        for record in [&rex, &cb, &cb_quiet] {
+            assert_eq!(&mk(recorded_placement(record)), record);
+        }
+        assert!(
+            recorded_placement(&mk(Placement::default()))
+                .parent
+                .is_none()
+        );
     }
 
     #[test]
@@ -1143,7 +1207,15 @@ mod tests {
             tracker: String::new(),
             worktree: false,
         };
-        let args = task_run_args(&notes, "chat-1", "agy", "", "new", "hello", false);
+        let args = task_run_args(
+            &notes,
+            "chat-1",
+            "agy",
+            "",
+            "new",
+            "hello",
+            Placement::default(),
+        );
         assert_eq!(
             args,
             [
@@ -1161,7 +1233,15 @@ mod tests {
                 "hello",
             ]
         );
-        let cp_args = task_run_args(&notes, "chat-1", "agy", "", "new", "hello", true);
+        let child = Placement {
+            parent: Some(Parent::Callback {
+                url: "http://127.0.0.1:8080/cb",
+                label: None,
+                notify: true,
+            }),
+            checkpoint: true,
+        };
+        let cp_args = task_run_args(&notes, "chat-1", "agy", "", "new", "hello", child);
         assert_eq!(
             cp_args,
             [
@@ -1170,6 +1250,7 @@ mod tests {
                 "run",
                 "--in-place",
                 "--checkpoint",
+                "--child",
                 "personal",
                 "~/notes",
                 "chat-1",

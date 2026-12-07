@@ -38,7 +38,7 @@ use crate::actions::{
 use crate::atuin;
 use crate::folders::home_relative;
 use crate::hosts::{AUTO, Project, catalog, choose_other_host, other_compatible, resolve};
-use crate::launch::launch;
+use crate::launch::relaunch;
 use crate::naming::{branch_and_slug, harness_spec};
 use crate::rex::{host_bash, local_label, log, rex, sh_quote};
 use crate::sessions::newest_session;
@@ -1083,14 +1083,13 @@ fn open_and_migrate(
     } else {
         plan.task["resume_head"].as_str().map(String::from)
     };
-    let (new_host, new_session_id, new_window_id) = launch(
+    let (new_host, new_session_id, new_window_id) = relaunch(
         &plan.target_host,
         &plan.project.path,
         launch_name,
         &spec,
-        None,
-        None,
-        Some((restored_session, &plan.profile)),
+        (restored_session, &plan.profile),
+        &plan.task,
     )?;
     update_tasks(|tasks| {
         migrate_registry(

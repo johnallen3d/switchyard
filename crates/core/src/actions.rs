@@ -78,7 +78,7 @@ use crate::cards::{self, OpenCardsCheck};
 use crate::deploy_layers::{self, ActiveLayerCheck};
 use crate::hosts::catalog;
 use crate::images::carry_from;
-use crate::launch::launch;
+use crate::launch::relaunch;
 use crate::naming::{HARNESSES, branch_and_slug, harness_spec, models, split_harness};
 use crate::prompts::{discard_prompt, fetch_prompt, parse_prompt_ref};
 use crate::rex::{host_bash, local_label, now, rex, rex_json, sh_quote};
@@ -231,14 +231,13 @@ fn resume(host: &str, window: &str) -> Result<String, String> {
     // after it, so a merged task resumed for a follow-up isn't archived again
     // before the follow-up lands.
     let resume_head = branch_head(host, &path, &field("branch"));
-    let (host, session, window_id) = launch(
+    let (host, session, window_id) = relaunch(
         host,
         &path,
         &field("name"),
         &harness,
-        None,
-        None,
-        Some((&agent_session, &field("profile"))),
+        (&agent_session, &field("profile")),
+        &task,
     )?;
     // The new task takes the ended one's place in the archive, keeping its
     // work items and parent/child linkage.
@@ -506,6 +505,12 @@ fn switch_live(
     if task["checkpoint_hook"].as_bool() == Some(true) {
         run.push("--checkpoint");
     }
+    if ["parent_window", "parent_url"]
+        .iter()
+        .any(|k| task[k].as_str().is_some_and(|v| !v.is_empty()))
+    {
+        run.push("--child");
+    }
     run.extend([profile, path, name, spec, clone_url, &new_session, "resume"]);
     let mut args = vec![
         "split",
@@ -587,15 +592,8 @@ fn switch_ended(
     } else {
         branch_head(host, path, branch)
     };
-    let (new_host, new_session_id, new_window_id) = launch(
-        host,
-        path,
-        name,
-        spec,
-        None,
-        None,
-        Some((&new_session, profile)),
-    )?;
+    let (new_host, new_session_id, new_window_id) =
+        relaunch(host, path, name, spec, (&new_session, profile), task)?;
     update_tasks(|tasks| {
         migrate_resumed_record(
             tasks,

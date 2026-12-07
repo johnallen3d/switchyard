@@ -12,6 +12,9 @@ use switchyard_core::sessions::{new_session_id, session_exists_here, work_env};
 
 use crate::trust::{agy_settings, agy_trust_at, claude_config, trust_at};
 
+/// Claude settings for a child task: no turn-end notification (bell).
+const CHILD_SETTINGS: &str = r#"{"preferredNotifChannel":"notifications_disabled"}"#;
+
 fn expand(path: &str) -> PathBuf {
     match path.strip_prefix("~/") {
         Some(rest) => home().join(rest),
@@ -220,7 +223,8 @@ fn trust_folders(env: &[(String, String)], repo: &Path, worktree: &Path) {
 /// `HARNESS:MODEL` (see `split_harness`). When `in_place` is true, skips all
 /// Git/Worktrunk setup and runs directly in `path`. When `checkpoint` is true,
 /// sets `SWITCHYARD_CHECKPOINT=1` and appends the 70% pre-verification
-/// checkpoint instruction to the task note.
+/// checkpoint instruction to the task note. When `child` is true (the task
+/// has a parent), Claude's turn-end notification bell is turned off.
 // Direct argv forwarding from `switchyard task run`; a wrapper struct would
 // only duplicate the CLI fields at a single call site.
 #[allow(clippy::too_many_arguments)]
@@ -234,6 +238,7 @@ pub fn run(
     prompt: &str,
     in_place: bool,
     checkpoint: bool,
+    child: bool,
 ) -> ! {
     let prepared = if in_place {
         prepare_in_place(path)
@@ -292,6 +297,10 @@ pub fn run(
             if harness == "claude" {
                 agent.arg("--dangerously-skip-permissions");
                 trust_folders(&env, &expand(path), &worktree);
+                // Only top-level sessions ring when a turn ends.
+                if child {
+                    agent.args(["--settings", CHILD_SETTINGS]);
+                }
             }
             // On resume too: an older session never had the note.
             let note = with_checkpoint_note(
