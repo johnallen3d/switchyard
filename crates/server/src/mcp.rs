@@ -653,7 +653,9 @@ fn stop_task_tool(task: &Value) -> Value {
                     "type": "object",
                     "description": "Optional structured executive brief; explicit non-empty fields take precedence and missing fields are auto-filled from git changes, transcript, handoff, or any settled brief.",
                     "properties": {
+                        "summary": { "type": "string" },
                         "behavior_changed": string_list,
+                        "status": string_list,
                         "checks_run": string_list,
                         "failing_checks": string_list,
                         "root_cause": { "type": "string" },

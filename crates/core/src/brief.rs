@@ -15,10 +15,16 @@ use crate::transcript::{CheckRun, normalize_checks};
 use crate::workers_ai::{ClairicBriefExtraction, WorkersAiClient};
 
 const MAX_BEHAVIOR: usize = 4;
+/// Soft cap on model-extracted change items (variable length, no hard 4).
+const MAX_CLAIRIC_CHANGES: usize = 6;
 const MAX_CHECKS: usize = 8;
 const MAX_RISKS: usize = 6;
 const MAX_QUESTIONS: usize = 6;
 const MAX_BULLET_CHARS: usize = 180;
+/// Change bullets get a looser clip so they are not cut mid-thought.
+const MAX_BEHAVIOR_CHARS: usize = 400;
+const MAX_SUMMARY_CHARS: usize = 600;
+const MAX_STATUS_CHARS: usize = 60;
 
 const BOILERPLATE_PHRASES: &[&str] = &[
     "all tests pass",
@@ -47,8 +53,18 @@ fn is_zero(n: &u64) -> bool {
 /// Structured executive brief attached to a task on `settled` or `stop_task`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutiveBrief {
+    /// 1-3 plain sentences on what the task accomplished and why (or, when
+    /// nothing changed, what was found or answered).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Substantive changes, each explaining what changed and why. Rendered
+    /// under the Summary header; kept under this name for compatibility.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub behavior_changed: Vec<String>,
+    /// Terse bookkeeping outcomes (e.g. `merged`, `pushed`, `#1772 closed`,
+    /// `deployed Mac`), rendered as one ` · `-joined Status line.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub status: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checks_run: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -70,7 +86,9 @@ impl ExecutiveBrief {
     /// task records and callback payloads.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.behavior_changed.is_empty()
+        self.summary.as_deref().is_none_or(|s| s.trim().is_empty())
+            && self.behavior_changed.is_empty()
+            && self.status.is_empty()
             && self.checks_run.is_empty()
             && self.failing_checks.is_empty()
             && self
@@ -87,6 +105,7 @@ impl ExecutiveBrief {
     pub fn cleaned(mut self) -> Self {
         for list in [
             &mut self.behavior_changed,
+            &mut self.status,
             &mut self.checks_run,
             &mut self.failing_checks,
             &mut self.open_questions,
@@ -100,6 +119,10 @@ impl ExecutiveBrief {
         }
         self.root_cause = self
             .root_cause
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.summary = self
+            .summary
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         self.source = self.source.trim().to_string();
@@ -128,7 +151,9 @@ impl ExecutiveBrief {
             &failed_checks,
         );
         Self {
+            summary: None,
             behavior_changed,
+            status: Vec::new(),
             checks_run,
             failing_checks: failed_checks,
             root_cause: None,
@@ -182,16 +207,38 @@ impl ExecutiveBrief {
             return brief;
         };
 
-        let clairic_behavior: Vec<String> = ext
-            .behavior_changed
-            .into_iter()
+        let summary = ext
+            .summary
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty() && !is_generic_boilerplate(s))
-            .map(|s| clip_markdown(&s, MAX_BULLET_CHARS))
-            .take(MAX_BEHAVIOR)
-            .collect();
+            .map(|s| clip_markdown(&s, MAX_SUMMARY_CHARS));
+        let mut clairic_behavior = Vec::new();
+        for item in ext.behavior_changed {
+            let trimmed = item.trim();
+            if trimmed.is_empty() || is_generic_boilerplate(trimmed) {
+                continue;
+            }
+            push_unique_ci(
+                &mut clairic_behavior,
+                clip_markdown(trimmed, MAX_BEHAVIOR_CHARS),
+            );
+        }
+        clairic_behavior.truncate(MAX_CLAIRIC_CHANGES);
         if !clairic_behavior.is_empty() {
             brief.behavior_changed = clairic_behavior;
+        } else if let Some(s) = &summary {
+            // Nothing substantive changed (investigation or answer-only task):
+            // keep `behavior_changed` populated for legacy consumers with the
+            // summary instead of chopped bookkeeping bullets.
+            // format_compact and the cmd+i renderer drop this repeated bullet.
+            brief.behavior_changed = vec![s.clone()];
+        }
+        brief.summary = summary;
+        for item in ext.status {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() {
+                push_unique_ci(&mut brief.status, clip_markdown(trimmed, MAX_STATUS_CHARS));
+            }
         }
 
         let passed_cmds: Vec<String> = brief
@@ -272,12 +319,23 @@ impl ExecutiveBrief {
                 old.cloned().unwrap_or_default()
             }
         };
+        // The summary describes the same work as `behavior_changed`, so it only
+        // carries over from `existing` when the behavior list does.
+        let fresh_behavior =
+            !explicit.behavior_changed.is_empty() || !extracted.behavior_changed.is_empty();
+        let summary = explicit.summary.or(extracted.summary).or_else(|| {
+            existing
+                .filter(|_| !fresh_behavior)
+                .and_then(|b| b.summary.clone())
+        });
         Self {
+            summary,
             behavior_changed: pick(
                 explicit.behavior_changed,
                 extracted.behavior_changed,
                 existing.map(|b| &b.behavior_changed),
             ),
+            status: pick(explicit.status, extracted.status, None),
             checks_run: pick(explicit.checks_run, extracted.checks_run, None),
             failing_checks: pick(explicit.failing_checks, extracted.failing_checks, None),
             root_cause: explicit.root_cause.or(extracted.root_cause),
@@ -293,15 +351,27 @@ impl ExecutiveBrief {
     #[must_use]
     pub fn format_compact(&self) -> String {
         let mut out = String::new();
-        if !self.behavior_changed.is_empty() {
-            if self.behavior_changed.len() == 1 {
-                let _ = writeln!(out, "Changed: {}", self.behavior_changed[0]);
-            } else {
-                out.push_str("Changed:\n");
-                for b in &self.behavior_changed {
-                    let _ = writeln!(out, "- {b}");
-                }
-            }
+        let summary = self
+            .summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        // Skip a bullet that only repeats the summary (answer-only tasks).
+        let bullets: Vec<&String> = self
+            .behavior_changed
+            .iter()
+            .filter(|b| summary.is_none_or(|s| !b.trim().eq_ignore_ascii_case(s)))
+            .collect();
+        if let Some(s) = summary {
+            let _ = writeln!(out, "Summary: {s}");
+        } else if !bullets.is_empty() {
+            out.push_str("Summary:\n");
+        }
+        for b in bullets {
+            let _ = writeln!(out, "- {b}");
+        }
+        if !self.status.is_empty() {
+            let _ = writeln!(out, "Status: {}", self.status.join(" · "));
         }
         if !self.checks_run.is_empty() {
             let _ = writeln!(out, "Checks: {}", self.checks_run.join(", "));
@@ -447,12 +517,12 @@ fn extract_behavior(
         .filter_map(|c| c["subject"].as_str().map(str::trim))
         .filter(|s| !s.is_empty())
         .take(MAX_BEHAVIOR)
-        .map(|s| clip_markdown(s, MAX_BULLET_CHARS))
+        .map(|s| clip_markdown(s, MAX_BEHAVIOR_CHARS))
         .collect()
 }
 
 fn extract_prose_items(text: &str, max: usize) -> Vec<String> {
-    extract_markdown_items(text, false, max)
+    extract_markdown_items(text, false, max, MAX_BEHAVIOR_CHARS)
 }
 
 fn extract_risks(
@@ -844,10 +914,15 @@ fn is_rhetorical_heading_question(text: &str) -> bool {
 }
 
 fn extract_heading_risks(text: &str) -> Vec<String> {
-    extract_markdown_items(text, true, MAX_RISKS)
+    extract_markdown_items(text, true, MAX_RISKS, MAX_BULLET_CHARS)
 }
 
-fn extract_markdown_items(text: &str, want_risks: bool, max: usize) -> Vec<String> {
+fn extract_markdown_items(
+    text: &str,
+    want_risks: bool,
+    max: usize,
+    max_chars: usize,
+) -> Vec<String> {
     let lines: Vec<&str> = text.lines().collect();
     let mut out: Vec<String> = Vec::new();
     let mut scan = MarkdownScan::new(Section::Behavior);
@@ -915,7 +990,7 @@ fn extract_markdown_items(text: &str, want_risks: bool, max: usize) -> Vec<Strin
         *last = strip_trailing_colon(last);
     }
     out.into_iter()
-        .map(|item| clip_markdown(&item, MAX_BULLET_CHARS))
+        .map(|item| clip_markdown(&item, max_chars))
         .collect()
 }
 
@@ -1874,7 +1949,7 @@ mod tests {
             ]
         );
         let compact = brief.format_compact();
-        assert!(compact.contains("Changed: Wired executive brief extraction."));
+        assert!(compact.contains("Summary:\n- Wired executive brief extraction."));
         assert!(compact.contains("Risks: 2 uncommitted files in worktree"));
         assert!(!compact.contains("Files:"));
     }
@@ -1895,7 +1970,9 @@ mod tests {
     #[test]
     fn merge_with_override_does_not_carry_stale_risks_or_checks() {
         let existing = ExecutiveBrief {
+            summary: Some("Old settled paragraph.".into()),
             behavior_changed: vec!["Old settled summary".into()],
+            status: vec!["pushed".into()],
             checks_run: vec!["cargo test (fail)".into()],
             failing_checks: vec!["cargo test".into()],
             root_cause: Some("Old root cause".into()),
@@ -1921,6 +1998,9 @@ mod tests {
             100,
         );
         assert_eq!(merged.behavior_changed, vec!["Caller summary"]);
+        // A stale summary must not sit above fresh behavior bullets.
+        assert_eq!(merged.summary, None);
+        assert_eq!(merged.status, Vec::<String>::new());
         assert_eq!(merged.checks_run, Vec::<String>::new());
         assert_eq!(merged.shortcuts_risks, Vec::<String>::new());
         assert_eq!(merged.source, "stop_task");
@@ -1934,6 +2014,7 @@ mod tests {
             100,
         );
         assert_eq!(fallback.behavior_changed, vec!["Old settled summary"]);
+        assert_eq!(fallback.summary.as_deref(), Some("Old settled paragraph."));
         assert_eq!(fallback.checks_run, Vec::<String>::new());
         assert_eq!(fallback.shortcuts_risks, Vec::<String>::new());
     }
@@ -2190,10 +2271,14 @@ I told her to:
             500,
             |_, _, _| {
                 Some(ClairicBriefExtraction {
+                    summary: Some(
+                        "Stalled tailnet peers no longer hang the control-plane client.".into(),
+                    ),
                     behavior_changed: vec![
                         "Bounded TCP read timeout to 5s in control-plane client".into(),
                         "All tests pass".into(), // boilerplate filtered
                     ],
+                    status: vec!["merged".into(), " pushed ".into(), "Merged".into()],
                     failing_checks: vec![
                         "cargo test --workspace".into(), // already passed deterministically -> ignored
                         "nix flake check".into(),
@@ -2225,7 +2310,17 @@ I told her to:
             brief.open_questions,
             vec!["Should timeout_secs be configurable per host?"]
         );
+        assert_eq!(
+            brief.summary.as_deref(),
+            Some("Stalled tailnet peers no longer hang the control-plane client.")
+        );
+        assert_eq!(brief.status, vec!["merged", "pushed"]);
         let compact = brief.format_compact();
+        assert!(compact.starts_with(
+            "Summary: Stalled tailnet peers no longer hang the control-plane client.\n\
+             - Bounded TCP read timeout"
+        ));
+        assert!(compact.contains("Status: merged · pushed"));
         assert!(compact.contains("Failing: cargo clippy --workspace, nix flake check"));
         assert!(compact.contains("Root cause: Missing read_timeout"));
         assert!(compact.contains("Open questions: Should timeout_secs"));
@@ -2246,6 +2341,54 @@ I told her to:
         assert_eq!(fallback.failing_checks, vec!["cargo clippy --workspace"]);
         assert_eq!(fallback.root_cause, None);
         assert_eq!(fallback.open_questions, Vec::<String>::new());
+    }
+
+    #[test]
+    fn clairic_summary_without_changes_replaces_bookkeeping_bullets() {
+        let transcript = json!({
+            "entries": [
+                {"kind": "user", "text": "Why does the float flicker?"},
+                {"kind": "assistant", "text": "- Card #1772 is closed\n- Mac: Done, coordinator shows main"}
+            ]
+        });
+        let summary = "Nothing was changed; the flicker comes from Rex redrawing on focus.";
+        let brief = ExecutiveBrief::extract_with_clairic_fn(
+            &transcript,
+            None,
+            None,
+            "settled",
+            1,
+            |_, _, _| {
+                Some(ClairicBriefExtraction {
+                    summary: Some(summary.into()),
+                    status: vec!["#1772 closed".into()],
+                    ..Default::default()
+                })
+            },
+        );
+        assert_eq!(brief.summary.as_deref(), Some(summary));
+        // Legacy consumers still get a populated behavior_changed.
+        assert_eq!(brief.behavior_changed, vec![summary]);
+        assert_eq!(brief.status, vec!["#1772 closed"]);
+        // The summary is not repeated as a bullet.
+        assert_eq!(
+            brief.format_compact(),
+            format!("Summary: {summary}\nStatus: #1772 closed")
+        );
+    }
+
+    #[test]
+    fn deterministic_behavior_bullets_are_not_clipped_at_180_chars() {
+        let long = format!(
+            "Reworked the brief renderer so {}.",
+            "each bullet keeps its full explanation "
+                .repeat(6)
+                .trim_end()
+        );
+        assert!(long.chars().count() > 180 && long.chars().count() < 400);
+        let brief =
+            ExecutiveBrief::extract(&json!({}), None, Some(&format!("- {long}")), "settled", 1);
+        assert_eq!(brief.behavior_changed, vec![long]);
     }
 
     #[test]

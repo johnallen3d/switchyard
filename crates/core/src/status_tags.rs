@@ -412,7 +412,10 @@ impl<'a> BriefSignals<'a> {
         };
         let has_behavior = brief["behavior_changed"]
             .as_array()
-            .is_some_and(|a| !a.is_empty());
+            .is_some_and(|a| !a.is_empty())
+            || brief["summary"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty());
         let has_checks = brief["checks_run"]
             .as_array()
             .is_some_and(|a| !a.is_empty());

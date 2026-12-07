@@ -251,10 +251,10 @@ whenever credentials are absent or the API is unreachable):
   uncertain work. Explicit `model` overrides skip auto-routing, and missing
   credentials or API errors fail open to the configured default.
 - **Executive Brief extraction (`@cf/cloudflare/clairic`):** Extracts
-  structured `{behavior_changed, failing_checks, root_cause, open_questions}`
-  from git diffs, check output, and final agent messages on `settled` and
-  `stop_task`, merging with deterministic checks and falling back to
-  deterministic extraction when unavailable.
+  structured `{summary, behavior_changed, status, failing_checks, root_cause,
+  open_questions}` from git diffs, check output, and final agent messages on
+  `settled` and `stop_task`, merging with deterministic checks and falling back
+  to deterministic extraction when unavailable.
 
 Secrets are never stored in `config.toml`; inject them from Doppler
 (`notes`/`prd`) into the `switchyard server` environment, e.g.:

@@ -7,7 +7,7 @@
 //!   gating uses calibrated bucket probabilities (`top_prob` / cumulative tier
 //!   mass), never Clef's normalized-entropy `confidence` field.
 //! - [`@cf/cloudflare/clairic`](CLAIRIC_MODEL): structured Executive Brief
-//!   extraction (`{behavior_changed, failing_checks, root_cause,
+//!   extraction (`{summary, behavior_changed, status, failing_checks, root_cause,
 //!   open_questions}`) from git diffs, check output, and final agent messages,
 //!   gated on per-field `p_null` and `confidence`.
 //!
@@ -186,8 +186,12 @@ pub struct ComplexityScore {
 /// `@cf/cloudflare/clairic`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClairicBriefExtraction {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub behavior_changed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub status: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failing_checks: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -714,10 +718,19 @@ pub fn build_clairic_brief_request(state: &str) -> Value {
         "model": "clairic",
         "state": state,
         "fields": {
+            "summary": {
+                "type": "text",
+                "instructions": "1-3 plain, third-person sentences for the project owner on what the task accomplished and why, based on the handoff, git diff, commits, and final agent messages. If nothing was changed (an investigation or a question), say so and state what was found or answered. Do not mention merging, pushing, deploying, closing cards, or opening PRs."
+            },
             "behavior_changed": {
                 "type": "list",
                 "items": "text",
-                "instructions": "Concise bullet summaries (1-4 items) of concrete behavior or code changes implemented by the agent, based on the git diff, commits, and final agent messages. Omit generic sign-offs like 'all tests pass' or 'ready to wrap'."
+                "instructions": "The substantive changes the agent made, one complete sentence per item (as many as needed, usually 1-6), each saying what changed and why it matters. Exclude bookkeeping (merged, pushed, deployed, card or issue closed, PR opened, branch synced) and generic sign-offs like 'all tests pass' or 'ready to wrap'. Empty if nothing was changed."
+            },
+            "status": {
+                "type": "list",
+                "items": "text",
+                "instructions": "Terse bookkeeping outcomes the agent reported as actually done, each 1-4 words, e.g. 'merged', 'pushed', 'PR #12 opened', '#1772 closed', 'deployed Mac'. Only include what the transcript shows happened. Empty if none."
             },
             "failing_checks": {
                 "type": "list",
@@ -755,8 +768,10 @@ pub fn parse_clairic_brief_response(
         .and_then(Value::as_object)
         .ok_or_else(|| "Clairic response missing answers object".to_string())?;
 
+    let summary = extract_clairic_text(answers.get("summary"), max_p_null, min_confidence);
     let behavior_changed =
         extract_clairic_text_list(answers.get("behavior_changed"), max_p_null, min_confidence);
+    let status = extract_clairic_text_list(answers.get("status"), max_p_null, min_confidence);
     let failing_checks =
         extract_clairic_text_list(answers.get("failing_checks"), max_p_null, min_confidence);
     let root_cause = extract_clairic_text(answers.get("root_cause"), max_p_null, min_confidence);
@@ -764,7 +779,9 @@ pub fn parse_clairic_brief_response(
         extract_clairic_text_list(answers.get("open_questions"), max_p_null, min_confidence);
 
     Ok(ClairicBriefExtraction {
+        summary,
         behavior_changed,
+        status,
         failing_checks,
         root_cause,
         open_questions,
@@ -1409,7 +1426,9 @@ mod tests {
             "success": true,
             "result": {
                 "answers": {
+                    "summary": {"value": "Documented the MCP brief fields.", "confidence": 0.9, "p_null": 0.02},
                     "behavior_changed": {"value": ["Updated README docs"], "confidence": 0.9, "p_null": 0.01},
+                    "status": {"value": ["merged", "pushed"], "confidence": 0.8, "p_null": 0.05},
                     "failing_checks": {"value": null, "confidence": 0.0, "p_null": 0.98},
                     "root_cause": {"value": "Guessed cause", "confidence": 0.8, "p_null": 0.75},
                     "open_questions": {"value": [], "confidence": 0.9, "p_null": 0.95}
@@ -1417,7 +1436,12 @@ mod tests {
             }
         });
         let ext = parse_clairic_brief_response(&payload, 0.35, 0.50).unwrap();
+        assert_eq!(
+            ext.summary.as_deref(),
+            Some("Documented the MCP brief fields.")
+        );
         assert_eq!(ext.behavior_changed, vec!["Updated README docs"]);
+        assert_eq!(ext.status, vec!["merged", "pushed"]);
         assert_eq!(ext.failing_checks, Vec::<String>::new());
         assert_eq!(ext.root_cause, None);
         assert_eq!(ext.open_questions, Vec::<String>::new());

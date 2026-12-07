@@ -1591,6 +1591,7 @@ mod tests {
                         failing_checks: Vec::new(),
                         root_cause: Some("Unbounded read blocked worker thread".into()),
                         open_questions: Vec::new(),
+                        ..Default::default()
                     })
                 })
             },

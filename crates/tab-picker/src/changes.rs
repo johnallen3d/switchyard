@@ -483,9 +483,9 @@ pub fn brief_card_lines(brief: &ExecutiveBrief, width: usize, p: &Palette) -> Ve
 /// Section order for [`render_brief_sections`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SectionOrder {
-    /// Behavior changed first (the top-anchored Brief lens).
+    /// Summary first (the top-anchored Brief lens).
     DescriptionFirst,
-    /// Behavior changed last, so the bottom-anchored transcript card never lets
+    /// Summary last, so the bottom-anchored transcript card never lets
     /// a long checks list push the description off screen.
     DescriptionLast,
 }
@@ -509,21 +509,23 @@ fn render_brief_sections(
         ));
     };
 
-    let behavior = clean_prose_items(&brief.behavior_changed);
+    let summary = brief
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    // Skip a bullet that only repeats the summary (answer-only tasks).
+    let behavior: Vec<String> = clean_prose_items(&brief.behavior_changed)
+        .into_iter()
+        .filter(|b| summary.is_none_or(|s| !b.trim().eq_ignore_ascii_case(s)))
+        .collect();
+    let status = clean_prose_items(&brief.status);
     let push_behavior =
         |out: &mut Vec<Line<'static>>,
          section: &mut dyn FnMut(&mut Vec<Line<'static>>, &str, Color)| {
-            if !behavior.is_empty() {
-                section(out, "Behavior changed", p.iris);
-                push_markdown_bullets(
-                    out,
-                    "• ",
-                    Style::new().fg(p.iris),
-                    &behavior,
-                    width,
-                    Style::new().fg(p.text),
-                    p,
-                );
+            if summary.is_some() || !behavior.is_empty() || !status.is_empty() {
+                section(out, "Summary", p.iris);
+                push_summary_block(out, summary, &behavior, &status, width, p);
             }
         };
 
@@ -600,6 +602,52 @@ fn render_brief_sections(
     if order == SectionOrder::DescriptionLast {
         push_behavior(out, &mut section);
         push_open_questions(out, &mut section);
+    }
+}
+
+/// Summary paragraph, then the change bullets, then one compact Status line
+/// (e.g. `Status  merged · pushed · #1772 closed`), each separated by a blank row.
+fn push_summary_block(
+    out: &mut Vec<Line<'static>>,
+    summary: Option<&str>,
+    behavior: &[String],
+    status: &[String],
+    width: usize,
+    p: &Palette,
+) {
+    let mut gap = false;
+    if let Some(s) = summary {
+        for line in preview::inline_markdown(s, width, Style::new().fg(p.text), p) {
+            out.push(line);
+        }
+        gap = true;
+    }
+    if !behavior.is_empty() {
+        if gap {
+            out.push(Line::default());
+        }
+        push_markdown_bullets(
+            out,
+            "• ",
+            Style::new().fg(p.iris),
+            behavior,
+            width,
+            Style::new().fg(p.text),
+            p,
+        );
+        gap = true;
+    }
+    if !status.is_empty() {
+        if gap {
+            out.push(Line::default());
+        }
+        push_wrapped_spans(
+            out,
+            "Status  ",
+            Style::new().fg(p.subtle).add_modifier(Modifier::BOLD),
+            Line::styled(status.join(" · "), Style::new().fg(p.foam)),
+            width,
+        );
     }
 }
 
@@ -858,7 +906,7 @@ mod tests {
             "settled · 2m · 1 check · 1 risk"
         );
         let rendered: Vec<String> = brief_lines(&brief, 60, &p).iter().map(text).collect();
-        assert_eq!(rendered[0], "Behavior changed");
+        assert_eq!(rendered[0], "Summary");
         assert!(!rendered.iter().any(|l| l == "Files touched"));
         assert!(
             rendered
@@ -883,18 +931,41 @@ mod tests {
         assert_eq!(card[checks_idx - 1], "");
         // The bottom-anchored card puts the description last so checks never
         // push it off screen; the Brief lens keeps it first.
-        let card_behavior = card.iter().position(|l| l == "Behavior changed").unwrap();
+        let card_behavior = card.iter().position(|l| l == "Summary").unwrap();
         let card_risks = card.iter().position(|l| l == "Shortcuts & risks").unwrap();
         assert!(
             checks_idx < card_risks && card_risks < card_behavior,
             "{card:?}"
         );
-        let lens_behavior = rendered
-            .iter()
-            .position(|l| l == "Behavior changed")
-            .unwrap();
+        let lens_behavior = rendered.iter().position(|l| l == "Summary").unwrap();
         let lens_checks = rendered.iter().position(|l| l == "Checks run").unwrap();
         assert!(lens_behavior < lens_checks, "{rendered:?}");
+    }
+
+    #[test]
+    fn brief_renders_summary_paragraph_above_bullets_and_status_line() {
+        let p = Palette::load();
+        let brief = ExecutiveBrief {
+            summary: Some("Briefs now explain the work in plain sentences.".into()),
+            behavior_changed: vec![
+                "Briefs now explain the work in plain sentences.".into(), // repeat dropped
+                "Added a model-written summary".into(),
+            ],
+            status: vec!["merged".into(), "#1772 closed".into()],
+            ..Default::default()
+        };
+        let rows: Vec<String> = brief_lines(&brief, 80, &p).iter().map(text).collect();
+        assert_eq!(
+            rows,
+            vec![
+                "Summary",
+                "Briefs now explain the work in plain sentences.",
+                "",
+                "• Added a model-written summary",
+                "",
+                "Status  merged · #1772 closed",
+            ],
+        );
     }
 
     #[test]
@@ -919,7 +990,7 @@ mod tests {
             assert!(!r.contains("https://"), "{rows:?}");
         }
         // First behavior line starts with bullet; wrapped continuations keep hanging indent.
-        let bh_idx = rows.iter().position(|r| r == "Behavior changed").unwrap();
+        let bh_idx = rows.iter().position(|r| r == "Summary").unwrap();
         assert!(rows[bh_idx + 1].starts_with("• Updated "));
         assert!(rows[bh_idx + 2].starts_with("  "));
 
@@ -985,11 +1056,7 @@ mod tests {
         let rows: Vec<String> = lines.iter().map(text).collect();
         assert_eq!(
             rows,
-            vec![
-                "Behavior changed",
-                "• switchyard · deployed",
-                "• Quoted takeaway",
-            ]
+            vec!["Summary", "• switchyard · deployed", "• Quoted takeaway",]
         );
         // Inline code inside the cleaned legacy table row still renders styled.
         assert_eq!(span_with(&lines[1], "switchyard").style.fg, Some(p.foam));
@@ -1135,7 +1202,7 @@ mod tests {
         );
         // In the top-anchored Brief lens, Open questions sits first (above Behavior changed and Checks run).
         let lens_oq = rows.iter().position(|r| r == "Open questions").unwrap();
-        let lens_bh = rows.iter().position(|r| r == "Behavior changed").unwrap();
+        let lens_bh = rows.iter().position(|r| r == "Summary").unwrap();
         let lens_checks = rows.iter().position(|r| r == "Checks run").unwrap();
         assert!(lens_oq < lens_bh && lens_bh < lens_checks, "{rows:?}");
 
@@ -1143,7 +1210,7 @@ mod tests {
         let card: Vec<String> = brief_card_lines(&brief, 60, &p).iter().map(text).collect();
         assert!(card[1].contains("1 question · 1 check"), "{card:?}");
         let card_checks = card.iter().position(|r| r == "Checks run").unwrap();
-        let card_bh = card.iter().position(|r| r == "Behavior changed").unwrap();
+        let card_bh = card.iter().position(|r| r == "Summary").unwrap();
         let card_oq = card.iter().position(|r| r == "Open questions").unwrap();
         assert!(card_checks < card_bh && card_bh < card_oq, "{card:?}");
 
