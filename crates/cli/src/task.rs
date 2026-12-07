@@ -15,7 +15,7 @@ use switchyard_core::tasks::{live_tasks, reconcile_tasks};
 
 pub const USAGE: &str = "usage: switchyard task open HOST DIR
        switchyard task launch HOST PATH NAME HARNESS [PROMPT_REF [WORK_ITEM]]
-       switchyard task run [--in-place] [--checkpoint] [--child] PROFILE PATH NAME HARNESS CLONE_URL [AGENT_SESSION new|resume [PROMPT]]
+       switchyard task run [--in-place] [--checkpoint] PROFILE PATH NAME HARNESS CLONE_URL [AGENT_SESSION new|resume [PROMPT]]
        switchyard task list [--live]
        switchyard task act archive|force-archive|resume|link|pin HOST SESSION_ID WINDOW_ID
        switchyard task act suspend HOST SESSION_ID WINDOW_ID [NOTE]
@@ -154,7 +154,6 @@ pub fn main(args: &[&str]) -> ExitCode {
 fn run_task(mut rest: &[&str]) -> ExitCode {
     let mut in_place = false;
     let mut checkpoint = false;
-    let mut child = false;
     loop {
         match rest {
             ["--in-place", tail @ ..] => {
@@ -165,16 +164,12 @@ fn run_task(mut rest: &[&str]) -> ExitCode {
                 checkpoint = true;
                 rest = tail;
             }
-            ["--child", tail @ ..] => {
-                child = true;
-                rest = tail;
-            }
             _ => break,
         }
     }
     match rest {
         [profile, path, name, harness, clone_url] => switchyard_spawn::run(
-            profile, path, name, harness, clone_url, None, "", in_place, checkpoint, child,
+            profile, path, name, harness, clone_url, None, "", in_place, checkpoint,
         ),
         [
             profile,
@@ -195,7 +190,6 @@ fn run_task(mut rest: &[&str]) -> ExitCode {
             prompt.first().copied().unwrap_or(""),
             in_place,
             checkpoint,
-            child,
         ),
         _ => usage_error(),
     }

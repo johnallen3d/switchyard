@@ -505,12 +505,6 @@ fn switch_live(
     if task["checkpoint_hook"].as_bool() == Some(true) {
         run.push("--checkpoint");
     }
-    if ["parent_window", "parent_url"]
-        .iter()
-        .any(|k| task[k].as_str().is_some_and(|v| !v.is_empty()))
-    {
-        run.push("--child");
-    }
     run.extend([profile, path, name, spec, clone_url, &new_session, "resume"]);
     let mut args = vec![
         "split",

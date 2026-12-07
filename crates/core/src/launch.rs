@@ -9,7 +9,7 @@ use crate::naming::{
     HARNESSES, branch_and_slug, models, name_problem, next_default_harness, split_harness,
 };
 use crate::prompts::{PROMPT_DIR, discard_prompt, fetch_prompt, parse_prompt_ref};
-use crate::rex::{host_bash, host_home, local_label, log, now, rex_json, sh_quote};
+use crate::rex::{host_bash, host_home, local_label, log, now, rex, rex_json, sh_quote};
 use crate::sessions::new_session_id;
 use crate::tasks::record_task;
 
@@ -502,9 +502,12 @@ fn launch_with(
         &agent_session,
         mode,
         &prompt,
-        placement,
+        placement.checkpoint,
     );
     let (session, window_id) = open_tab(host, existing, &project.name, &slug, &cwd, &run)?;
+    if placement.parent.is_some() {
+        mute_tab(host, &window_id);
+    }
     // The tab holds the prompt now.
     if let Some(r) = prompt_ref {
         discard_prompt(r);
@@ -544,17 +547,14 @@ fn task_run_args<'a>(
     agent_session: &'a str,
     mode: &'a str,
     prompt: &'a str,
-    placement: Placement,
+    checkpoint: bool,
 ) -> Vec<&'a str> {
     let mut run = vec!["switchyard", "task", "run"];
     if !project.worktree {
         run.push("--in-place");
     }
-    if placement.checkpoint {
+    if checkpoint {
         run.push("--checkpoint");
-    }
-    if placement.parent.is_some() {
-        run.push("--child");
     }
     run.extend([
         project.profile.as_str(),
@@ -846,6 +846,34 @@ fn checkout_board(host: &str, cwd: &str) -> String {
 /// session `existing` or a new session `project_name`, and return the
 /// session and window IDs. A new session gets the work as its first tab,
 /// not beside a default shell tab.
+/// Mute `window`'s tab in every Rex app connected to `host`. Rex apps play
+/// a sound and post a notification when a tab's program reports blocked or
+/// done (Claude reports through OSC 7501); only top-level tasks should.
+fn mute_tab(host: &str, window: &str) {
+    let clients = match rex_json(host, &["client", "ls", "--json"]) {
+        Ok(list) => list,
+        Err(e) => return log(&format!("could not mute {window}: {e}")),
+    };
+    let window_arg = format!("window_id={window}");
+    for id in app_clients(&clients) {
+        let args = ["-C", id, "do", "client.tab.mute", "muted=true", &window_arg];
+        if let Err(e) = rex(host, &args) {
+            log(&format!("could not mute {window} in {id}: {e}"));
+        }
+    }
+}
+
+/// The connected Rex apps in `rex client ls --json` output.
+fn app_clients(list: &serde_json::Value) -> Vec<&str> {
+    list["clients"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["info"]["kind"] == "app" && c["connection_state"] == "connected")
+        .filter_map(|c| c["client_id"].as_str())
+        .collect()
+}
+
 fn open_tab(
     host: &str,
     existing: Option<String>,
@@ -1197,6 +1225,16 @@ mod tests {
     }
 
     #[test]
+    fn app_clients_are_connected_rex_apps() {
+        let list = serde_json::json!({ "clients": [
+            { "client_id": "mac", "info": { "kind": "app" }, "connection_state": "connected" },
+            { "client_id": "cli", "info": { "kind": "cli" }, "connection_state": "connected" },
+            { "client_id": "gone", "info": { "kind": "app" }, "connection_state": "disconnected" },
+        ] });
+        assert_eq!(app_clients(&list), ["mac"]);
+    }
+
+    #[test]
     fn in_place_project_records_cwd_without_branch_and_passes_flag() {
         let notes = Project {
             profile: "personal".into(),
@@ -1207,15 +1245,7 @@ mod tests {
             tracker: String::new(),
             worktree: false,
         };
-        let args = task_run_args(
-            &notes,
-            "chat-1",
-            "agy",
-            "",
-            "new",
-            "hello",
-            Placement::default(),
-        );
+        let args = task_run_args(&notes, "chat-1", "agy", "", "new", "hello", false);
         assert_eq!(
             args,
             [
@@ -1233,15 +1263,7 @@ mod tests {
                 "hello",
             ]
         );
-        let child = Placement {
-            parent: Some(Parent::Callback {
-                url: "http://127.0.0.1:8080/cb",
-                label: None,
-                notify: true,
-            }),
-            checkpoint: true,
-        };
-        let cp_args = task_run_args(&notes, "chat-1", "agy", "", "new", "hello", child);
+        let cp_args = task_run_args(&notes, "chat-1", "agy", "", "new", "hello", true);
         assert_eq!(
             cp_args,
             [
@@ -1250,7 +1272,6 @@ mod tests {
                 "run",
                 "--in-place",
                 "--checkpoint",
-                "--child",
                 "personal",
                 "~/notes",
                 "chat-1",
