@@ -65,41 +65,56 @@ fn folder_script(path: &str) -> String {
     )
 }
 
-/// The slash command a work project's agent starts a work item with; the
-/// item follows it.
-pub const WORK_ITEM_COMMAND: &str = "/agent-kit:issue-implement";
+/// The slash command a new top-level agent starts a work item with; the item
+/// follows it. Pi invokes skills with a `skill:` prefix; Claude and
+/// Antigravity take the bare name.
+#[must_use]
+pub fn work_item_command(harness: &str) -> &'static str {
+    if split_harness(harness).0 == "pi" {
+        "/skill:shepherd"
+    } else {
+        "/shepherd"
+    }
+}
 
-/// The prompt that starts work on `item` ahead of the typed `prompt`: a
-/// work project hands it to `WORK_ITEM_COMMAND`, which knows its tracker;
-/// otherwise the agent is told the item, as its URL when the tracker can
-/// place it, after its `title` when that is known: the agent's own session
-/// title is made from this first message, and a bare URL makes it "Fizzy
-/// card 1052". A prompt that starts with a slash command keeps it first, since
-/// Pi runs a command only at the start of a message; the item follows.
+/// The prompt that starts work on `item` ahead of the typed `prompt`.
+///
+/// Top-level launches (`has_parent == false`) hand the item to
+/// `work_item_command(harness)` (`/shepherd`, or `/skill:shepherd` for Pi).
+/// Child launches (`has_parent == true`, such as a shepherd spawning an
+/// implementer via MCP `spawn_task`) keep a plain lead so children don't
+/// recursively shepherd.
+///
+/// The item is given as its URL when the tracker can place it, after its
+/// `title` when that is known: the agent's own session title is made from this
+/// first message, and a bare URL makes it "Fizzy card 1052". A prompt that
+/// starts with a slash command keeps it first and uses the plain lead so it
+/// does not compete with `/shepherd`, since Pi and Antigravity run a command
+/// only at the start of a message.
 #[must_use]
 pub fn work_item_prompt(
-    profile: &str,
+    harness: &str,
+    has_parent: bool,
     item: &str,
     title: Option<&str>,
     tracker: &Tracker,
     prompt: &str,
 ) -> String {
-    let lead = if profile == "work" {
-        format!("{WORK_ITEM_COMMAND} {item}")
-    } else {
-        let url = parse_ref(item, tracker)
-            .and_then(|l| l["url"].as_str().map(String::from))
-            .unwrap_or_default();
-        let item = if url.is_empty() { item } else { &url };
-        match title {
-            Some(title) => format!("Let's work on \"{title}\": {item}"),
-            None => format!("Let's work on {item}"),
-        }
+    let url = parse_ref(item, tracker)
+        .and_then(|l| l["url"].as_str().map(String::from))
+        .unwrap_or_default();
+    let item = if url.is_empty() { item } else { &url };
+    let target = match title {
+        Some(title) => format!("\"{title}\": {item}"),
+        None => item.to_string(),
     };
+    let plain = format!("Let's work on {target}");
     match prompt {
-        "" => lead,
-        p if p.starts_with('/') => format!("{p}\n\n{lead}"),
-        p => format!("{lead}\n\n{p}"),
+        p if p.starts_with('/') => format!("{p}\n\n{plain}"),
+        "" if has_parent => plain,
+        "" => format!("{} {target}", work_item_command(harness)),
+        p if has_parent => format!("{plain}\n\n{p}"),
+        p => format!("{} {target}\n\n{p}", work_item_command(harness)),
     }
 }
 
@@ -413,22 +428,16 @@ fn launch_with(
         None => new_session_id(),
     };
     let mode = if resume.is_some() { "resume" } else { "new" };
-    // Work items the prompt names (`#42`, `fizzy:123`, issue and card
-    // URLs), under the project's tracker, or the checkout's `.fizzy.yaml`
-    // board when the catalog sets none.
-    let board = if project.worktree
-        && project.tracker.trim().is_empty()
-        && (!typed.trim().is_empty() || work_item.is_some())
-    {
-        checkout_board(host, &cwd)
-    } else {
-        String::new()
-    };
-    let tracker = Tracker::new(
-        &tracker_or_fizzy(&project.tracker, &board),
-        &project.clone_url,
-    );
-    let (prompt, name) = prompt_and_name(name, &project, work_item, &tracker, &typed)?;
+    let tracker = resolve_tracker(host, &cwd, &project, &typed, work_item);
+    let (prompt, name) = prompt_and_name(
+        name,
+        &project,
+        harness,
+        placement.parent.is_some(),
+        work_item,
+        &tracker,
+        &typed,
+    )?;
     let name = name.as_str();
     let (branch, slug) = if project.worktree {
         branch_and_slug(name)
@@ -638,12 +647,37 @@ fn wants_default(harness: &str, resume: bool) -> bool {
     !resume && (harness.is_empty() || harness == "auto")
 }
 
+/// The project's tracker, falling back to the checkout's `.fizzy.yaml` board
+/// when the catalog sets none and the launch carries a prompt or work item.
+fn resolve_tracker(
+    host: &str,
+    cwd: &str,
+    project: &Project,
+    typed: &str,
+    work_item: Option<&str>,
+) -> Tracker {
+    let board = if project.worktree
+        && project.tracker.trim().is_empty()
+        && (!typed.trim().is_empty() || work_item.is_some())
+    {
+        checkout_board(host, cwd)
+    } else {
+        String::new()
+    };
+    Tracker::new(
+        &tracker_or_fizzy(&project.tracker, &board),
+        &project.clone_url,
+    )
+}
+
 /// The agent's first prompt and the task's name: `name`, or one made from
 /// the work item's title or the typed prompt. The title, looked up once,
 /// leads the prompt too (see `work_item_prompt`).
 fn prompt_and_name(
     name: &str,
     project: &Project,
+    harness: &str,
+    has_parent: bool,
     work_item: Option<&str>,
     tracker: &Tracker,
     typed: &str,
@@ -651,7 +685,8 @@ fn prompt_and_name(
     let title = work_item.and_then(|item| item_title(&project.profile, item, tracker));
     let prompt = match work_item {
         Some(item) => work_item_prompt(
-            &project.profile,
+            harness,
+            has_parent,
             item,
             title.as_deref(),
             tracker,
@@ -912,35 +947,45 @@ mod tests {
     #[test]
     fn work_item_leads_the_prompt() {
         let fizzy = Tracker::new("fizzy:6284043/board", "");
+        let github = Tracker::new("", "https://github.com/o/r");
+        assert_eq!(work_item_command("claude"), "/shepherd");
+        assert_eq!(work_item_command("agy"), "/shepherd");
+        assert_eq!(work_item_command("pi"), "/skill:shepherd");
+        assert_eq!(work_item_command("pi:sonnet"), "/skill:shepherd");
+
+        // Top-level launches hand the item to /shepherd (or /skill:shepherd on Pi).
         assert_eq!(
-            work_item_prompt("work", "ENG-12", None, &fizzy, ""),
-            "/agent-kit:issue-implement ENG-12",
+            work_item_prompt("claude", false, "ENG-12", None, &fizzy, ""),
+            "/shepherd ENG-12",
         );
         assert_eq!(
-            work_item_prompt("work", "#7", None, &fizzy, "keep it small"),
-            "/agent-kit:issue-implement #7\n\nkeep it small",
+            work_item_prompt("claude", false, "#7", None, &github, "keep it small"),
+            "/shepherd https://github.com/o/r/issues/7\n\nkeep it small",
         );
-        let personal = work_item_prompt("personal", "#1045", None, &fizzy, "");
+        let personal = work_item_prompt("agy", false, "#1045", None, &fizzy, "");
         assert_eq!(
             personal,
-            "Let's work on https://app.fizzy.do/6284043/cards/1045"
+            "/shepherd https://app.fizzy.do/6284043/cards/1045"
         );
         // The prompt's links pick the item up as a spawn link.
         assert_eq!(refs_in_text(&personal, &fizzy)[0]["ref"], "1045");
         // Its title leads, so the agent's session title says what the work is.
-        let titled = work_item_prompt("personal", "#1052", Some("Spawn defaults"), &fizzy, "");
+        let titled = work_item_prompt("claude", false, "#1052", Some("Spawn defaults"), &fizzy, "");
         assert_eq!(
             titled,
-            "Let's work on \"Spawn defaults\": https://app.fizzy.do/6284043/cards/1052"
+            "/shepherd \"Spawn defaults\": https://app.fizzy.do/6284043/cards/1052"
         );
         assert_eq!(refs_in_text(&titled, &fizzy)[0]["ref"], "1052");
         assert_eq!(
-            work_item_prompt("personal", "ENG-12", None, &Tracker::default(), "go"),
-            "Let's work on ENG-12\n\ngo"
+            work_item_prompt("pi", false, "#1052", Some("Spawn defaults"), &fizzy, "go",),
+            "/skill:shepherd \"Spawn defaults\": https://app.fizzy.do/6284043/cards/1052\n\ngo"
         );
+
+        // An explicit slash command stays first and skips /shepherd.
         assert_eq!(
             work_item_prompt(
-                "personal",
+                "claude",
+                false,
                 "ENG-12",
                 None,
                 &Tracker::default(),
@@ -948,6 +993,24 @@ mod tests {
             ),
             "/issue-plan fast\n\nLet's work on ENG-12"
         );
+
+        // Child tasks with a parent keep the plain lead to avoid recursive shepherding.
+        assert_eq!(
+            work_item_prompt(
+                "claude",
+                true,
+                "#1052",
+                Some("Spawn defaults"),
+                &fizzy,
+                "implement it",
+            ),
+            "Let's work on \"Spawn defaults\": https://app.fizzy.do/6284043/cards/1052\n\nimplement it"
+        );
+        assert_eq!(
+            work_item_prompt("pi", true, "#1045", None, &fizzy, ""),
+            "Let's work on https://app.fizzy.do/6284043/cards/1045"
+        );
+
         assert!(work_item_problem("ENG-12").is_none());
         assert!(work_item_problem("two refs").is_some());
     }

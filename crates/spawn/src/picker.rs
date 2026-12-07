@@ -46,7 +46,7 @@ use switchyard_core::config;
 use switchyard_core::folders::{self, Folder};
 use switchyard_core::hosts::{AUTO, CONFIG, Project, catalog, compatible, dev_hosts, pool};
 use switchyard_core::items::{self, OpenItem, OpenItems};
-use switchyard_core::launch::{WORK_ITEM_COMMAND, launch};
+use switchyard_core::launch::{launch, work_item_command};
 use switchyard_core::naming::{
     HARNESSES, branch_and_slug, default_harness_in, harness_pool_in, harness_spec, models,
     name_char, name_problem, split_harness,
@@ -1859,31 +1859,32 @@ impl App {
         f.render_widget(Line::from(spans), row);
         // While focused: the open items being listed, how many there are to
         // choose from, or the highlighted one Enter would take. Otherwise,
-        // the catalog says whether a project is work; a folder's profile is
-        // settled at launch, so it gets no hint.
+        // once an item is filled in, show the slash command it will launch
+        // with unless the prompt already starts with one.
         let listing = self.listing_items();
         let open = self.item_list().map_or(0, |l| l.items.len());
-        let (hints, color): (Vec<String>, Color) = match (self.chosen_item(), self.project()) {
-            (Some(chosen), _) => (
+        let (hints, color): (Vec<String>, Color) = match self.chosen_item() {
+            Some(chosen) => (
                 vec![
                     format!("⏎ #{} · ⇥ fill ", chosen.number),
                     format!("#{} ", chosen.number),
                 ],
                 p.foam,
             ),
-            (None, _) if focused && listing => (
+            None if focused && listing => (
                 vec![format!(
                     "{} listing open items ",
                     SPINNER[tick(self.started) % SPINNER.len()]
                 )],
                 p.muted,
             ),
-            (None, _) if focused && item.is_empty() && open > 0 => {
+            None if focused && item.is_empty() && open > 0 => {
                 let noun = self.item_list().map_or("items", |l| l.noun);
                 (vec![format!("↓ {open} open {noun} "), "↓ ".into()], p.muted)
             }
-            (None, Some(project)) if !item.is_empty() && project.profile == "work" => {
-                (vec![format!("→ {WORK_ITEM_COMMAND} ")], p.gold)
+            None if !item.is_empty() && !self.prompt_text().starts_with('/') => {
+                let cmd = work_item_command(HARNESSES[self.choice().0]);
+                (vec![format!("→ {cmd} ")], p.gold)
             }
             _ => (Vec::new(), p.muted),
         };

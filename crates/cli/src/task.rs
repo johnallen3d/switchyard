@@ -29,8 +29,8 @@ pub const USAGE: &str = "usage: switchyard task open HOST DIR
 open finds or creates the session for DIR on HOST (auto: the catalog
 project's least busy host) and prints HOST<TAB>SESSION_ID.
 launch collects the prompt (an empty PROMPT_REF is none), leads it with
-WORK_ITEM (a work project's /agent-kit:issue-implement, otherwise the
-item's URL), opens the work's tab on HOST (auto: the catalog project's
+WORK_ITEM (/shepherd, or /skill:shepherd for pi, with the item's title
+and URL), opens the work's tab on HOST (auto: the catalog project's
 least busy host; Git folders use their listed host and primary
 checkout), records the task, and prints HOST<TAB>SESSION_ID<TAB>WINDOW_ID.
 HARNESS is claude, pi, or agy, or HARNESS:MODEL to start it on MODEL (launch
