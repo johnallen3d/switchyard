@@ -352,6 +352,15 @@ pub fn go(p: &Pick) -> Result<(), String> {
     select(&p.host, &p.session, &p.window)
 }
 
+/// Split the pick's tab on its host in `dir` and show it.
+pub fn split(p: &Pick, direction: &str, dir: &str) -> Result<(), String> {
+    logged(
+        "split",
+        actions::split_tab(&p.host, &p.session, &p.window, direction, dir),
+    )?;
+    select(&p.host, &p.session, &p.window)
+}
+
 /// Archive (or force-archive) the pick's task and the open tasks it
 /// spawned; Ok is the outcome to show.
 pub fn archive(action: &str, p: &Pick) -> Result<String, String> {

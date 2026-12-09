@@ -81,7 +81,7 @@ use crate::images::carry_from;
 use crate::launch::relaunch;
 use crate::naming::{HARNESSES, branch_and_slug, harness_spec, models, split_harness};
 use crate::prompts::{discard_prompt, fetch_prompt, parse_prompt_ref};
-use crate::rex::{host_bash, local_label, now, rex, rex_json, sh_quote};
+use crate::rex::{host_bash, host_home, local_label, now, rex, rex_json, sh_quote};
 use crate::sessions::newest_session;
 use crate::tasks::{
     MERGED_SH, copy_parent_fields, copy_telemetry_fields, in_window, is_in_place, load_tasks,
@@ -2201,6 +2201,62 @@ pub(crate) fn remove_worktree(
         format!("; {}", summary.join(" · "))
     };
     Ok((note, false))
+}
+
+/// Split `window` in `session` on `host` beside its agent or focused pane in `dir`.
+///
+/// # Errors
+///
+/// Fails when the tab isn't found or `rex split` fails.
+pub fn split_tab(
+    host: &str,
+    session: &str,
+    window: &str,
+    direction: &str,
+    dir: &str,
+) -> Result<String, String> {
+    let block = crate::transcript::agent_pane(host, session, window)
+        .ok()
+        .and_then(|p| {
+            p["block"]
+                .as_str()
+                .filter(|b| !b.is_empty())
+                .map(String::from)
+        })
+        .map_or_else(|| split_block(host, session, window), Ok)?;
+    let cwd = match dir.strip_prefix("~/") {
+        Some(rest) => format!("{}/{rest}", host_home(host)?),
+        None => dir.to_string(),
+    };
+    let split = format!("--split={direction}");
+    rex(
+        host,
+        &["split", "-s", session, "-b", &block, &split, "-c", &cwd],
+    )?;
+    Ok(format!(
+        "split {host}/{session}/{window} {direction} in {cwd}"
+    ))
+}
+
+fn split_block(host: &str, session: &str, window: &str) -> Result<String, String> {
+    let list = rex_json(host, &["window", "ls", "-s", session, "--json"])?;
+    let win = list["windows"]
+        .as_array()
+        .and_then(|ws| ws.iter().find(|w| w["window_id"].as_str() == Some(window)));
+    let blocks = win
+        .and_then(|w| w["layers"].as_array())
+        .and_then(|ls| ls.iter().find(|l| l["kind"].as_str() == Some("tiled")))
+        .and_then(|l| l["blocks"].as_array());
+    let focused = win.and_then(|w| w["focused_block_id"].as_str());
+    blocks
+        .and_then(|bs| {
+            focused
+                .filter(|f| bs.iter().any(|b| b["block_id"].as_str() == Some(*f)))
+                .or_else(|| bs.first().and_then(|b| b["block_id"].as_str()))
+        })
+        .filter(|b| !b.is_empty())
+        .map(String::from)
+        .ok_or_else(|| "the tab is gone".to_string())
 }
 
 #[cfg(test)]

@@ -235,4 +235,23 @@ for index, name in ipairs(VIEWS) do
   end)
 end
 
+-- Picker-aware split (bound in system-config): pastes rex-data:split on the
+-- picker tab; queues client pane.split elsewhere.
+rex.action{
+  name  = "switchyard_split",
+  title = "Split Pane",
+  args  = { direction = "string" },
+  run   = function(ctx, args)
+    local direction = (args and args.direction) or "right"
+    if on_picker(ctx) then
+      rex.block.call("com.superlogical.terminal", "write", {
+        session_id = ctx.session_id, block_id = ctx.block_id,
+        data = "\27[200~rex-data:split\n" .. direction .. "\27[201~",
+      })
+    else
+      rex.client.queue("pane.split", { direction = direction })
+    end
+  end,
+}
+
 return M

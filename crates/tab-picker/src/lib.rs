@@ -1473,6 +1473,8 @@ struct App {
     excluded: Vec<std::path::PathBuf>,
     /// The same folders as written, for tabs on other hosts.
     excluded_raw: Vec<String>,
+    /// Queued `(pick, dir, rex_direction)` from a `rex-data:split` paste.
+    pending_split: Option<(String, String, &'static str)>,
 }
 
 impl App {
@@ -1555,6 +1557,7 @@ impl App {
             fed: false,
             fed_pick: None,
             quit: false,
+            pending_split: None,
         }
     }
 
@@ -1638,6 +1641,17 @@ impl App {
                     self.set_view(view);
                 }
             }
+            "split" if !self.quick => {
+                let direction = match body.trim() {
+                    "right" => "right",
+                    "down" => "below",
+                    _ => return,
+                };
+                match self.split_target() {
+                    Some((pick, dir)) => self.pending_split = Some((pick, dir, direction)),
+                    None => self.note = Some(Toast::error("nothing splittable highlighted")),
+                }
+            }
             // A fed float's pick: done, or why not (see fed.rs).
             "quit" if self.fed => self.quit = true,
             "note" if self.fed => {
@@ -1708,6 +1722,25 @@ impl App {
             self.query.clear();
             self.refilter();
         }
+    }
+
+    fn split_target(&self) -> Option<(String, String)> {
+        if self.view != View::Inbox || self.selected_task().is_some_and(|t| t.ended.is_some()) {
+            return None;
+        }
+        let pick = self.pick();
+        if pick.is_empty() {
+            return None;
+        }
+        let dir = self
+            .selected_task()
+            .map(|t| t.worktree.as_str())
+            .filter(|d| !d.is_empty())
+            .or_else(|| match self.selected_item()? {
+                Item::Tab(t) => Some(self.tabs[t].dir.as_str()).filter(|d| !d.is_empty()),
+                _ => None,
+            })?;
+        Some((pick, dir.to_string()))
     }
 
     /// Before any tasks, show tabs only; after, keep them (only their
@@ -8443,9 +8476,24 @@ fn run(term: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
                         .as_ref()
                         .is_some_and(|i| i.mode == items::Mode::Comment)
                     || protocol::data(&text)
-                        .is_some_and(|(k, _)| k == "current" || k == "view") =>
+                        .is_some_and(|(k, _)| k == "current" || k == "view" || k == "split") =>
             {
                 app.paste(&text);
+                if let Some((pick, dir, direction)) = app.pending_split.take()
+                    && let Some(p) = standalone::parse_pick(&pick)
+                {
+                    let label = app.selected_label();
+                    app.busy(term, format!("Splitting {label}…"));
+                    let r = standalone::split(&p, direction, &dir);
+                    if r.is_ok() {
+                        app.clear_search();
+                    }
+                    app.note = Some(match r {
+                        Ok(()) => Toast::info(format!("split {label}")),
+                        Err(e) => Toast::error(e),
+                    });
+                    app.refetch();
+                }
             }
             _ => {}
         }
@@ -8655,6 +8703,50 @@ mod tests {
         assert!(app.view == View::Usage);
         app.paste("rex-data:view\ninbox");
         assert!(app.view == View::Inbox);
+    }
+
+    #[test]
+    fn split_paste_queues_task_worktree_or_tab_dir() {
+        let mut app = App::new((String::new(), String::new()), View::Inbox);
+        let omarchy = hex("omarchy");
+        app.paste(&format!(
+            "rex-data:rows\nS\t{omarchy}\tomarchy\ts1\tswitchyard\nT\tw-task\tworking\tclaude\t~/fallback\nT\tw-tab\tdone\tclaude\t~/dev/demo\n"
+        ));
+        app.paste(&format!(
+            "rex-data:tasks\n{}",
+            serde_json::json!([{
+                "host": "omarchy", "session_id": "s1", "window_id": "w-task",
+                "worktree": "/home/johna/switchyard/.worktrees/feat", "status": "working"
+            }])
+        ));
+        app.select_key(Some(("s1".into(), "w-task".into())));
+        app.paste("rex-data:split\ndown");
+        let (pick, dir, direction) = app.pending_split.take().unwrap();
+        let p = standalone::parse_pick(&pick).unwrap();
+        assert_eq!(
+            (p.host.as_str(), p.session.as_str(), p.window.as_str()),
+            ("omarchy", "s1", "w-task")
+        );
+        assert_eq!(
+            (dir.as_str(), direction),
+            ("/home/johna/switchyard/.worktrees/feat", "below")
+        );
+
+        app.select_key(Some(("s1".into(), "w-tab".into())));
+        app.paste("rex-data:split\nright");
+        assert_eq!(
+            app.pending_split.take().map(|(_, d, dir)| (d, dir)),
+            Some(("~/dev/demo".into(), "right"))
+        );
+
+        app.quick = true;
+        app.paste("rex-data:split\nright");
+        assert!(app.pending_split.is_none());
+
+        app.quick = false;
+        app.selected = None;
+        app.paste("rex-data:split\nright");
+        assert!(app.pending_split.is_none());
     }
 
     #[test]
