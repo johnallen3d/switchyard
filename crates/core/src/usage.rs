@@ -652,9 +652,8 @@ fn record_autonomy(t: &Value, cutoff: u64, out: &mut BTreeMap<(String, String, S
         }
     } else {
         let status = t["status"].as_str().unwrap_or("");
-        let has_settled = t["settled_at"].as_u64().is_some_and(|n| n > 0)
-            || t["brief"]["source"].as_str() == Some("settled")
-            || matches!(status, "idle" | "done");
+        let has_settled =
+            t["settled_at"].as_u64().is_some_and(|n| n > 0) || matches!(status, "idle" | "done");
         if !matches!(status, "working" | "scheduled") && has_settled {
             entry.settled += 1;
             if nudges == 0 && !matches!(status, "error" | "blocked") {

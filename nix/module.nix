@@ -185,8 +185,7 @@ in {
             default = {};
             description = ''
               Optional non-secret tuning for Cloudflare Workers AI System 1
-              triage and task complexity routing (@cf/cloudflare/clef-flash)
-              and Executive Brief extraction (@cf/cloudflare/clairic).
+              triage and task complexity routing (@cf/cloudflare/clef-flash).
               Credentials (CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN) are
               always read from the environment (e.g. Doppler notes/prd), never
               stored in config.toml.

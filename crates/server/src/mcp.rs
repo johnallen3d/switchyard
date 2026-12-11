@@ -45,7 +45,6 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use switchyard_core::atuin::{self, Store};
-use switchyard_core::brief::ExecutiveBrief;
 use switchyard_core::checkpoint::Checkpoint;
 use switchyard_core::hosts::{Project, catalog};
 use switchyard_core::launch::{Parent, Placement, launch_text};
@@ -55,12 +54,12 @@ use switchyard_core::naming::{
 };
 use switchyard_core::rex::{local_label, now};
 use switchyard_core::tasks::{
-    in_window, live_tasks, load_tasks, record_nudge, set_brief, set_checkpoint, set_handoff,
+    in_window, live_tasks, load_tasks, record_nudge, set_checkpoint, set_handoff,
 };
 use switchyard_core::workers_ai::{
     ComplexityScore, TriageResult, WorkersAiClient, route_harness_for_tier,
 };
-use switchyard_core::{actions, changes, status_tags, transcript};
+use switchyard_core::{actions, status_tags, transcript};
 
 use crate::api;
 use crate::notices;
@@ -631,7 +630,6 @@ fn message_parent_tool() -> Value {
 }
 
 fn stop_task_tool(task: &Value) -> Value {
-    let string_list = json!({ "type": "array", "items": { "type": "string" } });
     json!({
         "name": "stop_task",
         "description": "Archive a task and cascade plain-archive to its open child tasks \
@@ -639,8 +637,7 @@ fn stop_task_tool(task: &Value) -> Value {
     (refused while a worktree has uncommitted changes, owns an active system-config deployment layer, \
     or has open or unverifiable linked Fizzy cards unless allow_open_cards is true). For worktree = false in-place projects, \
     closes the tab and marks the task archived without checking Git status or removing the folder (still guarding open linked Fizzy cards). \
-    Pass optional handoff or structured brief to record your final summary directly in this call \
-    (missing brief fields are auto-filled before archiving).",
+    Pass optional handoff to record your final summary directly in this call.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -648,20 +645,6 @@ fn stop_task_tool(task: &Value) -> Value {
                 "handoff": {
                     "type": "string",
                     "description": "Optional final handoff summary to record on the archived task and echo in the result.",
-                },
-                "brief": {
-                    "type": "object",
-                    "description": "Optional structured executive brief; explicit non-empty fields take precedence and missing fields are auto-filled from git changes, transcript, handoff, or any settled brief.",
-                    "properties": {
-                        "summary": { "type": "string" },
-                        "behavior_changed": string_list,
-                        "status": string_list,
-                        "checks_run": string_list,
-                        "failing_checks": string_list,
-                        "root_cause": { "type": "string" },
-                        "open_questions": string_list,
-                        "shortcuts_risks": string_list,
-                    },
                 },
                 "allow_open_cards": {
                     "type": "boolean",
@@ -1237,63 +1220,6 @@ fn find_archived_task(lookup: ResumeLookup<'_>, tasks: &[Value]) -> Result<Value
     }
 }
 
-fn parse_brief_arg(args: &Value) -> Result<Option<ExecutiveBrief>, String> {
-    let Some(raw) = args.get("brief").filter(|v| !v.is_null()) else {
-        return Ok(None);
-    };
-    if !raw.is_object() {
-        return Err("brief must be an object".into());
-    }
-    serde_json::from_value::<ExecutiveBrief>(raw.clone())
-        .map(|b| Some(b.cleaned()))
-        .map_err(|e| format!("invalid brief: {e}"))
-}
-
-#[cfg(test)]
-fn build_stop_brief(
-    task: &Value,
-    handoff: Option<&str>,
-    explicit: Option<ExecutiveBrief>,
-    log: &Value,
-    diff: Option<&Value>,
-    generated_at: u64,
-) -> Option<ExecutiveBrief> {
-    build_stop_brief_with(
-        task,
-        handoff,
-        explicit,
-        log,
-        diff,
-        generated_at,
-        ExecutiveBrief::extract,
-    )
-}
-
-fn build_stop_brief_with(
-    task: &Value,
-    handoff: Option<&str>,
-    explicit: Option<ExecutiveBrief>,
-    log: &Value,
-    diff: Option<&Value>,
-    generated_at: u64,
-    extract: impl FnOnce(&Value, Option<&Value>, Option<&str>, &str, u64) -> ExecutiveBrief,
-) -> Option<ExecutiveBrief> {
-    let existing = task
-        .get("brief")
-        .filter(|v| !v.is_null())
-        .and_then(|v| serde_json::from_value::<ExecutiveBrief>(v.clone()).ok())
-        .filter(|b| !b.is_empty());
-    let extracted = extract(log, diff, handoff, "stop_task", generated_at);
-    let merged = ExecutiveBrief::merge_with_override(
-        explicit,
-        extracted,
-        existing.as_ref(),
-        "stop_task",
-        generated_at,
-    );
-    (!merged.is_empty()).then_some(merged)
-}
-
 fn parse_allow_open_cards(args: &Value) -> Result<bool, String> {
     match args.get("allow_open_cards") {
         None | Some(Value::Null) => Ok(false),
@@ -1311,37 +1237,17 @@ fn stop_task_action(allow_open_cards: bool) -> &'static str {
 }
 
 fn stop_task(args: &Value, endpoint: &Endpoint) -> Result<Value, String> {
-    let explicit_brief = parse_brief_arg(args)?;
     let allow_open_cards = parse_allow_open_cards(args)?;
     let action = stop_task_action(allow_open_cards);
     let handoff = opt_arg(args, "handoff");
     let (task, _) = find_open(str_arg(args, "task")?, endpoint)?;
-    let (host, session, window) = tab(&task);
-    let log = transcript::fetch_on(host, session, window);
-    let diff = changes::fetch_on(host, session, window);
-    let diff_opt = diff["error"].is_null().then_some(&diff);
-    let final_brief = build_stop_brief_with(
-        &task,
-        handoff,
-        explicit_brief,
-        &log,
-        diff_opt,
-        now(),
-        ExecutiveBrief::extract_with_clairic,
-    );
     stop_task_with(
         &task,
         handoff,
-        final_brief.as_ref(),
         |host, session, window| actions::archive_family(action, host, session, window),
         |t, text| {
             if let Err(e) = set_handoff(t, text) {
                 crate::log(&format!("stop_task: handoff save failed: {e}"));
-            }
-        },
-        |t, brief| {
-            if let Err(e) = set_brief(t, brief) {
-                crate::log(&format!("stop_task: brief save failed: {e}"));
             }
         },
         || {
@@ -1353,32 +1259,22 @@ fn stop_task(args: &Value, endpoint: &Endpoint) -> Result<Value, String> {
 fn stop_task_with(
     task: &Value,
     handoff: Option<&str>,
-    brief: Option<&ExecutiveBrief>,
     archive: impl FnOnce(&str, &str, &str) -> Result<String, String>,
     record_handoff: impl FnOnce(&Value, &str),
-    record_brief: impl FnOnce(&Value, &ExecutiveBrief),
     refresh: impl FnOnce(),
 ) -> Result<Value, String> {
     let (host, session, window) = tab(task);
     let result = archive(host, session, window);
-    if result.is_ok() {
-        if let Some(text) = handoff {
-            record_handoff(task, text);
-        }
-        if let Some(b) = brief.filter(|b| !b.is_empty()) {
-            record_brief(task, b);
-        }
+    if result.is_ok()
+        && let Some(text) = handoff
+    {
+        record_handoff(task, text);
     }
     refresh();
     result.map(|msg| {
         let mut out = json!({ "message": msg });
         if let Some(text) = handoff {
             out["handoff"] = text.into();
-        }
-        if let Some(b) = brief.filter(|b| !b.is_empty())
-            && let Ok(val) = serde_json::to_value(b)
-        {
-            out["brief"] = val;
         }
         out
     })
@@ -1612,7 +1508,6 @@ fn summary(task: &Value, open: &[Value]) -> Value {
         "parent_label",
         "links",
         "checkpoint",
-        "brief",
         "triage",
     ] {
         if let Some(v) = task.get(key).filter(|v| !v.is_null()) {
@@ -3553,86 +3448,46 @@ mod tests {
     }
 
     #[test]
-    fn stop_task_records_merges_and_guards_brief() {
+    fn stop_task_records_and_guards_handoff() {
         let task = json!({
             "project": "marvin", "name": "tab-stops", "host": "omarchy",
             "session_id": "s1", "window_id": "w1", "created_at": 100,
-            "brief": {
-                "files_touched": ["old.rs (+1 -0)"],
-                "behavior_changed": ["old settled"],
-                "checks_run": ["cargo test (fail)"],
-                "shortcuts_risks": ["2 uncommitted files in worktree"],
-                "generated_at": 400, "source": "settled"
-            }
         });
-        // Live extraction + explicit override: explicit wins, stale risks/checks dropped.
-        let explicit =
-            parse_brief_arg(&json!({ "brief": { "behavior_changed": ["Final summary"] } }))
-                .unwrap();
-        let brief = build_stop_brief(
-            &task,
-            Some("Merged #1582."),
-            explicit,
-            &json!({ "checks": [{ "command": "cargo test", "passed": true }] }),
-            Some(&json!({ "dirty": 0, "files": [{ "path": "src/main.rs", "added": 12, "removed": 3 }], "commits": [] })),
-            500,
-        )
-        .unwrap();
-        assert_eq!(brief.behavior_changed, vec!["Final summary"]);
-        assert_eq!(brief.checks_run, vec!["cargo test (pass)"]);
-        assert_eq!(brief.shortcuts_risks, Vec::<String>::new());
 
-        let (mut saved_h, mut saved_b, mut refreshed) = (None, None, false);
+        let (mut saved_h, mut refreshed) = (None, false);
         let out = stop_task_with(
             &task,
             Some("Merged #1582."),
-            Some(&brief),
             |h, s, w| {
                 assert_eq!((h, s, w), ("omarchy", "s1", "w1"));
                 Ok("archived marvin/tab-stops".into())
             },
             |_, text| saved_h = Some(text.to_string()),
-            |_, b| saved_b = Some(b.clone()),
             || refreshed = true,
         )
         .unwrap();
         assert!(refreshed);
         assert_eq!(saved_h.as_deref(), Some("Merged #1582."));
-        assert_eq!(saved_b.as_ref().unwrap().source, "stop_task");
-        assert_eq!(out["brief"]["source"], "stop_task");
-        assert_eq!(summary(&task, &[])["brief"]["source"], "settled");
+        assert_eq!(out["handoff"], "Merged #1582.");
 
-        // Refusal does not save handoff or brief; empty brief is omitted; bad args fail.
-        let (mut called_h, mut called_b) = (false, false);
+        // Refusal does not save handoff.
+        let mut called_h = false;
         assert_eq!(
             stop_task_with(
                 &task,
                 Some("nope"),
-                Some(&brief),
                 |_, _, _| Err("uncommitted changes".into()),
                 |_, _| called_h = true,
-                |_, _| called_b = true,
                 || {},
             )
             .unwrap_err(),
             "uncommitted changes"
         );
-        assert!(!called_h && !called_b);
+        assert!(!called_h);
         assert_eq!(
-            stop_task_with(
-                &task,
-                None,
-                None,
-                |_, _, _| Ok("ok".into()),
-                |_, _| {},
-                |_, _| {},
-                || {}
-            )
-            .unwrap(),
+            stop_task_with(&task, None, |_, _, _| Ok("ok".into()), |_, _| {}, || {}).unwrap(),
             json!({ "message": "ok" })
         );
-        assert!(parse_brief_arg(&json!({ "brief": "bad" })).is_err());
-        assert!(parse_brief_arg(&json!({ "brief": { "behavior_changed": [123] } })).is_err());
         assert!(!parse_allow_open_cards(&json!({})).unwrap());
         assert!(!parse_allow_open_cards(&json!({ "allow_open_cards": false })).unwrap());
         assert!(parse_allow_open_cards(&json!({ "allow_open_cards": true })).unwrap());
@@ -3644,6 +3499,7 @@ mod tests {
             schema["inputSchema"]["properties"]["allow_open_cards"]["type"],
             "boolean"
         );
+        assert!(schema["inputSchema"]["properties"].get("brief").is_none());
     }
 
     #[test]

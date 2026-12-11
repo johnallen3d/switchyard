@@ -226,7 +226,7 @@ and block in their first message, and pass them to `message_parent` and
 
 `[mcp]` in the config sets `enabled` (default: on macOS only) and `port`.
 
-### Workers AI triage & Executive Brief extraction
+### Workers AI triage & complexity routing
 
 When `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` are present in the
 server environment, Switchyard enhances its deterministic rules with Cloudflare
@@ -250,11 +250,6 @@ whenever credentials are absent or the API is unreachable):
   default (`opus`, `agy:gemini-4-neon-high`) for complex, ambiguous, or
   uncertain work. Explicit `model` overrides skip auto-routing, and missing
   credentials or API errors fail open to the configured default.
-- **Executive Brief extraction (`@cf/cloudflare/clairic`):** Extracts
-  structured `{summary, behavior_changed, status, failing_checks, root_cause,
-  open_questions}` from git diffs, check output, and final agent messages on
-  `settled` and `stop_task`, merging with deterministic checks and falling back
-  to deterministic extraction when unavailable.
 
 Secrets are never stored in `config.toml`; inject them from Doppler
 (`notes`/`prd`) into the `switchyard server` environment, e.g.:

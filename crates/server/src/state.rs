@@ -343,13 +343,6 @@ impl State {
         }
     }
 
-    /// Record a freshly computed `brief` on a task in memory so connected
-    /// pickers and MCP callers see it immediately without waiting for the
-    /// next registry poll.
-    pub fn set_brief(&mut self, task: &Value, brief: Value) -> bool {
-        self.set_task_field(task, "brief", brief)
-    }
-
     /// Record a freshly computed calibrated `triage` verdict on a task in
     /// memory so connected pickers and MCP callers see it immediately.
     pub fn set_triage(&mut self, task: &Value, triage: Value) -> bool {

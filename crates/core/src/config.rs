@@ -35,9 +35,9 @@ pub struct Config {
     /// `switchyard-server`.
     pub watchdog: Watchdog,
     /// `[workers_ai]`: optional non-secret tuning for Cloudflare Workers AI
-    /// System 1 triage (`@cf/cloudflare/clef-flash`) and Executive Brief
-    /// extraction (`@cf/cloudflare/clairic`). Credentials are always read from
-    /// environment variables (`CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`).
+    /// System 1 triage and task complexity routing (`@cf/cloudflare/clef-flash`).
+    /// Credentials are always read from environment variables
+    /// (`CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`).
     pub workers_ai: WorkersAiSettings,
     /// `[harnesses]`: each profile group's default `HARNESS[:MODEL]` for
     /// new work, or a list of them to take in turn (see
@@ -128,9 +128,7 @@ impl Default for Watchdog {
 }
 
 /// `[workers_ai]`: optional non-secret settings for Cloudflare Workers AI
-/// triage (`@cf/cloudflare/clef-flash`), task complexity routing
-/// (`@cf/cloudflare/clef-flash`), and Executive Brief extraction
-/// (`@cf/cloudflare/clairic`).
+/// triage and task complexity routing (`@cf/cloudflare/clef-flash`).
 ///
 /// Secrets (`CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`) are never stored
 /// here; they are read from environment variables (e.g. injected via Doppler

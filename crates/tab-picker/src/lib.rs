@@ -914,71 +914,19 @@ pub(crate) fn draw_scrollback(
     }
 }
 
-/// A width-independent anchor in Inbox's transcript lens (either inside the
-/// `Preview` entries or inside an appended settled Executive Brief card).
-enum TranscriptAnchor {
-    Preview(preview::Anchor),
-    BriefHead(usize),
-    BriefBody(scrollback::ContentAnchor),
-}
-
-impl TranscriptAnchor {
-    fn capture(
-        pv: &preview::Preview,
-        old_base_len: usize,
-        old_card: &[Line<'static>],
-        idx: usize,
-    ) -> Option<Self> {
-        if idx < old_base_len {
-            return pv.anchor_drawn(idx).map(Self::Preview);
-        }
-        let rel = idx - old_base_len;
-        if rel < 3 || old_card.len() <= 3 {
-            Some(Self::BriefHead(rel))
-        } else {
-            Some(Self::BriefBody(scrollback::ContentAnchor::capture(
-                &old_card[3..],
-                rel - 3,
-                0,
-            )))
-        }
-    }
-
-    fn resolve(
-        &self,
-        pv: &preview::Preview,
-        new_base_len: usize,
-        new_card: &[Line<'static>],
-    ) -> usize {
-        match self {
-            Self::Preview(a) => pv.resolve(a).unwrap_or(0),
-            Self::BriefHead(rel) => new_base_len + (*rel).min(new_card.len().saturating_sub(1)),
-            Self::BriefBody(a) => {
-                new_base_len
-                    + if new_card.len() > 3 {
-                        3 + a.resolve(&new_card[3..], 0)
-                    } else {
-                        new_card.len().saturating_sub(1)
-                    }
-            }
-        }
-    }
-}
-
 /// Anchors captured before re-wrapping the transcript at a new width.
 #[derive(Default)]
 struct TranscriptAnchors {
     remap_sb: bool,
     old_cursor: usize,
-    cursor: Option<TranscriptAnchor>,
-    selection: Option<TranscriptAnchor>,
-    skip: Option<TranscriptAnchor>,
+    cursor: Option<preview::Anchor>,
+    selection: Option<preview::Anchor>,
+    skip: Option<preview::Anchor>,
 }
 
 impl TranscriptAnchors {
     fn capture(
         pv: &mut preview::Preview,
-        settled_brief: Option<&switchyard_core::brief::ExecutiveBrief>,
         sb: Option<&scrollback::Scrollback>,
         scroll: (usize, u16),
         old_h: usize,
@@ -995,22 +943,13 @@ impl TranscriptAnchors {
             if sb.at_bottom() && sb.anchor.is_none() {
                 return out;
             }
-            let Ok(old_base) = pv.lines(sb.width, p) else {
+            if pv.lines(sb.width, p).is_err() {
                 return out;
-            };
-            let old_base_len = old_base.len();
+            }
             let cursor_idx = (!sb.at_bottom()).then_some(sb.cursor);
             let sel_idx = sb.anchor.map(|a| a.line);
-            let need_card = cursor_idx.is_some_and(|i| i >= old_base_len)
-                || sel_idx.is_some_and(|i| i >= old_base_len);
-            let old_card = settled_brief
-                .filter(|_| need_card)
-                .map(|b| changes::brief_card_lines(b, usize::from(sb.width), p))
-                .unwrap_or_default();
-            out.cursor =
-                cursor_idx.and_then(|i| TranscriptAnchor::capture(pv, old_base_len, &old_card, i));
-            out.selection =
-                sel_idx.and_then(|i| TranscriptAnchor::capture(pv, old_base_len, &old_card, i));
+            out.cursor = cursor_idx.and_then(|i| pv.anchor_drawn(i));
+            out.selection = sel_idx.and_then(|i| pv.anchor_drawn(i));
             return out;
         }
         let (back, old_w) = scroll;
@@ -1020,26 +959,19 @@ impl TranscriptAnchors {
         let Ok(old_base) = pv.lines(old_w, p) else {
             return out;
         };
-        let old_base_len = old_base.len();
-        let old_card = settled_brief
-            .map(|b| changes::brief_card_lines(b, usize::from(old_w), p))
-            .unwrap_or_default();
-        let old_total = old_base_len + old_card.len();
-        let old_skip = old_total.saturating_sub(old_h).saturating_sub(back);
-        out.skip = TranscriptAnchor::capture(pv, old_base_len, &old_card, old_skip);
+        let old_skip = old_base.len().saturating_sub(old_h).saturating_sub(back);
+        out.skip = pv.anchor_drawn(old_skip);
         out
     }
 
     fn apply(
         &self,
         pv: &preview::Preview,
-        new_base_len: usize,
-        new_card: &[Line<'static>],
+        total: usize,
         text: Rect,
         sb: Option<&mut scrollback::Scrollback>,
         scroll_back: &mut usize,
     ) {
-        let total = new_base_len + new_card.len();
         let h = text.height as usize;
         if let Some(sb) = sb {
             if self.remap_sb {
@@ -1049,13 +981,13 @@ impl TranscriptAnchors {
                     } else {
                         self.selection.as_ref()
                     };
-                    anchor.map_or(old, |a| a.resolve(pv, new_base_len, new_card))
+                    anchor.map_or(old, |a| pv.resolve(a).unwrap_or(0))
                 });
             }
             return;
         }
         if let Some(a) = &self.skip {
-            let new_skip = a.resolve(pv, new_base_len, new_card);
+            let new_skip = pv.resolve(a).unwrap_or(0);
             let new_top = total.saturating_sub(h);
             *scroll_back = new_top.saturating_sub(new_skip);
         }
@@ -1164,7 +1096,7 @@ fn help_float_sections() -> Vec<help::Section> {
             &[
                 ("⌃V", "scroll back"),
                 ("⇧↑ ⇧PgUp", "scroll back from here"),
-                ("⌃L", "the task's brief, diff, commits, then back"),
+                ("⌃L", "the task's diff, commits, then back"),
                 ("⌃U ⌃D", "scroll back, half a page"),
                 ("⌃Y", "host, session ID and log path to the clipboard"),
                 ("⇥", "message the agent"),
@@ -4101,35 +4033,7 @@ impl App {
     }
 
     fn can_scrollback(&self) -> bool {
-        self.view == View::Inbox || self.tabless_brief_pane().is_some()
-    }
-
-    /// Synthetic scrollback pane key for a tabless or archived `Item::Task`
-    /// that has a saved `ExecutiveBrief`, so preview/scrollback work on it too.
-    fn tabless_brief_pane(
-        &self,
-    ) -> Option<(preview::Pane, &switchyard_core::brief::ExecutiveBrief)> {
-        if !matches!(self.view, View::Inbox | View::Archive) || self.preview_want().is_some() {
-            return None;
-        }
-        let Some(Item::Task(k)) = self.selected_item() else {
-            return None;
-        };
-        let task = &self.tasks[k];
-        let brief = task.brief.as_ref().filter(|b| !b.is_empty())?;
-        let pane = preview::Pane {
-            target: "brief".into(),
-            session: task.host.clone(),
-            window: task.window_id.clone(),
-        };
-        Some((pane, brief))
-    }
-
-    /// Saved non-empty executive brief on the currently selected task, if any.
-    fn saved_brief(&self) -> Option<&switchyard_core::brief::ExecutiveBrief> {
-        self.selected_task()
-            .and_then(|t| t.brief.as_ref())
-            .filter(|b| !b.is_empty())
+        self.view == View::Inbox
     }
 
     /// Saved calibrated Clef-flash triage verdict on the currently selected task, if any.
@@ -4137,13 +4041,7 @@ impl App {
         self.selected_task().and_then(|t| t.triage.as_ref())
     }
 
-    /// Whether the highlighted Inbox item is settled (`idle` or `done`).
-    fn selected_is_settled(&self) -> bool {
-        self.selected_item()
-            .is_some_and(|i| matches!(self.flat(i).state, "idle" | "done"))
-    }
-
-    /// The highlighted agent's transcript (or the brief/changes the lens shows),
+    /// The highlighted agent's transcript (or the changes the lens shows),
     /// or in Work the highlighted item's side, as text, wrapped as last
     /// drawn, with its sections.
     fn transcript_text(&mut self) -> Option<(Vec<String>, scrollback::Nav)> {
@@ -4156,35 +4054,16 @@ impl App {
         if width == 0 {
             return None;
         }
-        let Some(pane) = self.preview_want() else {
-            let (_, brief) = self.tabless_brief_pane()?;
-            let lines = changes::brief_lines(brief, usize::from(width), &p);
-            let text = lines.iter().map(scrollback::line_text).collect();
-            return Some((text, scrollback::Nav::default()));
-        };
-        if self.lens == changes::Lens::Brief {
-            let brief = self.saved_brief()?;
-            let lines = changes::brief_lines(brief, usize::from(width), &p);
-            let text = lines.iter().map(scrollback::line_text).collect();
-            return Some((text, scrollback::Nav::default()));
-        }
+        let pane = self.preview_want()?;
         if self.lens != changes::Lens::Transcript {
             let ch = self.changes.as_mut().filter(|c| c.pane == pane)?;
             let lines = ch.lines(self.lens, width, self.now, &p).ok()?;
             let text = lines.iter().map(scrollback::line_text).collect();
             return Some((text, ch.nav()));
         }
-        let settled_brief = self
-            .selected_is_settled()
-            .then(|| self.saved_brief().cloned())
-            .flatten();
         let pv = self.preview.as_mut().filter(|pv| pv.pane == pane)?;
         let lines = pv.lines(width, &p).ok()?;
-        let mut text: Vec<String> = lines.iter().map(scrollback::line_text).collect();
-        if let Some(ref brief) = settled_brief {
-            let card = changes::brief_card_lines(brief, usize::from(width), &p);
-            text.extend(card.iter().map(scrollback::line_text));
-        }
+        let text: Vec<String> = lines.iter().map(scrollback::line_text).collect();
         Some((text, pv.nav()))
     }
 
@@ -4220,10 +4099,8 @@ impl App {
         if self.view == View::Work {
             return self.enter_work_scrollback(k);
         }
-        let from_top = self.lens != changes::Lens::Transcript || self.preview_want().is_none();
-        let pane = self
-            .preview_want()
-            .or_else(|| self.tabless_brief_pane().map(|(p, _)| p));
+        let from_top = self.lens != changes::Lens::Transcript;
+        let pane = self.preview_want();
         let (Some(pane), Some((lines, nav))) = (pane, self.transcript_text()) else {
             self.note = Some(Toast::error("nothing here to scroll through"));
             return;
@@ -4358,7 +4235,7 @@ impl App {
     fn leave_scrollback(&mut self) {
         match self.scrollback.take() {
             Some(sb) if sb.pane.target == "work" => self.work.detail.set_top(sb.top),
-            Some(sb) if sb.pane.target == "brief" || self.lens != changes::Lens::Transcript => {
+            Some(sb) if self.lens != changes::Lens::Transcript => {
                 self.changes_top.0 = sb.top;
                 self.changes_top.2 = sb.width;
             }
@@ -4509,7 +4386,26 @@ impl App {
             self.list_area = pane;
         }
         self.draw_detail(f, head);
-        draw::rule(f, &p, rule);
+        if let Some((badge, color)) = self
+            .preview_want()
+            .is_some()
+            .then(|| self.triage_badge())
+            .flatten()
+            && str_width(&badge) + 5 <= rule.width as usize
+        {
+            let fill = (rule.width as usize) - str_width(&badge) - 4;
+            f.render_widget(
+                Line::from(vec![
+                    Span::styled("─".repeat(fill), Style::new().fg(p.overlay)),
+                    Span::raw(" "),
+                    Span::styled(badge, Style::new().fg(color)),
+                    Span::styled(" ──", Style::new().fg(p.overlay)),
+                ]),
+                rule,
+            );
+        } else {
+            draw::rule(f, &p, rule);
+        }
         self.draw_transcript(f, pane);
         if self.question.is_some() {
             if card_h >= prompt_box::CHROME_ROWS + 2 {
@@ -4792,11 +4688,7 @@ impl App {
     /// preview alone. The preview stays while John moves, whatever the
     /// row, so the list doesn't change height under him.
     fn preview_split(&self, body: Rect) -> Option<(Rect, Rect)> {
-        if self.quick {
-            return None;
-        }
-        let show_archive_brief = self.view == View::Archive && self.tabless_brief_pane().is_some();
-        if self.view != View::Inbox && !show_archive_brief {
+        if self.quick || self.view != View::Inbox {
             return None;
         }
         if self.preview_expanded() {
@@ -4806,11 +4698,7 @@ impl App {
         if body.height < if replying { 12 } else { 15 } {
             return None;
         }
-        let pane = if show_archive_brief {
-            body.height / 2
-        } else {
-            body.height * 4 / 5
-        };
+        let pane = body.height * 4 / 5;
         let [list, _, preview] = Layout::vertical([
             Constraint::Min(0),
             Constraint::Length(1),
@@ -4818,6 +4706,21 @@ impl App {
         ])
         .areas(body);
         Some((list, preview))
+    }
+
+    /// Confident Clef-flash triage verdict badge and accent colour for the
+    /// highlighted task, if available.
+    fn triage_badge(&self) -> Option<(String, Color)> {
+        let p = &self.p;
+        let t = self.saved_triage()?;
+        let label = changes::triage_summary(t)?;
+        let color = match t.label {
+            switchyard_core::workers_ai::TriageLabel::ReadyToWrap => p.foam,
+            switchyard_core::workers_ai::TriageLabel::StuckInLoop => p.love,
+            switchyard_core::workers_ai::TriageLabel::NeedsHumanDecision
+            | switchyard_core::workers_ai::TriageLabel::BlockedOnPrompt => p.gold,
+        };
+        Some((label, color))
     }
 
     /// The highlighted agent's transcript (see preview.rs) under a rule
@@ -4828,11 +4731,13 @@ impl App {
         let [head, body] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
         let want = self.preview_want();
-        let has_preview = want.is_some() || self.tabless_brief_pane().is_some();
-        let flat = has_preview
+        let flat = want
+            .is_some()
             .then(|| self.selected_item())
             .flatten()
             .map(|i| self.flat(i));
+        let triage = want.is_some().then(|| self.triage_badge()).flatten();
+        let triage_reserve = triage.as_ref().map_or(0, |(label, _)| str_width(label) + 5);
         let mut spans = vec![Span::styled("── ", Style::new().fg(p.overlay))];
         match &flat {
             Some(t) => {
@@ -4850,7 +4755,8 @@ impl App {
                 let used: usize = spans.iter().map(|s| str_width(&s.content)).sum();
                 if let Some(l) = titled(t.links).next() {
                     let short = l.name(home_repo(t.links));
-                    let room = (head.width as usize).saturating_sub(used + str_width(&short) + 6);
+                    let room = (head.width as usize)
+                        .saturating_sub(used + str_width(&short) + 6 + triage_reserve);
                     if room >= 12 {
                         spans.push(Span::styled(
                             format!("· {short} "),
@@ -4866,10 +4772,21 @@ impl App {
             None => spans.push(Span::styled("Preview ", Style::new().fg(p.muted))),
         }
         let used: usize = spans.iter().map(|s| str_width(&s.content)).sum();
-        spans.push(Span::styled(
-            "─".repeat((head.width as usize).saturating_sub(used)),
-            Style::new().fg(p.overlay),
-        ));
+        let total_w = head.width as usize;
+        if let Some((badge, color)) = triage
+            && used + str_width(&badge) + 5 <= total_w
+        {
+            let fill = total_w - used - str_width(&badge) - 4;
+            spans.push(Span::styled("─".repeat(fill), Style::new().fg(p.overlay)));
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled(badge, Style::new().fg(color)));
+            spans.push(Span::styled(" ──", Style::new().fg(p.overlay)));
+        } else {
+            spans.push(Span::styled(
+                "─".repeat(total_w.saturating_sub(used)),
+                Style::new().fg(p.overlay),
+            ));
+        }
         f.render_widget(Line::from(spans), head);
         self.draw_transcript(f, body);
     }
@@ -4887,27 +4804,22 @@ impl App {
         }
     }
 
-    /// The highlighted agent's transcript (or brief/changes), scrolled to its
+    /// The highlighted agent's transcript (or changes), scrolled to its
     /// end until John scrolls back.
     fn draw_transcript(&mut self, f: &mut Frame, screen: Rect) {
         let p = self.p;
         let p = &p;
         let muted = |text: &str| vec![Line::styled(text.to_string(), Style::new().fg(p.muted))];
         let want = self.preview_want();
-        let tabless = self.tabless_brief_pane().map(|(pane, b)| (pane, b.clone()));
-        let active_pane = want.as_ref().or_else(|| tabless.as_ref().map(|(p, _)| p));
         // Scrollback is for one agent's preview.
         if self
             .scrollback
             .as_ref()
-            .is_some_and(|sb| Some(&sb.pane) != active_pane)
+            .is_some_and(|sb| Some(&sb.pane) != want.as_ref())
         {
             self.leave_scrollback();
         }
         let Some(pane) = want else {
-            if let Some((pane, brief)) = tabless {
-                return self.draw_brief_pane(f, screen, &pane, Some(&brief), false);
-            }
             let why = match self.selected_item() {
                 Some(Item::Task(k)) if self.tasks[k].is_suspended() => {
                     "Suspended — press ⌘⏎ to resume (worktree preserved)"
@@ -4921,10 +4833,6 @@ impl App {
         if self.scroll.1.as_ref() != Some(&pane) {
             self.scroll = (0, Some(pane.clone()), 0);
         }
-        if self.lens == changes::Lens::Brief {
-            let brief = self.saved_brief().cloned();
-            return self.draw_brief_pane(f, screen, &pane, brief.as_ref(), true);
-        }
         if self.lens != changes::Lens::Transcript {
             return self.draw_changes(f, screen, &pane);
         }
@@ -4935,16 +4843,11 @@ impl App {
         };
         let old_h = self.transcript.height as usize;
         self.transcript = text;
-        let settled_brief = self
-            .selected_is_settled()
-            .then(|| self.saved_brief().cloned())
-            .flatten();
         let Some(pv) = self.preview.as_mut().filter(|pv| pv.pane == pane) else {
             return draw::centered(f, screen, muted("Loading the transcript…"));
         };
         let anchors = TranscriptAnchors::capture(
             pv,
-            settled_brief.as_ref(),
             self.scrollback.as_ref(),
             (self.scroll.0, self.scroll.2),
             old_h,
@@ -4954,27 +4857,11 @@ impl App {
         if let Err(e) = pv.lines(text.width, p) {
             return draw::centered(f, screen, muted(e));
         }
-        let base_lines = pv.drawn_lines();
-        let new_base_len = base_lines.len();
-        let new_card = settled_brief
-            .as_ref()
-            .map(|b| changes::brief_card_lines(b, usize::from(text.width), p))
-            .unwrap_or_default();
-        let combined;
-        let lines: &[Line<'static>] = if new_card.is_empty() {
-            base_lines
-        } else {
-            let mut all = Vec::with_capacity(new_base_len + new_card.len());
-            all.extend_from_slice(base_lines);
-            all.extend_from_slice(&new_card);
-            combined = all;
-            &combined
-        };
+        let lines = pv.drawn_lines();
         let h = text.height as usize;
         anchors.apply(
             pv,
-            new_base_len,
-            &new_card,
+            lines.len(),
             text,
             self.scrollback.as_mut(),
             &mut self.scroll.0,
@@ -4992,144 +4879,6 @@ impl App {
         );
         if lines.len() > h {
             draw::scrollbar(f, p, screen, skip, lines.len());
-        }
-    }
-
-    /// Render a saved executive brief under either the `Lens::Brief` strip
-    /// (`show_lenses = true`) or the `Executive Brief` header (tabless/archived
-    /// tasks), scrolled from its top until John scrolls.
-    fn draw_brief_pane(
-        &mut self,
-        f: &mut Frame,
-        area: Rect,
-        pane: &preview::Pane,
-        brief: Option<&switchyard_core::brief::ExecutiveBrief>,
-        show_lenses: bool,
-    ) {
-        let p = self.p;
-        let p = &p;
-        let gap = u16::from(area.height > 2);
-        let [head, _, screen] = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Length(gap),
-            Constraint::Min(0),
-        ])
-        .areas(area);
-        let text = Rect {
-            width: screen.width.saturating_sub(2),
-            ..screen
-        };
-        self.transcript = text;
-        let key = (pane.clone(), changes::Lens::Brief);
-        if self.changes_top.1.as_ref() != Some(&key) {
-            self.changes_top = (0, Some(key), text.width);
-        }
-        let mut spans = Vec::new();
-        if show_lenses {
-            for l in changes::Lens::ALL {
-                let style = if l == changes::Lens::Brief {
-                    Style::new().fg(p.iris).add_modifier(Modifier::BOLD)
-                } else {
-                    Style::new().fg(p.muted)
-                };
-                spans.push(Span::styled(l.name(), style));
-                spans.push(Span::raw("  "));
-            }
-        } else {
-            spans.push(Span::styled(
-                "Executive Brief",
-                Style::new().fg(p.iris).add_modifier(Modifier::BOLD),
-            ));
-            spans.push(Span::raw("  "));
-        }
-        let mut meta_parts: Vec<String> = Vec::new();
-        if let Some(t) = self.saved_triage().and_then(changes::triage_summary) {
-            meta_parts.push(t);
-        }
-        if let Some(b) = brief {
-            let sum = changes::brief_summary(b, self.now);
-            if !sum.is_empty() {
-                meta_parts.push(sum);
-            }
-        }
-        if !meta_parts.is_empty() {
-            let sum = meta_parts.join(" · ");
-            let used: usize = spans.iter().map(|s| str_width(&s.content)).sum();
-            let room = (head.width as usize).saturating_sub(used);
-            spans.push(Span::styled(
-                preview::clip_width(&sum, room),
-                Style::new().fg(p.subtle),
-            ));
-        }
-        f.render_widget(Line::from(spans), head);
-        let Some(brief) = brief else {
-            let msg = vec![Line::styled("No brief yet", Style::new().fg(p.muted))];
-            return draw::centered(f, screen, msg);
-        };
-        let lines = changes::brief_lines(brief, usize::from(text.width), p);
-        self.remap_brief_scroll(brief, text, &lines);
-        self.render_top_lines(f, screen, text, &lines);
-    }
-
-    fn remap_brief_scroll(
-        &mut self,
-        brief: &switchyard_core::brief::ExecutiveBrief,
-        text: Rect,
-        new_lines: &[Line<'static>],
-    ) {
-        let p = self.p;
-        if let Some(sb) = &mut self.scrollback {
-            if sb.width != 0 && sb.width != text.width {
-                let old_lines = (!sb.at_bottom() || sb.anchor.is_some())
-                    .then(|| changes::brief_lines(brief, usize::from(sb.width), &p));
-                let cursor_a = old_lines
-                    .as_deref()
-                    .filter(|_| !sb.at_bottom())
-                    .map(|old| scrollback::ContentAnchor::capture(old, sb.cursor, 0));
-                let sel_a = old_lines
-                    .as_deref()
-                    .zip(sb.anchor)
-                    .map(|(old, a)| scrollback::ContentAnchor::capture(old, a.line, 0));
-                let old_cursor = sb.cursor;
-                sb.remap(text.width, new_lines.len(), text.height as usize, |old| {
-                    if old == old_cursor {
-                        cursor_a.map_or(old, |a| a.resolve(new_lines, 0))
-                    } else {
-                        sel_a.map_or(old, |a| a.resolve(new_lines, 0))
-                    }
-                });
-            }
-            return;
-        }
-        let old_w = self.changes_top.2;
-        if self.changes_top.0 > 0 && old_w != 0 && old_w != text.width {
-            let old_lines = changes::brief_lines(brief, usize::from(old_w), &p);
-            let anchor = scrollback::ContentAnchor::capture(&old_lines, self.changes_top.0, 0);
-            self.changes_top.0 = anchor.resolve(new_lines, 0);
-        }
-        self.changes_top.2 = text.width;
-    }
-
-    fn render_top_lines(
-        &mut self,
-        f: &mut Frame,
-        screen: Rect,
-        text: Rect,
-        lines: &[Line<'static>],
-    ) {
-        let p = self.p;
-        if let Some(sb) = &mut self.scrollback {
-            return draw_scrollback(f, &p, screen, text, lines, sb);
-        }
-        let h = text.height as usize;
-        let top = self.changes_top.0.min(lines.len().saturating_sub(h));
-        self.changes_top.0 = top;
-        f.render_widget(
-            Paragraph::new(lines[top..lines.len().min(top + h)].to_vec()),
-            text,
-        );
-        if lines.len() > h {
-            draw::scrollbar(f, &p, screen, top, lines.len());
         }
     }
 
@@ -6688,7 +6437,6 @@ impl App {
                 "⌃L",
                 match self.lens.next() {
                     changes::Lens::Transcript => "show the transcript",
-                    changes::Lens::Brief => "show the brief",
                     changes::Lens::Diff => "show the diff",
                     changes::Lens::Commits => "show the commits",
                 },
@@ -8665,9 +8413,7 @@ mod tests {
         app.key(ctrl('h'));
         assert!(app.view == View::Inbox && app.query == "hl");
         app.key(ctrl('l'));
-        assert!(app.view == View::Inbox && app.lens == changes::Lens::Brief);
-        app.key(ctrl('l'));
-        assert_eq!(app.lens, changes::Lens::Diff);
+        assert!(app.view == View::Inbox && app.lens == changes::Lens::Diff);
         app.key(ctrl('l'));
         assert_eq!(app.lens, changes::Lens::Commits);
         app.key(ctrl('l'));
@@ -11813,106 +11559,7 @@ mod tests {
     }
 
     #[test]
-    fn executive_brief_renders_in_transcript_brief_lens_and_archive() {
-        use ratatui::{Terminal, backend::TestBackend};
-
-        let mut app = App::new((String::new(), String::new()), View::Inbox);
-        app.follow = false;
-        app.now = 1_700_000_120;
-        app.paste(&format!(
-            "{}rows\nS\t-\tomarchy\ts1\tswitchyard\nT\tw1\tdone\tbrief-demo\t~/repo\n",
-            protocol::DATA
-        ));
-        app.paste(&format!(
-            r#"{}tasks
-[{{"host":"omarchy","session_id":"s1","window_id":"w1",
-   "project":"switchyard","name":"brief-demo","branch":"feature/brief",
-   "worktree":"/r","repo":"/r","status":"done","ended_at":null,
-   "brief":{{"files_touched":["crates/core/src/brief.rs (+90 -0)"],
-             "behavior_changed":["Extract executive brief on settled"],
-             "checks_run":["cargo test --workspace (pass)"],
-             "shortcuts_risks":["1 uncommitted file in worktree"],
-             "generated_at":1700000060,"source":"settled"}}}},
- {{"host":"omarchy","session_id":"s2","window_id":"w-ended",
-   "project":"switchyard","name":"ended-brief","branch":"feature/old",
-   "worktree":"/r2","repo":"/r","ended_at":1700000000,"ended_reason":"archived",
-   "brief":{{"files_touched":["src/lib.rs (+4 -1)"],
-             "behavior_changed":["Archived summary from stop_task"],
-             "generated_at":1700000000,"source":"stop_task"}}}}]"#,
-            protocol::DATA
-        ));
-        app.paste(&format!(
-            r#"{}preview
--/s1/w1
-{{"harness":"claude","entries":[{{"kind":"assistant","text":"All tests pass, ready to wrap."}}]}}"#,
-            protocol::DATA
-        ));
-
-        let render = |app: &mut App| {
-            let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
-            terminal.draw(|f| app.draw(f)).unwrap();
-            let buf = terminal.backend().buffer();
-            (0..30)
-                .map(|y| (0..100).map(|x| buf[(x, y)].symbol()).collect::<String>())
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-
-        // 1. Transcript lens shows the Executive Brief card for a settled task.
-        app.selected = app.rows.iter().position(|&i| i == Item::Tab(0));
-        let screen = render(&mut app);
-        assert!(
-            screen.contains("Executive Brief")
-                && screen.contains("Extract executive brief on settled"),
-            "{screen}"
-        );
-        assert!(screen.contains("✓ cargo test --workspace"), "{screen}");
-
-        // 2. ctrl-l switches to Lens::Brief with full brief + scrollback text (legacy files_touched ignored).
-        app.key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
-        assert_eq!(app.lens, changes::Lens::Brief);
-        let brief_screen = render(&mut app);
-        assert!(
-            brief_screen.contains("Checks run")
-                && brief_screen.contains("✓ cargo test --workspace")
-                && !brief_screen.contains("Files touched"),
-            "{brief_screen}"
-        );
-        assert!(
-            app.transcript_text()
-                .unwrap()
-                .0
-                .iter()
-                .any(|l| l.contains("1 uncommitted file"))
-        );
-
-        // 3. Genuinely ended task in View::Archive renders its saved stop_task brief in preview.
-        app.set_view(View::Archive);
-        app.selected = app.rows.iter().position(|&i| i == Item::Task(1));
-        assert!(
-            app.selected.is_some(),
-            "ended task should appear in Archive"
-        );
-        let archive_screen = render(&mut app);
-        assert!(
-            archive_screen.contains("Executive Brief"),
-            "{archive_screen}"
-        );
-        assert!(
-            archive_screen.contains("Archived summary from stop_task"),
-            "{archive_screen}"
-        );
-        assert!(archive_screen.contains("stop_task"), "{archive_screen}");
-        // Header summary should appear once (not repeated as the first body line).
-        assert_eq!(
-            archive_screen.matches("stop_task · 2m").count(),
-            1,
-            "{archive_screen}"
-        );
-    }
-
-    #[test]
-    fn expanded_inbox_does_not_hide_archive_list_or_hijack_archive_keys() {
+    fn preview_header_shows_confident_triage_badge_and_archive_stays_full_list() {
         use ratatui::{Terminal, backend::TestBackend};
 
         let mut app = App::new((String::new(), String::new()), View::Inbox);
@@ -11924,14 +11571,24 @@ mod tests {
         ));
         app.paste(&format!(
             r#"{}tasks
-[{{"host":"omarchy","session_id":"s2","window_id":"w-newest",
+[{{"host":"omarchy","session_id":"s1","window_id":"w1",
+   "project":"switchyard","name":"active-tab","branch":"feature/active",
+   "worktree":"/r","repo":"/r","status":"done","ended_at":null,
+   "triage":{{"label":"ready_to_wrap","top_prob":0.94,"confidence":0.8,
+              "probabilities":{{"ready_to_wrap":0.94}},"threshold":0.75,
+              "confident":true,"model":"@cf/cloudflare/clef-flash","generated_at":1700000550}}}},
+ {{"host":"omarchy","session_id":"s2","window_id":"w-newest",
    "project":"notes","name":"newest-ended","branch":"feature/newest",
-   "worktree":"/r1","repo":"/r","ended_at":1700000540,"ended_reason":"archived",
-   "brief":{{"behavior_changed":["Wired classify-ingress into add-list-item"],
-             "generated_at":1700000540,"source":"stop_task"}}}},
+   "worktree":"/r1","repo":"/r","ended_at":1700000540,"ended_reason":"archived"}},
  {{"host":"omarchy","session_id":"s3","window_id":"w-older",
    "project":"switchyard","name":"older-ended","branch":"feature/older",
    "worktree":"/r2","repo":"/r","ended_at":1700000100,"ended_reason":"archived"}}]"#,
+            protocol::DATA
+        ));
+        app.paste(&format!(
+            r#"{}preview
+-/s1/w1
+{{"harness":"claude","entries":[{{"kind":"assistant","text":"All checks pass."}}]}}"#,
             protocol::DATA
         ));
 
@@ -11945,47 +11602,32 @@ mod tests {
                 .join("\n")
         };
 
-        // Collapse the Inbox sidebar / expand preview with ctrl-s, then switch to Archive.
+        // 1. Inbox preview header surfaces confident Clef-flash triage badge on the rule.
+        app.selected = app.rows.iter().position(|&i| i == Item::Tab(0));
+        let inbox_screen = render(&mut app);
+        assert!(inbox_screen.contains("ready-to-wrap 94%"), "{inbox_screen}");
+
+        // 2. Collapsing Inbox sidebar with ctrl-s does not hide Archive list or hijack keys.
         app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
         assert!(app.expanded);
         app.set_view(View::Archive);
 
         let screen = render(&mut app);
-        // Both the Archive list (column header + rows) AND the brief preview render.
         assert!(
             screen.contains("project")
                 && screen.contains("newest-ended")
                 && screen.contains("older-ended"),
             "Archive list should remain visible when Inbox is expanded:\n{screen}"
         );
-        assert!(
-            screen.contains("Executive Brief")
-                && screen.contains("Wired classify-ingress into add-list-item"),
-            "Archive brief should still render:\n{screen}"
-        );
-        // Header metadata is not duplicated in the body.
-        assert_eq!(screen.matches("stop_task · 1m").count(), 1, "{screen}");
 
         // Arrow keys still navigate the Archive list (not hijacked by Inbox's expanded flag).
-        assert_eq!(app.selected_item(), Some(Item::Task(0)));
-        app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         assert_eq!(app.selected_item(), Some(Item::Task(1)));
+        app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.selected_item(), Some(Item::Task(2)));
         assert!(app.scrollback.is_none());
 
-        // Moving back up selects the brief-bearing task; Shift+Down scrolls its top-anchored brief.
-        app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
-        assert_eq!(app.selected_item(), Some(Item::Task(0)));
-        assert!(app.scrollback.is_none());
-        let _ = render(&mut app);
-        app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
-        assert!(
-            app.scrollback.is_some(),
-            "Shift+Down should enter scrollback on Archive's top-anchored brief"
-        );
-
-        // Switching back to Inbox exits scrollback and preserves Inbox's expanded state.
+        // Switching back to Inbox preserves Inbox's expanded state.
         app.set_view(View::Inbox);
-        assert!(app.scrollback.is_none());
         assert!(app.expanded);
     }
 
@@ -12259,17 +11901,10 @@ mod tests {
         );
     }
 
-    fn inbox_with_brief_and_diff() -> App {
+    fn inbox_with_diff() -> App {
         let mut app = App::new((String::new(), String::new()), View::Inbox);
         app.follow = false;
         app.paste("rex-data:rows\nS\t-\tlocal\ts\tdemo\nT\tagent\tdone\tclaude\t~/r\n");
-        let bullets: Vec<String> = (0..20)
-            .map(|i| {
-                format!(
-                    "BRIEF_{i:02} describes a detailed change that wraps across multiple rows when the sidebar is shown."
-                )
-            })
-            .collect();
         let tasks = serde_json::json!([{
             "name": "claude",
             "host": "local",
@@ -12277,12 +11912,7 @@ mod tests {
             "window_id": "agent",
             "project": "demo",
             "status": "done",
-            "ended_at": null,
-            "brief": {
-                "behavior_changed": bullets,
-                "source": "settled",
-                "generated_at": 100
-            }
+            "ended_at": null
         }])
         .to_string();
         app.paste(&format!("rex-data:tasks\n{tasks}"));
@@ -12325,8 +11955,8 @@ mod tests {
     }
 
     #[test]
-    fn toggling_sidebar_preserves_scrollback_in_diff_brief_and_reply_scroll() {
-        let mut app = inbox_with_brief_and_diff();
+    fn toggling_sidebar_preserves_scrollback_in_diff_and_reply_scroll() {
+        let mut app = inbox_with_diff();
         let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
         let mut render = |app: &mut App| {
             terminal.draw(|f| app.draw(f)).unwrap();
@@ -12359,31 +11989,7 @@ mod tests {
         app.key(ctrl('s'));
         render(&mut app);
 
-        // 2. Brief lens scrollback preserves content across ctrl-s.
-        app.key(ctrl('l'));
-        assert_eq!(app.lens, changes::Lens::Brief);
-        render(&mut app);
-        app.key(ctrl('v'));
-        for c in "?BRIEF_12\n".chars() {
-            app.key(if c == '\n' {
-                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
-            } else {
-                plain(c)
-            });
-        }
-        render(&mut app);
-        app.key(ctrl('s'));
-        let brief_after = render(&mut app);
-        assert!(
-            brief_after.contains("BRIEF_12") && !app.scrollback.as_ref().unwrap().at_bottom(),
-            "{brief_after}"
-        );
-        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        app.key(ctrl('s'));
-        render(&mut app);
-
-        // 3. Diff lens scrollback preserves content across ctrl-s.
+        // 2. Diff lens scrollback preserves content across ctrl-s.
         app.key(ctrl('l'));
         assert_eq!(app.lens, changes::Lens::Diff);
         render(&mut app);

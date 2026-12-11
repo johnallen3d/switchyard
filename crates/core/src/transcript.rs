@@ -1248,6 +1248,35 @@ fn join_checks<'a>(commands: impl IntoIterator<Item = &'a str>) -> String {
     clip(&joined, 120)
 }
 
+/// Slice of transcript entries in the active turn phase: after the last `user`
+/// entry, and after any answered `ask` entry (an `ask` followed by a later
+/// non-`ask` entry such as a tool call or assistant response).
+#[must_use]
+pub(crate) fn current_turn_entries(transcript: &Value) -> &[Value] {
+    let entries = transcript["entries"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let mut turn_start = 0;
+    for (i, e) in entries.iter().enumerate() {
+        if e["kind"] == "user" {
+            turn_start = i + 1;
+        }
+    }
+    let turn = &entries[turn_start..];
+    // Answering an interactive `ask_question` / `AskUserQuestion` tool call
+    // records a tool result rather than a `user` entry, so `turn` still spans
+    // both sides of the answer. Advance past any `ask` that has a subsequent
+    // non-`ask` entry (meaning the agent received the answer and continued).
+    if let Some(last_non_ask) = turn.iter().rposition(|e| e["kind"] != "ask")
+        && let Some(answered_ask) = turn[..last_non_ask]
+            .iter()
+            .rposition(|e| e["kind"] == "ask")
+    {
+        return &turn[answered_ask + 1..];
+    }
+    turn
+}
+
 /// Unwrap shell wrappers, expand passing compound commands, supersede earlier
 /// runs covered by a later equal-or-broader pass (pruning covered sub-checks
 /// from surviving failed compound commands), and deduplicate checks.

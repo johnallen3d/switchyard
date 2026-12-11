@@ -11,7 +11,7 @@
 //! set itself a timer or left a background job running will resume by itself,
 //! so it gets no notice until it settles for good. A child seen open that
 //! then ends (is archived, e.g. after `/wrap`) gets one `archived` notice,
-//! quoting its handoff (or recorded brief) when it left one.
+//! quoting its handoff when it left one.
 //! `notify_parent: false` on the task turns notices off.
 //!
 //! A child can also write to its parent itself, mid-work, with the MCP
@@ -36,8 +36,6 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use switchyard_core::actions;
-use switchyard_core::brief::{self, ExecutiveBrief};
-use switchyard_core::changes;
 use switchyard_core::checkpoint::Checkpoint;
 use switchyard_core::rex;
 use switchyard_core::tasks::{self, TabStatus};
@@ -261,10 +259,10 @@ fn has_notifiable_parent(task: &Value) -> bool {
 
 /// The open tasks whose agent has just stopped working, recording each open
 /// task's status in `seen`. Transitions `working -> idle | done` are tracked
-/// for every open task so settled executive briefs are persisted even for
-/// standalone (`cmd+n`) tasks; `working -> blocked` is parent-only. Entries
-/// for tabs no open task has are dropped; a task seen open that has ended
-/// since yields one `archived` job when it has a parent to tell.
+/// for every open task so settle timestamps and Clef-flash triage are persisted
+/// even for standalone (`cmd+n`) tasks; `working -> blocked` is parent-only.
+/// Entries for tabs no open task has are dropped; a task seen open that has
+/// ended since yields one `archived` job when it has a parent to tell.
 pub fn due(
     seen: &mut HashMap<String, String>,
     tasks: &[Value],
@@ -313,9 +311,9 @@ pub fn due(
     jobs
 }
 
-/// Handle each settled/blocked task on a thread of its own: persist a
-/// structured executive brief on `idle`/`done`, update in-memory server state,
-/// and notify the task's parent when one is configured.
+/// Handle each settled/blocked task on a thread of its own: persist settle
+/// timestamps and Clef-flash triage on `idle`/`done`, update in-memory server
+/// state, and notify the task's parent when one is configured.
 pub fn start(shared: &Arc<Shared>, jobs: Vec<Job>) {
     for job in jobs {
         let shared = Arc::clone(shared);
@@ -330,28 +328,16 @@ pub fn start(shared: &Arc<Shared>, jobs: Vec<Job>) {
                 if notify_parent {
                     crate::log(&format!("notice: {who} will resume by itself; not told"));
                 } else {
-                    crate::log(&format!("brief: {who} will resume by itself; skipped"));
+                    crate::log(&format!("settled: {who} will resume by itself; skipped"));
                 }
                 return;
             };
-            let mut recorded_brief = false;
             if matches!(job.state.as_str(), "idle" | "done") {
                 let stamp = rex::now();
                 if let Err(e) = tasks::record_settled(&job.task, stamp) {
                     crate::log(&format!("settled: {who}: {e}"));
                 }
                 shared.update(|s| s.set_settled_at(&job.task, stamp));
-            }
-            if let Some(ref b) = settled.brief
-                && !b.is_empty()
-            {
-                recorded_brief = true;
-                if let Err(e) = tasks::set_brief(&job.task, b) {
-                    crate::log(&format!("brief: {who}: {e}"));
-                }
-                if let Ok(val) = serde_json::to_value(b) {
-                    shared.update(|s| s.set_brief(&job.task, val));
-                }
             }
             if let Some(ref t) = settled.triage {
                 if let Err(e) = tasks::set_triage(&job.task, t) {
@@ -369,8 +355,6 @@ pub fn start(shared: &Arc<Shared>, jobs: Vec<Job>) {
                     )),
                     Err(e) => crate::log(&format!("notice: {who}: {e}")),
                 }
-            } else if recorded_brief {
-                crate::log(&format!("brief: recorded for {who} (no parent to notify)"));
             }
         });
     }
@@ -397,30 +381,20 @@ fn deliver_archived(mut job: Job) {
     }
 }
 
-/// The notice for an ended child task: its handoff when it left one, else
-/// the executive brief recorded for it.
+/// The notice for an ended child task: its handoff when it left one.
 fn archived_notice(task: &Value) -> SettledNotice {
     let handoff = task["handoff"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let brief = serde_json::from_value::<ExecutiveBrief>(task["brief"].clone())
-        .ok()
-        .filter(|b| !b.is_empty());
     let mut summary = format!("[switchyard] Your child task {} was archived.", label(task));
-    let last_message = if let Some(h) = handoff {
+    let last_message = handoff.map(|h| {
         let _ = write!(summary, " Its handoff: \"{}\"", truncate_chars(h, QUOTE));
-        Some(truncate_chars(h, CALLBACK_QUOTE))
-    } else if let Some(ref b) = brief {
-        let _ = write!(summary, "\n{}", truncate_chars(&b.format_compact(), QUOTE));
-        Some(truncate_chars(&b.format_compact(), CALLBACK_QUOTE))
-    } else {
-        None
-    };
+        truncate_chars(h, CALLBACK_QUOTE)
+    });
     SettledNotice {
         summary,
         last_message,
-        brief,
         triage: None,
     }
 }
@@ -430,7 +404,6 @@ fn archived_notice(task: &Value) -> SettledNotice {
 struct SettledNotice {
     summary: String,
     last_message: Option<String>,
-    brief: Option<ExecutiveBrief>,
     triage: Option<TriageResult>,
 }
 
@@ -450,21 +423,10 @@ fn notice(job: &Job) -> Option<SettledNotice> {
             obj.insert("status_msg".into(), job.msg.clone().into());
         }
     }
-    notice_from_log_with(
-        &label(&job.task),
-        &job.state,
-        &log,
-        || {
-            let diff = changes::fetch_on(host, session, window);
-            diff["error"].is_null().then_some(diff)
-        },
-        generated_at,
-        ExecutiveBrief::extract_with_clairic,
-        |l| {
-            let client = WorkersAiClient::from_env()?;
-            client.triage_task(&settled_task, l, generated_at).ok()
-        },
-    )
+    notice_from_log_with(&label(&job.task), &job.state, &log, |l| {
+        let client = WorkersAiClient::from_env()?;
+        client.triage_task(&settled_task, l, generated_at).ok()
+    })
 }
 
 fn blocked_notice(who: &str, msg: &str) -> SettledNotice {
@@ -479,58 +441,30 @@ fn blocked_notice(who: &str, msg: &str) -> SettledNotice {
              Only John can answer it, in its tab."
         ),
         last_message: None,
-        brief: None,
         triage: None,
     }
 }
 
 #[cfg(test)]
-fn notice_from_log(
-    who: &str,
-    state: &str,
-    log: &Value,
-    fetch_changes: impl FnOnce() -> Option<Value>,
-    generated_at: u64,
-) -> Option<SettledNotice> {
-    notice_from_log_with(
-        who,
-        state,
-        log,
-        fetch_changes,
-        generated_at,
-        ExecutiveBrief::extract,
-        |_| None,
-    )
+fn notice_from_log(who: &str, state: &str, log: &Value) -> Option<SettledNotice> {
+    notice_from_log_with(who, state, log, |_| None)
 }
 
 fn notice_from_log_with(
     who: &str,
     state: &str,
     log: &Value,
-    fetch_changes: impl FnOnce() -> Option<Value>,
-    generated_at: u64,
-    extract_brief: impl FnOnce(&Value, Option<&Value>, Option<&str>, &str, u64) -> ExecutiveBrief,
     run_triage: impl FnOnce(&Value) -> Option<TriageResult>,
 ) -> Option<SettledNotice> {
     if log["wake"].is_object() {
         return None;
     }
-    let diff = fetch_changes();
-    let extracted = extract_brief(log, diff.as_ref(), None, "settled", generated_at);
-    let brief_opt = (!extracted.is_empty()).then_some(extracted);
     let triage = run_triage(log);
     let raw_last = last_assistant_message(log);
-    let last_message = if raw_last.is_none_or(brief::is_generic_boilerplate) {
-        brief_opt
-            .as_ref()
-            .map(|b| truncate_chars(&b.format_compact(), CALLBACK_QUOTE))
-    } else {
-        raw_last.map(|m| truncate_chars(m, CALLBACK_QUOTE))
-    };
+    let last_message = raw_last.map(|m| truncate_chars(m, CALLBACK_QUOTE));
     Some(SettledNotice {
-        summary: compose(who, state, raw_last, brief_opt.as_ref()),
+        summary: compose(who, state, raw_last),
         last_message,
-        brief: brief_opt,
         triage,
     })
 }
@@ -554,29 +488,14 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     out
 }
 
-/// A settled child's notice from its last assistant message and optional
-/// executive brief.
-fn compose(
-    who: &str,
-    state: &str,
-    raw_last: Option<&str>,
-    brief_opt: Option<&ExecutiveBrief>,
-) -> String {
-    let compact = brief_opt.map(|b| truncate_chars(&b.format_compact(), QUOTE));
+/// A settled child's notice from its last assistant message.
+fn compose(who: &str, state: &str, raw_last: Option<&str>) -> String {
     let mut text = format!("[switchyard] Your child task {who} is {state}.");
-    match (raw_last, compact) {
-        (Some(last), Some(brief)) if !brief::is_generic_boilerplate(last) => {
-            let quote = truncate_chars(last, QUOTE);
-            let _ = write!(text, " Its last message: \"{quote}\"\n{brief}\n");
-        }
-        (Some(last), None) => {
-            let quote = truncate_chars(last, QUOTE);
-            let _ = write!(text, " Its last message: \"{quote}\" ");
-        }
-        (_, Some(brief)) => {
-            let _ = write!(text, "\n{brief}\n");
-        }
-        (None, None) => text.push(' '),
+    if let Some(last) = raw_last {
+        let quote = truncate_chars(last, QUOTE);
+        let _ = write!(text, " Its last message: \"{quote}\" ");
+    } else {
+        text.push(' ');
     }
     text.push_str("Use read_task for more, or message_task to reply.");
     text
@@ -595,12 +514,6 @@ fn settled_payload(job: &Job, settled: &SettledNotice) -> Value {
         "last_message": settled.last_message,
         "summary": settled.summary,
     });
-    if let Some(ref b) = settled.brief
-        && !b.is_empty()
-        && let Ok(val) = serde_json::to_value(b)
-    {
-        payload["brief"] = val;
-    }
     if let Some(ref t) = settled.triage
         && let Ok(val) = serde_json::to_value(t)
     {
@@ -1078,7 +991,7 @@ mod tests {
     }
 
     #[test]
-    fn callback_children_trigger_due_and_notify_parent_false_still_settles_for_brief() {
+    fn callback_children_trigger_due_and_notify_parent_false_still_settles() {
         let mut seen = HashMap::new();
         let cb = callback_child("http://127.0.0.1:9999/cb");
         assert!(due(&mut seen, std::slice::from_ref(&cb), &live("working")).is_empty());
@@ -1089,7 +1002,7 @@ mod tests {
         let mut off = cb;
         off["notify_parent"] = false.into();
         due(&mut seen, std::slice::from_ref(&off), &live("working"));
-        // Still tracked for idle/done so a brief is persisted, but never notified as blocked.
+        // Still tracked for idle/done so settle timestamps and triage persist, but never notified as blocked.
         assert!(due(&mut seen, std::slice::from_ref(&off), &live("blocked")).is_empty());
         due(&mut seen, std::slice::from_ref(&off), &live("working"));
         let jobs = due(&mut seen, &[off.clone()], &live("idle"));
@@ -1098,13 +1011,13 @@ mod tests {
     }
 
     #[test]
-    fn standalone_tasks_settle_for_brief_while_blocked_stays_parent_only() {
+    fn standalone_tasks_settle_while_blocked_stays_parent_only() {
         let mut seen = HashMap::new();
         let standalone = vec![json!({"window_id":"w"})];
         due(&mut seen, &standalone, &live("working"));
         // Blocked is parent-only.
         assert!(due(&mut seen, &standalone, &live("blocked")).is_empty());
-        // Idle/done triggers brief persistence even without a parent.
+        // Idle/done triggers settle tracking even without a parent.
         due(&mut seen, &standalone, &live("working"));
         let jobs = due(&mut seen, &standalone, &live("idle"));
         assert_eq!(jobs.len(), 1);
@@ -1146,69 +1059,37 @@ mod tests {
     }
 
     #[test]
-    fn a_notice_preserves_substantive_messages_and_replaces_boilerplate_with_brief() {
+    fn a_notice_quotes_the_last_assistant_message() {
         assert_eq!(
-            compose("p/n", "idle", Some("done: PR opened"), None),
+            compose("p/n", "idle", Some("done: PR opened")),
             "[switchyard] Your child task p/n is idle. Its last message: \"done: PR opened\" \
              Use read_task for more, or message_task to reply."
         );
         assert!(
-            compose("p/n", "done", Some(&"x".repeat(QUOTE + 5)), None)
+            compose("p/n", "done", Some(&"x".repeat(QUOTE + 5)))
                 .contains(&format!("{}…\"", "x".repeat(QUOTE)))
         );
-        assert!(!compose("p/n", "idle", None, None).contains("last message"));
+        assert!(!compose("p/n", "idle", None).contains("last message"));
 
-        let diff = json!({
-            "dirty": 1,
-            "files": [{"path": "crates/server/src/notices.rs", "added": 40, "removed": 5, "binary": false, "untracked": false}],
-            "commits": []
-        });
-
-        // 1. Substantive child question + artifacts: keep raw last_message intact
-        // AND include both quote and compact brief in Rex summary.
         let question_log = json!({
-            "entries": [{"kind": "assistant", "text": "Should I do A or B?"}],
-            "checks": [{"command": "cargo test --workspace", "passed": true}]
+            "entries": [{"kind": "assistant", "text": "Should I do A or B?"}]
         });
-        let q = notice_from_log("p/n", "idle", &question_log, || Some(diff.clone()), 1234).unwrap();
+        let q = notice_from_log("p/n", "idle", &question_log).unwrap();
         assert_eq!(q.last_message.as_deref(), Some("Should I do A or B?"));
-        assert!(q.brief.as_ref().is_some_and(|b| !b.checks_run.is_empty()));
         assert!(
             q.summary
                 .contains("Its last message: \"Should I do A or B?\"")
         );
-        assert!(q.summary.contains("Checks: cargo test --workspace (pass)"));
-        assert!(q.summary.contains("Risks: 1 uncommitted file in worktree"));
-        assert!(!q.summary.contains("Files:"));
-
-        // 2. Boilerplate last message: replace both callback last_message and summary with brief.
-        let boilerplate_log = json!({
-            "entries": [
-                {"kind": "user", "text": "Fix notices"},
-                {"kind": "assistant", "text": "Attached structured executive briefs to settled notices."},
-                {"kind": "assistant", "text": "All tests pass, ready to wrap!"}
-            ],
-            "checks": [{"command": "cargo test --workspace", "passed": true}]
-        });
-        let b = notice_from_log("p/n", "done", &boilerplate_log, || Some(diff), 1234).unwrap();
-        assert!(
-            b.last_message
-                .as_deref()
-                .unwrap()
-                .contains("Attached structured executive briefs to settled notices.")
-        );
-        assert!(!b.summary.contains("All tests pass, ready to wrap"));
-        assert!(b.summary.contains("Checks: cargo test --workspace (pass)"));
     }
 
     #[test]
     fn notice_from_log_suppresses_wake_and_caps_callback_last_message() {
         let waking = json!({"wake": {"at": 123}, "entries": [{"kind":"assistant","text":"later"}]});
-        assert!(notice_from_log("p/n", "idle", &waking, || None, 1).is_none());
+        assert!(notice_from_log("p/n", "idle", &waking).is_none());
 
         let text = "a".repeat(CALLBACK_QUOTE + 25);
         let transcript = json!({"entries": [{"kind":"assistant","text": text}]});
-        let settled = notice_from_log("p/n", "done", &transcript, || None, 1).unwrap();
+        let settled = notice_from_log("p/n", "done", &transcript).unwrap();
         assert_eq!(
             settled.last_message.as_deref(),
             Some(format!("{}…", "a".repeat(CALLBACK_QUOTE)).as_str())
@@ -1234,7 +1115,6 @@ mod tests {
         assert_eq!(payload["state"], "blocked");
         assert_eq!(payload["status_msg"], "approve bash");
         assert!(payload["last_message"].is_null());
-        assert!(payload.get("brief").is_none());
         assert!(
             payload["summary"]
                 .as_str()
@@ -1360,7 +1240,7 @@ mod tests {
             msg: String::new(),
         };
         let transcript = json!({"entries": [{"kind":"assistant","text":"finished card 1518"}]});
-        let settled = notice_from_log("p/n", "done", &transcript, || None, 500).unwrap();
+        let settled = notice_from_log("p/n", "done", &transcript).unwrap();
         deliver_settled(&job, &settled, &[Duration::from_millis(5)]).unwrap();
 
         // 2. Synchronous message_parent
@@ -1388,11 +1268,6 @@ mod tests {
         assert_eq!(reqs[0].body["state"], "done");
         assert!(reqs[0].body["status_msg"].is_null());
         assert_eq!(reqs[0].body["last_message"], "finished card 1518");
-        assert_eq!(reqs[0].body["brief"]["source"], "settled");
-        assert_eq!(
-            reqs[0].body["brief"]["behavior_changed"],
-            json!(["finished card 1518"])
-        );
         assert!(
             reqs[0].body["summary"]
                 .as_str()
@@ -1417,7 +1292,6 @@ mod tests {
         let settled = SettledNotice {
             summary: "[switchyard] hi".into(),
             last_message: None,
-            brief: None,
             triage: None,
         };
 
@@ -1558,9 +1432,9 @@ mod tests {
     }
 
     #[test]
-    fn settled_notice_attaches_clef_triage_and_clairic_brief_fields() {
+    fn settled_notice_attaches_clef_triage() {
         use std::collections::BTreeMap;
-        use switchyard_core::workers_ai::{CLEF_FLASH_MODEL, ClairicBriefExtraction, TriageLabel};
+        use switchyard_core::workers_ai::{CLEF_FLASH_MODEL, TriageLabel};
 
         let log = json!({
             "entries": [
@@ -1578,33 +1452,9 @@ mod tests {
             model: CLEF_FLASH_MODEL.into(),
             generated_at: 888,
         };
-        let notice = notice_from_log_with(
-            "p/n",
-            "idle",
-            &log,
-            || None,
-            888,
-            |t, c, h, src, at| {
-                ExecutiveBrief::extract_with_clairic_fn(t, c, h, src, at, |_, _, _| {
-                    Some(ClairicBriefExtraction {
-                        behavior_changed: vec!["Bounded HTTP timeout".into()],
-                        failing_checks: Vec::new(),
-                        root_cause: Some("Unbounded read blocked worker thread".into()),
-                        open_questions: Vec::new(),
-                        ..Default::default()
-                    })
-                })
-            },
-            |_| Some(triage.clone()),
-        )
-        .unwrap();
+        let notice = notice_from_log_with("p/n", "idle", &log, |_| Some(triage.clone())).unwrap();
 
         assert_eq!(notice.triage, Some(triage));
-        let brief = notice.brief.as_ref().unwrap();
-        assert_eq!(
-            brief.root_cause.as_deref(),
-            Some("Unbounded read blocked worker thread")
-        );
 
         let job = Job {
             task: callback_child("http://127.0.0.1:9/cb"),
@@ -1614,9 +1464,5 @@ mod tests {
         let payload = settled_payload(&job, &notice);
         assert_eq!(payload["triage"]["label"], "ready_to_wrap");
         assert_eq!(payload["triage"]["confident"], true);
-        assert_eq!(
-            payload["brief"]["root_cause"],
-            "Unbounded read blocked worker thread"
-        );
     }
 }

@@ -6,10 +6,6 @@
 //!   `spawn_task` ingress for System 2 model tiering. Per `#1694` calibration,
 //!   gating uses calibrated bucket probabilities (`top_prob` / cumulative tier
 //!   mass), never Clef's normalized-entropy `confidence` field.
-//! - [`@cf/cloudflare/clairic`](CLAIRIC_MODEL): structured Executive Brief
-//!   extraction (`{summary, behavior_changed, status, failing_checks, root_cause,
-//!   open_questions}`) from git diffs, check output, and final agent messages,
-//!   gated on per-field `p_null` and `confidence`.
 //!
 //! Credentials (`CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`) are read only
 //! from environment variables (never hardcoded or stored in `config.toml`).
@@ -29,21 +25,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::brief::current_turn_entries;
-use crate::transcript::{CheckRun, normalize_checks};
+use crate::transcript::{CheckRun, current_turn_entries, normalize_checks};
 
 /// Default Cloudflare REST API base URL.
 pub const DEFAULT_API_BASE: &str = "https://api.cloudflare.com/client/v4";
 /// Workers AI model ID for fast inbox / `read_task` triage.
 pub const CLEF_FLASH_MODEL: &str = "@cf/cloudflare/clef-flash";
-/// Workers AI model ID for structured Executive Brief extraction.
-pub const CLAIRIC_MODEL: &str = "@cf/cloudflare/clairic";
 /// Default calibrated `top_prob` gate from `#1694` benchmarking.
 pub const DEFAULT_TRIAGE_THRESHOLD: f64 = 0.75;
-/// Maximum `p_null` accepted for Clairic extracted fields.
-pub const DEFAULT_MAX_P_NULL: f64 = 0.35;
-/// Minimum `confidence` accepted for Clairic extracted fields.
-pub const DEFAULT_MIN_CLAIRIC_CONFIDENCE: f64 = 0.50;
 /// Default per-request HTTP timeout in seconds.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 10;
 /// Maximum expected `0..3` Clef score routed to the `Light` model tier.
@@ -64,9 +53,7 @@ pub const ENV_API_TOKEN: &str = "CLOUDFLARE_API_TOKEN";
 pub const ENV_API_BASE: &str = "CLOUDFLARE_API_BASE";
 
 const MAX_TRIAGE_STATE_CHARS: usize = 8_000;
-const MAX_BRIEF_STATE_CHARS: usize = 16_000;
 const MAX_COMPLEXITY_PROMPT_CHARS: usize = 4_000;
-const MAX_DIFF_PATCH_CHARS: usize = 6_000;
 const MAX_MESSAGE_CHARS: usize = 3_000;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -183,24 +170,6 @@ pub struct ComplexityScore {
     pub model: String,
 }
 
-/// Structured fields extracted from diffs, checks, and agent messages by
-/// `@cf/cloudflare/clairic`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClairicBriefExtraction {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub behavior_changed: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub status: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub failing_checks: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub root_cause: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub open_questions: Vec<String>,
-}
-
 /// Cloudflare Workers AI HTTP client configured from environment credentials
 /// and optional non-secret `[workers_ai]` settings.
 #[derive(Clone)]
@@ -209,8 +178,6 @@ pub struct WorkersAiClient {
     api_token: String,
     api_base: String,
     triage_threshold: f64,
-    max_p_null: f64,
-    min_clairic_confidence: f64,
     timeout: Duration,
 }
 
@@ -221,8 +188,6 @@ impl fmt::Debug for WorkersAiClient {
             .field("api_token", &"<redacted>")
             .field("api_base", &self.api_base)
             .field("triage_threshold", &self.triage_threshold)
-            .field("max_p_null", &self.max_p_null)
-            .field("min_clairic_confidence", &self.min_clairic_confidence)
             .field("timeout", &self.timeout)
             .finish()
     }
@@ -255,8 +220,6 @@ impl WorkersAiClient {
             api_token: api_token.into().trim().to_string(),
             api_base,
             triage_threshold: threshold,
-            max_p_null: DEFAULT_MAX_P_NULL,
-            min_clairic_confidence: DEFAULT_MIN_CLAIRIC_CONFIDENCE,
             timeout: timeout.max(Duration::from_secs(1)),
         }
     }
@@ -367,46 +330,6 @@ impl WorkersAiClient {
         let body = build_clef_triage_request(&state);
         let payload = transport(&url, &self.api_token, &body, self.timeout)?;
         parse_clef_triage_response(&payload, self.triage_threshold, generated_at)
-    }
-
-    /// Extract structured Executive Brief fields using `@cf/cloudflare/clairic`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if there is no substantive input to extract from, or if
-    /// the Workers AI HTTP call or response parsing fails.
-    pub fn extract_brief(
-        &self,
-        transcript: &Value,
-        changes: Option<&Value>,
-        handoff: Option<&str>,
-    ) -> Result<ClairicBriefExtraction, String> {
-        self.extract_brief_with(transcript, changes, handoff, curl_post_json)
-    }
-
-    /// Testable variant of [`Self::extract_brief`] with an injectable HTTP
-    /// transport.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if there is no substantive input, the transport fails,
-    /// or the response JSON is invalid.
-    pub fn extract_brief_with<F>(
-        &self,
-        transcript: &Value,
-        changes: Option<&Value>,
-        handoff: Option<&str>,
-        transport: F,
-    ) -> Result<ClairicBriefExtraction, String>
-    where
-        F: FnOnce(&str, &str, &Value, Duration) -> Result<Value, String>,
-    {
-        let state = build_brief_state(transcript, changes, handoff)
-            .ok_or_else(|| "no diff, check, or message context to extract".to_string())?;
-        let url = self.endpoint_url(CLAIRIC_MODEL);
-        let body = build_clairic_brief_request(&state);
-        let payload = transport(&url, &self.api_token, &body, self.timeout)?;
-        parse_clairic_brief_response(&payload, self.max_p_null, self.min_clairic_confidence)
     }
 
     /// Score an incoming `spawn_task` prompt on a `0..3` complexity/ambiguity
@@ -711,85 +634,7 @@ pub fn parse_clef_triage_response(
     })
 }
 
-/// Build the `@cf/cloudflare/clairic` request payload for structured Executive
-/// Brief extraction.
-#[must_use]
-pub fn build_clairic_brief_request(state: &str) -> Value {
-    json!({
-        "model": "clairic",
-        "state": state,
-        "fields": {
-            "summary": {
-                "type": "text",
-                "instructions": "1-3 plain, third-person sentences for the project owner on what the task accomplished and why, based on the handoff, git diff, commits, and final agent messages. If nothing was changed (an investigation or a question), say so and state what was found or answered. Do not mention merging, pushing, deploying, closing cards, or opening PRs."
-            },
-            "behavior_changed": {
-                "type": "list",
-                "items": "text",
-                "instructions": "The substantive changes the agent made, one complete sentence per item (as many as needed, usually 1-6), each saying what changed and why it matters. Exclude bookkeeping (merged, pushed, deployed, card or issue closed, PR opened, branch synced) and generic sign-offs like 'all tests pass' or 'ready to wrap'. Empty if nothing was changed."
-            },
-            "status": {
-                "type": "list",
-                "items": "text",
-                "instructions": "Terse bookkeeping outcomes the agent reported as actually done, each 1-4 words, e.g. 'merged', 'pushed', 'PR #12 opened', '#1772 closed', 'deployed Mac'. Only include what the transcript shows happened. Empty if none."
-            },
-            "failing_checks": {
-                "type": "list",
-                "items": "text",
-                "instructions": "Exact verification commands, test suites, linters, or builds that failed and remain unresolved in the latest run. Null or empty if all checks passed or none failed."
-            },
-            "root_cause": {
-                "type": "text",
-                "instructions": "Concise root cause of the bug fixed or of any unresolved check failure or blocker. Null if this is a straightforward feature/chore with no bug or failure root cause."
-            },
-            "open_questions": {
-                "type": "list",
-                "items": "text",
-                "instructions": "Substantive unresolved questions, ambiguities, or design decisions requiring human or coordinator input before wrapping. Each question must make sense on its own and include the context it refers to (do not leave unresolved references like 'that', 'this', or 'it'). Exclude routine offers like 'want me to /wrap?' or 'shall I push?'. Null or empty if none."
-            }
-        }
-    })
-}
-
-/// Parse a Workers AI `@cf/cloudflare/clairic` response, gating every field on
-/// `p_null <= max_p_null` and `confidence >= min_confidence`.
-///
-/// # Errors
-///
-/// Fails when the Workers AI envelope reports `success: false` or lacks an
-/// `answers` object.
-pub fn parse_clairic_brief_response(
-    payload: &Value,
-    max_p_null: f64,
-    min_confidence: f64,
-) -> Result<ClairicBriefExtraction, String> {
-    let result = unwrap_workers_ai(payload)?;
-    let answers = result
-        .get("answers")
-        .and_then(Value::as_object)
-        .ok_or_else(|| "Clairic response missing answers object".to_string())?;
-
-    let summary = extract_clairic_text(answers.get("summary"), max_p_null, min_confidence);
-    let behavior_changed =
-        extract_clairic_text_list(answers.get("behavior_changed"), max_p_null, min_confidence);
-    let status = extract_clairic_text_list(answers.get("status"), max_p_null, min_confidence);
-    let failing_checks =
-        extract_clairic_text_list(answers.get("failing_checks"), max_p_null, min_confidence);
-    let root_cause = extract_clairic_text(answers.get("root_cause"), max_p_null, min_confidence);
-    let open_questions =
-        extract_clairic_text_list(answers.get("open_questions"), max_p_null, min_confidence);
-
-    Ok(ClairicBriefExtraction {
-        summary,
-        behavior_changed,
-        status,
-        failing_checks,
-        root_cause,
-        open_questions,
-    })
-}
-
-/// Format a task's status, checks, brief, and recent transcript entries into a
+/// Format a task's status, checks, and recent transcript entries into a
 /// compact, bounded text state for Clef-flash triage.
 #[must_use]
 pub fn build_triage_state(task: &Value, log: &Value) -> Option<String> {
@@ -803,7 +648,7 @@ pub fn build_triage_state(task: &Value, log: &Value) -> Option<String> {
         let _ = writeln!(out, "Status message: {status_msg}");
     }
 
-    let checks = format_checks_section(log, task);
+    let checks = format_checks_section(log);
     if !checks.is_empty() {
         let _ = writeln!(out, "\nChecks:\n{checks}");
     }
@@ -849,101 +694,7 @@ pub fn build_triage_state(task: &Value, log: &Value) -> Option<String> {
     Some(truncate_head(&out, MAX_TRIAGE_STATE_CHARS))
 }
 
-/// Format git changes, check results, handoff, and final agent messages into a
-/// bounded text state for Clairic Executive Brief extraction.
-#[must_use]
-pub fn build_brief_state(
-    transcript: &Value,
-    changes: Option<&Value>,
-    handoff: Option<&str>,
-) -> Option<String> {
-    let mut sections: Vec<String> = Vec::new();
-
-    if let Some(h) = handoff.map(str::trim).filter(|s| !s.is_empty()) {
-        sections.push(format!(
-            "Handoff:\n{}",
-            truncate_head_and_tail(h, MAX_MESSAGE_CHARS)
-        ));
-    }
-
-    if let Some(questions) = transcript["question"].as_array().filter(|q| !q.is_empty()) {
-        let mut q_lines = Vec::new();
-        for q in questions.iter().take(6) {
-            if let Some(text) = q["question"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                q_lines.push(format!("- {}", truncate_head(text, 240)));
-            }
-        }
-        if !q_lines.is_empty() {
-            sections.push(format!(
-                "Interactive prompt questions:\n{}",
-                q_lines.join("\n")
-            ));
-        }
-    }
-
-    let turn = current_turn_entries(transcript);
-    let mut messages = Vec::new();
-    for entry in turn
-        .iter()
-        .rev()
-        .filter(|e| matches!(e["kind"].as_str(), Some("assistant" | "ask")))
-        .take(3)
-    {
-        if let Some(text) = entry["text"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let kind = entry["kind"].as_str().unwrap_or("assistant");
-            messages.push(format!(
-                "[{kind}] {}",
-                truncate_head_and_tail(text, MAX_MESSAGE_CHARS)
-            ));
-        }
-    }
-    if !messages.is_empty() {
-        messages.reverse();
-        sections.push(format!("Final agent messages:\n{}", messages.join("\n\n")));
-    }
-
-    let checks = format_checks_section(transcript, &Value::Null);
-    if !checks.is_empty() {
-        sections.push(format!("Checks run:\n{checks}"));
-    }
-
-    let tool_lines: Vec<String> = turn
-        .iter()
-        .rev()
-        .filter(|e| e["kind"] == "tool")
-        .filter_map(|e| e["text"].as_str().map(str::trim))
-        .filter(|s| !s.is_empty())
-        .take(8)
-        .map(|s| format!("- {}", truncate_head(s, 240)))
-        .collect();
-    if !tool_lines.is_empty() {
-        let mut rev = tool_lines;
-        rev.reverse();
-        sections.push(format!("Recent tool/check commands:\n{}", rev.join("\n")));
-    }
-
-    if let Some(diff) = changes.filter(|c| c.is_object() && c["error"].is_null()) {
-        let diff_section = format_changes_section(diff);
-        if !diff_section.is_empty() {
-            sections.push(diff_section);
-        }
-    }
-
-    if sections.is_empty() {
-        return None;
-    }
-    Some(truncate_head(&sections.join("\n\n"), MAX_BRIEF_STATE_CHARS))
-}
-
-fn format_checks_section(log: &Value, task: &Value) -> String {
+fn format_checks_section(log: &Value) -> String {
     let mut lines = Vec::new();
     if let Some(arr) = log["checks"].as_array().filter(|a| !a.is_empty()) {
         let raw: Vec<CheckRun> = arr
@@ -967,60 +718,8 @@ fn format_checks_section(log: &Value, task: &Value) -> String {
             };
             lines.push(format!("- {} ({outcome})", run.command));
         }
-    } else if let Some(arr) = task["brief"]["checks_run"].as_array() {
-        for item in arr.iter().filter_map(Value::as_str) {
-            let trimmed = item.trim();
-            if !trimmed.is_empty() {
-                lines.push(format!("- {trimmed}"));
-            }
-        }
     }
     lines.join("\n")
-}
-
-fn format_changes_section(diff: &Value) -> String {
-    let mut out = String::new();
-    let base = diff["base"].as_str().unwrap_or("").trim();
-    let branch = diff["branch"].as_str().unwrap_or("").trim();
-    let dirty = diff["dirty"].as_u64().unwrap_or(0);
-    if !branch.is_empty() || !base.is_empty() || dirty > 0 {
-        let _ = writeln!(
-            out,
-            "Git changes (base={base}, branch={branch}, dirty={dirty}):"
-        );
-    }
-    if let Some(commits) = diff["commits"].as_array().filter(|a| !a.is_empty()) {
-        out.push_str("Commits:\n");
-        for c in commits.iter().take(10) {
-            if let Some(subj) = c["subject"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let _ = writeln!(out, "- {subj}");
-            }
-        }
-    }
-    if let Some(files) = diff["files"].as_array().filter(|a| !a.is_empty()) {
-        out.push_str("Files:\n");
-        for f in files.iter().take(30) {
-            if let Some(path) = f["path"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                let added = f["added"].as_u64().unwrap_or(0);
-                let removed = f["removed"].as_u64().unwrap_or(0);
-                let _ = writeln!(out, "- {path} (+{added} -{removed})");
-            }
-        }
-    }
-    if let Some(patch) = diff["patch"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        out.push_str("Diff patch:\n");
-        out.push_str(&truncate_head(patch, MAX_DIFF_PATCH_CHARS));
-        out.push('\n');
-    }
-    out.trim_end().to_string()
 }
 
 fn unwrap_workers_ai(payload: &Value) -> Result<&serde_json::Map<String, Value>, String> {
@@ -1040,79 +739,6 @@ fn unwrap_workers_ai(payload: &Value) -> Result<&serde_json::Map<String, Value>,
             .ok_or_else(|| "Workers AI envelope missing result object".to_string());
     }
     Ok(obj)
-}
-
-fn extract_clairic_text(
-    raw: Option<&Value>,
-    max_p_null: f64,
-    min_confidence: f64,
-) -> Option<String> {
-    let ans = raw?.as_object()?;
-    let text = ans.get("value")?.as_str()?.trim();
-    if text.is_empty() {
-        return None;
-    }
-    let p_null = finite_f64(ans.get("p_null")).unwrap_or(1.0);
-    let confidence = finite_f64(ans.get("confidence")).unwrap_or(0.0);
-    if p_null > max_p_null || confidence < min_confidence {
-        return None;
-    }
-    Some(text.to_string())
-}
-
-fn extract_clairic_text_list(
-    raw: Option<&Value>,
-    max_p_null: f64,
-    min_confidence: f64,
-) -> Vec<String> {
-    let Some(ans) = raw.and_then(Value::as_object) else {
-        return Vec::new();
-    };
-    let Some(items) = ans.get("value").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    if items.is_empty() {
-        return Vec::new();
-    }
-    let n = items.len();
-    let p_nulls = list_scores(ans, "p_nulls", "p_null", n, 1.0);
-    let confs = list_scores(ans, "confidences", "confidence", n, 0.0);
-
-    let mut out = Vec::new();
-    for (idx, item) in items.iter().enumerate() {
-        let Some(text) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        if p_nulls[idx] > max_p_null || confs[idx] < min_confidence {
-            continue;
-        }
-        if !out
-            .iter()
-            .any(|existing: &String| existing.eq_ignore_ascii_case(text))
-        {
-            out.push(text.to_string());
-        }
-    }
-    out
-}
-
-fn list_scores(
-    ans: &serde_json::Map<String, Value>,
-    array_key: &str,
-    scalar_key: &str,
-    count: usize,
-    default: f64,
-) -> Vec<f64> {
-    if let Some(arr) = ans.get(array_key).and_then(Value::as_array)
-        && arr.len() == count
-    {
-        return arr
-            .iter()
-            .map(|v| finite_f64(Some(v)).unwrap_or(default))
-            .collect();
-    }
-    let scalar = finite_f64(ans.get(scalar_key)).unwrap_or(default);
-    vec![scalar; count]
 }
 
 fn finite_f64(raw: Option<&Value>) -> Option<f64> {
@@ -1137,18 +763,6 @@ fn truncate_head(text: &str, max_chars: usize) -> String {
         out.push('…');
     }
     out
-}
-
-fn truncate_head_and_tail(text: &str, max_chars: usize) -> String {
-    let count = text.chars().count();
-    if count <= max_chars {
-        return text.to_string();
-    }
-    let head_len = max_chars / 2;
-    let tail_len = max_chars.saturating_sub(head_len);
-    let head: String = text.chars().take(head_len).collect();
-    let tail: String = text.chars().skip(count.saturating_sub(tail_len)).collect();
-    format!("{head}\n…\n{tail}")
 }
 
 fn truncate_tail_or_head(text: &str, max_chars: usize, prefer_tail: bool) -> String {
@@ -1359,82 +973,6 @@ mod tests {
             }
         });
         assert!(parse_clef_triage_response(&bad_choice, 0.75, 0).is_err());
-    }
-
-    #[test]
-    fn clairic_response_filters_by_p_null_and_confidence_for_scalar_and_list_scores() {
-        let payload = json!({
-            "success": true,
-            "result": {
-                "model": "clairic",
-                "answers": {
-                    "behavior_changed": {
-                        "value": [
-                            "Added Clef-flash inbox triage with top_prob gating",
-                            "Low-confidence noisy bullet"
-                        ],
-                        "confidences": [0.92, 0.20],
-                        "p_nulls": [0.02, 0.10]
-                    },
-                    "failing_checks": {
-                        "value": ["cargo clippy --workspace"],
-                        "confidence": 0.88,
-                        "p_null": 0.05
-                    },
-                    "root_cause": {
-                        "value": "Missing #[must_use] on TriageLabel::parse triggered clippy::pedantic",
-                        "confidence": 0.85,
-                        "p_null": 0.08
-                    },
-                    "open_questions": {
-                        "value": ["Should triage threshold default to 0.75 or 0.80?", "High p_null guess"],
-                        "confidences": [0.80, 0.90],
-                        "p_nulls": [0.10, 0.65]
-                    }
-                }
-            }
-        });
-        let ext = parse_clairic_brief_response(&payload, 0.35, 0.50).unwrap();
-        assert_eq!(
-            ext.behavior_changed,
-            vec!["Added Clef-flash inbox triage with top_prob gating"]
-        );
-        assert_eq!(ext.failing_checks, vec!["cargo clippy --workspace"]);
-        assert_eq!(
-            ext.root_cause.as_deref(),
-            Some("Missing #[must_use] on TriageLabel::parse triggered clippy::pedantic")
-        );
-        assert_eq!(
-            ext.open_questions,
-            vec!["Should triage threshold default to 0.75 or 0.80?"]
-        );
-    }
-
-    #[test]
-    fn clairic_response_drops_null_and_high_p_null_root_cause() {
-        let payload = json!({
-            "success": true,
-            "result": {
-                "answers": {
-                    "summary": {"value": "Documented the MCP brief fields.", "confidence": 0.9, "p_null": 0.02},
-                    "behavior_changed": {"value": ["Updated README docs"], "confidence": 0.9, "p_null": 0.01},
-                    "status": {"value": ["merged", "pushed"], "confidence": 0.8, "p_null": 0.05},
-                    "failing_checks": {"value": null, "confidence": 0.0, "p_null": 0.98},
-                    "root_cause": {"value": "Guessed cause", "confidence": 0.8, "p_null": 0.75},
-                    "open_questions": {"value": [], "confidence": 0.9, "p_null": 0.95}
-                }
-            }
-        });
-        let ext = parse_clairic_brief_response(&payload, 0.35, 0.50).unwrap();
-        assert_eq!(
-            ext.summary.as_deref(),
-            Some("Documented the MCP brief fields.")
-        );
-        assert_eq!(ext.behavior_changed, vec!["Updated README docs"]);
-        assert_eq!(ext.status, vec!["merged", "pushed"]);
-        assert_eq!(ext.failing_checks, Vec::<String>::new());
-        assert_eq!(ext.root_cause, None);
-        assert_eq!(ext.open_questions, Vec::<String>::new());
     }
 
     #[test]
@@ -1668,29 +1206,7 @@ mod tests {
     }
 
     #[test]
-    fn build_brief_state_includes_prompt_questions_and_preserves_closing_question() {
-        let long_body = format!(
-            "Implemented the cache rewrite.\n{}\nShould we migrate old entries?",
-            "x".repeat(MAX_MESSAGE_CHARS + 500)
-        );
-        let transcript = json!({
-            "question": [{"question": "Use strict mode?"}],
-            "entries": [
-                {"kind": "user", "text": "Rewrite cache"},
-                {"kind": "assistant", "text": long_body}
-            ]
-        });
-        let state = build_brief_state(&transcript, None, None).unwrap();
-        assert!(
-            state.contains("Interactive prompt questions:\n- Use strict mode?"),
-            "{state}"
-        );
-        assert!(state.contains("Implemented the cache rewrite."), "{state}");
-        assert!(state.contains("Should we migrate old entries?"), "{state}");
-    }
-
-    #[test]
-    fn build_brief_state_excludes_answered_ask_and_pre_answer_messages() {
+    fn build_triage_state_excludes_answered_ask_and_pre_answer_messages() {
         let transcript = json!({
             "entries": [
                 {"kind": "user", "text": "Clean up bottom sheets"},
@@ -1703,19 +1219,6 @@ mod tests {
                 {"kind": "assistant", "text": "Removed the decorative `.grabber` pill from all bottom sheets in index.html."}
             ]
         });
-        let brief_state = build_brief_state(&transcript, None, None).unwrap();
-        assert!(
-            brief_state.contains("Removed the decorative `.grabber` pill"),
-            "{brief_state}"
-        );
-        assert!(
-            !brief_state.contains("What should happen to the bottom-sheet grabber?"),
-            "{brief_state}"
-        );
-        assert!(
-            !brief_state.contains("Before editing, should we remove the grabber?"),
-            "{brief_state}"
-        );
 
         let triage_state = build_triage_state(&json!({"status": "done"}), &transcript).unwrap();
         assert!(

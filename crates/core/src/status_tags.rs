@@ -73,9 +73,8 @@ pub fn classify(task: &Value, log: &Value) -> Vec<&'static str> {
 
     let failing_checks = ctx.checks.other.is_failed();
 
-    let has_completion_evidence = ctx.checks.any_passed()
-        || (ctx.brief.has_content && !ctx.brief.has_failed_risk)
-        || ctx.last_assistant.is_some_and(text_indicates_ready_to_wrap);
+    let has_completion_evidence =
+        ctx.checks.any_passed() || ctx.last_assistant.is_some_and(text_indicates_ready_to_wrap);
 
     let ready_to_wrap = ctx.state == LiveState::Settled
         && !blocked_on_auth
@@ -83,7 +82,7 @@ pub fn classify(task: &Value, log: &Value) -> Vec<&'static str> {
         && !needs_decision
         && !stuck_in_clippy
         && !failing_checks
-        && (!ctx.has_transcript_error || ctx.brief.has_content)
+        && !ctx.has_transcript_error
         && !ctx.last_assistant.is_some_and(text_has_active_blocker)
         && has_completion_evidence;
 
@@ -293,7 +292,6 @@ struct Context<'a> {
     has_question: bool,
     clippy_tool_calls: usize,
     checks: CheckSummary,
-    brief: BriefSignals<'a>,
 }
 
 impl<'a> Context<'a> {
@@ -311,8 +309,7 @@ impl<'a> Context<'a> {
             ends_with_ask: turn.last().is_some_and(|e| e["kind"] == "ask"),
             has_question: log["question"].as_array().is_some_and(|q| !q.is_empty()),
             clippy_tool_calls: count_clippy_tool_calls(turn),
-            checks: summarize_checks(task, log),
-            brief: BriefSignals::from_task(task),
+            checks: summarize_checks(log),
         }
     }
 
@@ -328,11 +325,6 @@ impl<'a> Context<'a> {
         is_auth_prompt(self.status_msg)
             || self.last_ask.is_some_and(text_indicates_auth_block)
             || self.last_assistant.is_some_and(text_indicates_auth_block)
-            || self
-                .brief
-                .risks
-                .iter()
-                .any(|r| text_indicates_auth_block(r))
     }
 
     fn detect_needs_decision(&self) -> bool {
@@ -395,54 +387,7 @@ impl CheckSummary {
     }
 }
 
-struct BriefSignals<'a> {
-    has_content: bool,
-    has_failed_risk: bool,
-    risks: Vec<&'a str>,
-}
-
-impl<'a> BriefSignals<'a> {
-    fn from_task(task: &'a Value) -> Self {
-        let Some(brief) = task.get("brief").filter(|v| v.is_object()) else {
-            return Self {
-                has_content: false,
-                has_failed_risk: false,
-                risks: Vec::new(),
-            };
-        };
-        let has_behavior = brief["behavior_changed"]
-            .as_array()
-            .is_some_and(|a| !a.is_empty())
-            || brief["summary"]
-                .as_str()
-                .is_some_and(|s| !s.trim().is_empty());
-        let has_checks = brief["checks_run"]
-            .as_array()
-            .is_some_and(|a| !a.is_empty());
-        let risks: Vec<&str> = brief["shortcuts_risks"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        let has_failing_checks = brief["failing_checks"]
-            .as_array()
-            .is_some_and(|a| !a.is_empty());
-        let has_failed_risk = has_failing_checks
-            || risks
-                .iter()
-                .any(|r| r.to_ascii_lowercase().starts_with("failed check:"));
-        Self {
-            has_content: has_behavior || has_checks,
-            has_failed_risk,
-            risks,
-        }
-    }
-}
-
-fn summarize_checks(task: &Value, log: &Value) -> CheckSummary {
+fn summarize_checks(log: &Value) -> CheckSummary {
     let mut summary = CheckSummary::default();
     if let Some(arr) = log["checks"].as_array().filter(|a| !a.is_empty()) {
         let raw: Vec<CheckRun> = arr
@@ -460,17 +405,6 @@ fn summarize_checks(task: &Value, log: &Value) -> CheckSummary {
             .collect();
         for run in normalize_checks(raw) {
             summary.record(&run.command, run.passed);
-        }
-        return summary;
-    }
-    if let Some(arr) = task["brief"]["checks_run"].as_array() {
-        for item in arr.iter().filter_map(Value::as_str) {
-            let trimmed = item.trim();
-            if let Some(cmd) = trimmed.strip_suffix(" (pass)") {
-                summary.record(cmd, Some(true));
-            } else if let Some(cmd) = trimmed.strip_suffix(" (fail)") {
-                summary.record(cmd, Some(false));
-            }
         }
     }
     summary
@@ -932,25 +866,6 @@ mod tests {
             ],
             "checks": [
                 { "command": "cargo test", "passed": true }
-            ]
-        });
-        assert_eq!(classify(&t, &log), vec![READY_TO_WRAP]);
-    }
-
-    #[test]
-    fn ready_to_wrap_from_settled_brief_even_without_checks() {
-        let t = json!({
-            "status": "idle",
-            "brief": {
-                "behavior_changed": ["Updated README MCP section"],
-                "source": "settled",
-                "generated_at": 100
-            }
-        });
-        let log = json!({
-            "entries": [
-                { "kind": "user", "text": "Update docs" },
-                { "kind": "assistant", "text": "Updated README.md with the new flags." }
             ]
         });
         assert_eq!(classify(&t, &log), vec![READY_TO_WRAP]);
