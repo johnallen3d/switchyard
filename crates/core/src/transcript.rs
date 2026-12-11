@@ -24,7 +24,7 @@
 //!
 //! It reads only the end of the log and returns its last messages, tool
 //! calls and questions as `{harness, entries: [{kind, text}], tokens, model}`,
-//! where kind is `user`, `assistant`, `tool` or `ask` and tokens is the
+//! where kind is `user`, `notice`, `assistant`, `tool` or `ask` and tokens is the
 //! context the agent's last turn used and model the model it ran on (each
 //! absent when the log doesn't say), `log`, the log's path on the agent's
 //! host, and `wake: {at, reason}` when a Claude
@@ -1147,13 +1147,35 @@ fn agy_input(args: &Value) -> Value {
     Value::Object(renamed.collect())
 }
 
+/// Whether a logged user message was injected by Switchyard itself
+/// (child-task messages/notices or watchdog nudges) rather than typed by the
+/// user.
+#[must_use]
+pub fn is_notice(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with("[switchyard] ") || trimmed.starts_with("[switchyard watchdog] ")
+}
+
+/// Whether a transcript entry kind starts a new agent turn (user input or a
+/// Switchyard-injected notice).
+#[must_use]
+pub fn is_turn_start(kind: &str) -> bool {
+    matches!(kind, "user" | "notice")
+}
+
 /// Text John or the agent wrote; not the harness's own markup (command
-/// echoes, reminders), which comes as user text in tags.
+/// echoes, reminders), which comes as user text in tags. Switchyard-injected
+/// child notices and watchdog nudges are reclassified from `user` to `notice`.
 fn push_text(out: &mut Vec<(&'static str, String)>, kind: &'static str, text: &str) {
     let text = text.trim();
     if text.is_empty() || (kind == "user" && text.starts_with('<')) {
         return;
     }
+    let kind = if kind == "user" && is_notice(text) {
+        "notice"
+    } else {
+        kind
+    };
     out.push((kind, clip(text, TEXT)));
 }
 
@@ -1249,8 +1271,8 @@ fn join_checks<'a>(commands: impl IntoIterator<Item = &'a str>) -> String {
 }
 
 /// Slice of transcript entries in the active turn phase: after the last `user`
-/// entry, and after any answered `ask` entry (an `ask` followed by a later
-/// non-`ask` entry such as a tool call or assistant response).
+/// or `notice` entry, and after any answered `ask` entry (an `ask` followed by
+/// a later non-`ask` entry such as a tool call or assistant response).
 #[must_use]
 pub(crate) fn current_turn_entries(transcript: &Value) -> &[Value] {
     let entries = transcript["entries"]
@@ -1258,7 +1280,7 @@ pub(crate) fn current_turn_entries(transcript: &Value) -> &[Value] {
         .map_or(&[][..], Vec::as_slice);
     let mut turn_start = 0;
     for (i, e) in entries.iter().enumerate() {
-        if e["kind"] == "user" {
+        if e["kind"].as_str().is_some_and(is_turn_start) {
             turn_start = i + 1;
         }
     }
@@ -3557,6 +3579,77 @@ mod tests {
                 passed: None,
             }]
         );
+    }
+
+    #[test]
+    fn switchyard_notices_are_classified_as_notice_across_harnesses() {
+        let child_msg = "[switchyard] From your child task marvin/foo: ready for review";
+        let settled = "[switchyard] Your child task marvin/foo is done. Its last message: \"ok\" Use read_task for more, or message_task to reply.";
+        let checkpoint = "[switchyard] 70% checkpoint from your child task marvin/foo (before verification):\n- Done";
+        let watchdog = "[switchyard watchdog] Detected a non-interactive stall (agent error; retry 1/3). Please check your current state.";
+
+        let claude_log = [
+            json!({"type":"user","message":{"content":"Start the work"}}),
+            json!({"type":"user","message":{"content": child_msg}}),
+            json!({"type":"user","message":{"content": settled}}),
+            json!({"type":"user","message":{"content": checkpoint}}),
+            json!({"type":"user","message":{"content": watchdog}}),
+            json!({"type":"assistant","message":{"content":"Reviewing now."}}),
+        ]
+        .map(|v| v.to_string())
+        .join("\n");
+        assert_eq!(
+            entries(&claude_log, "claude"),
+            vec![
+                ("user", "Start the work".to_string()),
+                ("notice", child_msg.to_string()),
+                ("notice", settled.to_string()),
+                ("notice", checkpoint.to_string()),
+                ("notice", watchdog.to_string()),
+                ("assistant", "Reviewing now.".to_string()),
+            ]
+        );
+
+        let pi_log = [
+            json!({"type":"message","message":{"role":"user","content":[{"type":"text","text":"Check child"}]}}),
+            json!({"type":"message","message":{"role":"user","content":[{"type":"text","text": child_msg}]}}),
+        ]
+        .map(|v| v.to_string())
+        .join("\n");
+        assert_eq!(
+            entries(&pi_log, "pi"),
+            vec![
+                ("user", "Check child".to_string()),
+                ("notice", child_msg.to_string()),
+            ]
+        );
+
+        let agy_log = [
+            json!({"type":"USER_INPUT","content": format!("<USER_REQUEST>\n{settled}\n</USER_REQUEST>")}),
+            json!({"type":"USER_INPUT","content": "<USER_REQUEST>\nSounds good\n</USER_REQUEST>"}),
+        ]
+        .map(|v| v.to_string())
+        .join("\n");
+        assert_eq!(
+            entries(&agy_log, "agy"),
+            vec![
+                ("notice", settled.to_string()),
+                ("user", "Sounds good".to_string()),
+            ]
+        );
+
+        // A notice starts a new turn for current_turn_entries, just like a user entry.
+        let log_json = json!({
+            "entries": [
+                {"kind": "user", "text": "Spawn child"},
+                {"kind": "ask", "text": "Old question?"},
+                {"kind": "notice", "text": settled},
+                {"kind": "assistant", "text": "Child finished cleanly."}
+            ]
+        });
+        let turn = current_turn_entries(&log_json);
+        assert_eq!(turn.len(), 1);
+        assert_eq!(turn[0]["text"], "Child finished cleanly.");
     }
 
     fn with_claude_config<T>(root: &Path, f: impl FnOnce() -> T) -> T {

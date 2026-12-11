@@ -164,7 +164,7 @@ pub struct SearchResult {
 /// One normalized transcript entry extracted from `atuin threads show --style json`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadEntry {
-    /// `"user"`, `"assistant"`, `"tool"`, or `"note"`.
+    /// `"user"`, `"notice"`, `"assistant"`, `"tool"`, or `"note"`.
     pub kind: &'static str,
     pub text: String,
     /// 0-based index in the raw `messages` array returned by Atuin.
@@ -917,6 +917,11 @@ fn extract_message_entries(
         if trimmed.is_empty() {
             return;
         }
+        let kind = if kind == "user" && crate::transcript::is_notice(trimmed) {
+            "notice"
+        } else {
+            kind
+        };
         out.push(ThreadEntry {
             kind,
             text: clip_chars(trimmed, MAX_THREAD_ENTRY_CHARS),
@@ -1895,5 +1900,22 @@ mod tests {
         let (empty, truncated) = slice_thread_entries(&[], 10, Some(5), MAX_THREAD_BYTES);
         assert_eq!(empty, Vec::new());
         assert!(!truncated);
+    }
+
+    #[test]
+    fn parse_thread_json_classifies_switchyard_notices_as_notice() {
+        let json = serde_json::json!({
+            "session": { "harness": "claude-code", "session_id": "s-notice" },
+            "messages": [
+                { "role": "user", "content": "Spawn a child" },
+                { "role": "user", "content": "[switchyard] From your child task app/fix: done" },
+                { "role": "user", "content": [{"type": "text", "text": "[switchyard watchdog] Detected a non-interactive stall (agent error; retry 1/3)."}] },
+                { "role": "assistant", "content": "Got it." }
+            ]
+        })
+        .to_string();
+        let detail = parse_thread_json(Store::Personal, &json).unwrap();
+        let kinds: Vec<&str> = detail.entries.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, vec!["user", "notice", "notice", "assistant"]);
     }
 }

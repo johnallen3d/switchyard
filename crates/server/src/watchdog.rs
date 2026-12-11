@@ -543,9 +543,13 @@ pub fn classify_stall(task: &Value, log: &Value, disrupted: bool) -> Option<Stal
     let status_msg = task["status_msg"].as_str().unwrap_or("").trim();
     let log_error = log["error"].as_str().is_some_and(|s| !s.trim().is_empty());
     let entries = log["entries"].as_array().map_or(&[][..], Vec::as_slice);
-    let last_user_idx = entries.iter().rposition(|e| e["kind"] == "user");
-    let has_user_entry = last_user_idx.is_some();
-    let turn = match last_user_idx {
+    let last_turn_idx = entries.iter().rposition(|e| {
+        e["kind"]
+            .as_str()
+            .is_some_and(switchyard_core::transcript::is_turn_start)
+    });
+    let has_turn_entry = last_turn_idx.is_some();
+    let turn = match last_turn_idx {
         Some(i) => &entries[i + 1..],
         None => &[][..],
     };
@@ -569,21 +573,21 @@ pub fn classify_stall(task: &Value, log: &Value, disrupted: bool) -> Option<Stal
     }
 
     // 1. Explicit pane error state.
-    if status == "error" && (has_user_entry || !status_msg.is_empty()) {
+    if status == "error" && (has_turn_entry || !status_msg.is_empty()) {
         return Some(StallKind::PaneError);
     }
 
     // 2. Explicit transient rate-limit / network / upstream error in status
     //    message or last assistant turn.
     if (has_transient_error(status_msg) || last_assistant.is_some_and(has_transient_error))
-        && (has_user_entry || !status_msg.is_empty())
+        && (has_turn_entry || !status_msg.is_empty())
     {
         return Some(StallKind::TransientError);
     }
 
     // Beyond explicit error messages, require a readable transcript with at
-    // least one user prompt so we never nudge an empty or unreadable session.
-    if log_error || !has_user_entry {
+    // least one turn input so we never nudge an empty or unreadable session.
+    if log_error || !has_turn_entry {
         return None;
     }
 
@@ -1145,6 +1149,22 @@ mod tests {
         assert!(!sleep_tracker.check_sleep_jump(t0, 1000));
         assert!(sleep_tracker.check_sleep_jump(t0 + Duration::from_secs(15), 1300));
         assert!(sleep_tracker.entries["w-1"].disrupted);
+    }
+
+    #[test]
+    fn interrupted_turn_after_notice_is_detected() {
+        let task = open_task("idle", "");
+        let log = json!({
+            "entries": [
+                { "kind": "user", "text": "Shepherd child" },
+                { "kind": "assistant", "text": "Waiting on child." },
+                { "kind": "notice", "text": "[switchyard] Your child task app/fix is done." }
+            ]
+        });
+        assert_eq!(
+            classify_stall(&task, &log, false),
+            Some(StallKind::InterruptedTurn)
+        );
     }
 
     fn live_working() -> HashMap<String, TabStatus> {

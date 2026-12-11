@@ -10075,6 +10075,8 @@ mod tests {
             "rex-data:preview\n-/s/agent\n{}",
             serde_json::json!({"entries": [
                 {"kind": "user", "text": "fix it"},
+                {"kind": "notice", "text": "[switchyard] From your child task app/sub: done"},
+                {"kind": "user", "text": "[switchyard] Your child task app/sub is done."},
                 {"kind": "assistant", "text": "done"},
                 {"kind": "user", "text": "now\ntest it"},
             ]})

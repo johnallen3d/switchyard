@@ -410,11 +410,14 @@ fn summarize_checks(log: &Value) -> CheckSummary {
     summary
 }
 
-/// Slice of transcript entries after the last `user` entry.
+/// Slice of transcript entries after the last `user` or `notice` entry.
 fn current_turn(entries: &[Value]) -> &[Value] {
     let mut start = 0;
     for (i, entry) in entries.iter().enumerate() {
-        if entry["kind"] == "user" {
+        if entry["kind"]
+            .as_str()
+            .is_some_and(crate::transcript::is_turn_start)
+        {
             start = i + 1;
         }
     }
@@ -1209,5 +1212,20 @@ mod tests {
         assert!(!invoked);
         assert_eq!(tags, vec![BLOCKED_ON_PROMPT]);
         assert_eq!(got, Some(saved));
+    }
+
+    #[test]
+    fn notice_entry_starts_a_new_turn_for_status_tags() {
+        let t = task("idle");
+        let log = json!({
+            "entries": [
+                { "kind": "user", "text": "Coordinate children" },
+                { "kind": "assistant", "text": "Should we use A or B?" },
+                { "kind": "notice", "text": "[switchyard] Your child task app/fix is done." },
+                { "kind": "assistant", "text": "All tests pass, ready to wrap." }
+            ]
+        });
+        let tags = classify(&t, &log);
+        assert_eq!(tags, vec![READY_TO_WRAP]);
     }
 }

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use switchyard_core::transcript::PromptQuestion;
+use switchyard_core::transcript::{self, PromptQuestion};
 use switchyard_ui::Palette;
 use switchyard_ui::draw::str_width;
 use switchyard_ui::protocol::DATA;
@@ -385,10 +385,14 @@ pub fn parse(body: &str) -> Option<Preview> {
                 .into_iter()
                 .flatten()
                 .map(|e| {
-                    (
-                        e["kind"].as_str().unwrap_or("").to_string(),
-                        e["text"].as_str().unwrap_or("").to_string(),
-                    )
+                    let text = e["text"].as_str().unwrap_or("").to_string();
+                    let raw_kind = e["kind"].as_str().unwrap_or("");
+                    let kind = if raw_kind == "user" && transcript::is_notice(&text) {
+                        "notice".to_string()
+                    } else {
+                        raw_kind.to_string()
+                    };
+                    (kind, text)
                 })
                 .collect()),
         },
@@ -424,10 +428,12 @@ pub fn tokens_label(n: u64) -> String {
 }
 
 /// The entries as lines `width` wide: John's messages after `›` on a
-/// full-width band padded a row above and below, the agent's after `●`, both drawn from markdown, its
-/// tool calls dim, one line each, and questions for John in gold. A blank line goes between
-/// turns, not between tool calls; blank lines within a turn keep the
-/// gutter, so scrollback's `{`/`}` stop only between turns.
+/// full-width band padded a row above and below, Switchyard/child notices after
+/// `↳` in subtle text without a prompt band, the agent's after `●`, all drawn
+/// from markdown, its tool calls dim, one line each, and questions for John in
+/// gold. A blank line goes between turns, not between tool calls; blank lines
+/// within a turn keep the gutter, so scrollback's `{`/`}` stop only between
+/// turns.
 ///
 /// Every line has a two-column gutter and fits the width, so scrollback
 /// can count one line per screen row.
@@ -442,6 +448,7 @@ fn render(entries: &[(String, String)], width: usize, p: &Palette) -> Drawn {
                 Style::new().fg(p.iris).add_modifier(Modifier::BOLD),
                 Style::new().fg(p.text),
             ),
+            "notice" => ("↳ ", Style::new().fg(p.foam), Style::new().fg(p.subtle)),
             "ask" => (
                 "? ",
                 Style::new().fg(p.gold).add_modifier(Modifier::BOLD),
@@ -1087,6 +1094,53 @@ mod tests {
         assert_eq!(lines[7].trim_end(), "› three");
         // A padding row copies the message it pads.
         assert_eq!(pv.source(6, 6).as_deref(), Some("three"));
+    }
+
+    #[test]
+    fn child_notices_render_distinctly_and_stay_out_of_marks_and_history() {
+        let child_msg = "[switchyard] From your child task app/fix: ready";
+        let settled = "[switchyard] Your child task app/fix is done.";
+        // Mix an explicit "notice" entry with a legacy "user"-typed notice
+        // (from an older server) to verify both paths behave identically.
+        let json = serde_json::json!({ "entries": [
+            { "kind": "user", "text": "one" },
+            { "kind": "notice", "text": child_msg },
+            { "kind": "user", "text": settled },
+            { "kind": "assistant", "text": "wrapping up" },
+            { "kind": "user", "text": "two" },
+        ]});
+        let mut pv = parse(&format!("-/s/w\n{json}")).unwrap();
+        assert_eq!(pv.user_messages(), vec!["one", "two"]);
+
+        let p = Palette::load();
+        let rendered = pv.lines(60, &p).unwrap().to_vec();
+        let plain: Vec<String> = rendered.iter().map(text).collect();
+
+        // Only John's messages ("one", "two") get scrollback section marks.
+        let nav = pv.nav();
+        assert_eq!(nav.marks.len(), 2);
+        assert_eq!(plain[nav.marks[0] + 1].trim_end(), "› one");
+        assert_eq!(plain[nav.marks[1] + 1].trim_end(), "› two");
+
+        // Notices render with `↳ ` (no overlay band) and remain copyable.
+        let first_notice = plain
+            .iter()
+            .position(|l| l.starts_with("↳ [switchyard] From your child"))
+            .expect("explicit notice should render with ↳");
+        let second_notice = plain
+            .iter()
+            .position(|l| l.starts_with("↳ [switchyard] Your child"))
+            .expect("legacy user-typed notice should normalize and render with ↳");
+        assert_ne!(rendered[first_notice].style.bg, Some(p.overlay));
+        assert_ne!(rendered[second_notice].style.bg, Some(p.overlay));
+        assert_eq!(
+            pv.source(first_notice, first_notice).as_deref(),
+            Some(child_msg)
+        );
+        assert_eq!(
+            pv.source(second_notice, second_notice).as_deref(),
+            Some(settled)
+        );
     }
 
     #[test]
