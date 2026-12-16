@@ -46,12 +46,14 @@ fn millis(d: std::time::Duration) -> u64 {
 }
 
 /// The rows and live status `host_rows.lua` (run with `status=yes`) gave for
-/// one Rex server: its W rows and B row split out of the rows the pickers
+/// one Rex server: its W, P and B rows split out of the rows the pickers
 /// read.
 #[derive(Debug, Default, PartialEq)]
 pub struct Rows {
     pub text: String,
     pub live: HashMap<String, TabStatus>,
+    /// Each pane's session and window, by block ID.
+    pub blocks: HashMap<String, (String, String)>,
     /// Panes with an agent working or blocked.
     pub busy: u32,
 }
@@ -62,6 +64,12 @@ pub fn split_rows(output: &str) -> Rows {
         if let Some(status) = line.strip_prefix("W\t") {
             let (window, status) = parse_window_status(status);
             rows.live.insert(window, status);
+        } else if let Some(pane) = line.strip_prefix("P\t") {
+            let mut f = pane.split('\t');
+            if let (Some(session), Some(window), Some(block)) = (f.next(), f.next(), f.next()) {
+                rows.blocks
+                    .insert(block.to_string(), (session.to_string(), window.to_string()));
+            }
         } else if let Some(busy) = line.strip_prefix("B\t") {
             rows.busy = busy.trim().parse().unwrap_or(0);
         } else {
@@ -290,6 +298,15 @@ impl State {
         let (mut first, rest): (Vec<&Host>, Vec<&Host>) = self.hosts.iter().partition(|h| has(h));
         first.extend(rest);
         first.into_iter().map(|h| h.name.clone()).collect()
+    }
+
+    /// Which watched host has `block`, and its session and window there, from
+    /// the hosts' last rows.
+    pub fn block_tab(&self, block: &str) -> Option<(String, String, String)> {
+        self.hosts.iter().find_map(|h| {
+            let (session, window) = h.rows.blocks.get(block)?;
+            Some((h.name.clone(), session.clone(), window.clone()))
+        })
     }
 
     /// Every host's live status, by window.
@@ -915,6 +932,22 @@ mod tests {
         );
         assert_eq!(s.hosts_for_session("session:x"), ["miller", "local"]);
         assert_eq!(s.hosts_for_session("session:y"), ["local", "miller"]);
+    }
+
+    #[test]
+    fn block_tab_finds_a_pane_from_the_rows() {
+        let mut s = State::default();
+        s.set_hosts(&["local".into(), "miller".into()]);
+        let rows = split_rows(
+            "S\tmiller\tmiller\tsession:x\tproj\nT\twindow:a\tidle\tname\t~\nP\tsession:x\twindow:a\tblock:1\n",
+        );
+        assert!(!rows.text.contains("P\t"));
+        s.set_rows("miller", rows, Instant::now());
+        assert_eq!(
+            s.block_tab("block:1"),
+            Some(("miller".into(), "session:x".into(), "window:a".into()))
+        );
+        assert_eq!(s.block_tab("block:2"), None);
     }
 
     #[test]

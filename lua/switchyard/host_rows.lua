@@ -4,8 +4,9 @@
 -- script path and one like 6e6173 as a number, so the script looks up $HOME
 -- and hex-encodes the label itself.) With `status=yes`, as switchyard-server
 -- runs it, each tab's T row is followed by a W row with its agent status in
--- full, for the task registry, and a final B row counts the host's busy
--- panes, for choosing a host (see the end).
+-- full, for the task registry, P rows place each of its panes, for
+-- switchyard-server to find a caller's tab without asking Rex, and a final
+-- B row counts the host's busy panes, for choosing a host (see the end).
 local terminal = "com.superlogical.terminal"
 local server, host = rex, rex.args.host
 local home = host == "local" and rex.exec({ "sh", "-c", 'printf %s "$HOME"' }).stdout or ""
@@ -29,12 +30,11 @@ do
     local tabs = {}
     groups[#groups + 1] = { session = session, tabs = tabs, host = host, target = target }
     for _, window in ipairs(view.windows or {}) do
-      local blocks = {}
+      local blocks, panes = {}, {}
       for _, layer in ipairs(window.layers or {}) do
-        if layer.kind == "tiled" then
-          for _, block in ipairs(layer.blocks or {}) do
-            blocks[#blocks + 1] = block.block_id
-          end
+        for _, block in ipairs(layer.blocks or {}) do
+          panes[#panes + 1] = block.block_id
+          if layer.kind == "tiled" then blocks[#blocks + 1] = block.block_id end
         end
       end
       local block_id = blocks[1]
@@ -75,7 +75,9 @@ do
           dir = "~" .. dir:sub(#home + 1)
         end
       end
-      tabs[#tabs + 1] = { window_id = window.window_id, name = name, dir = dir, state = state, best = best or {} }
+      tabs[#tabs + 1] = {
+        window_id = window.window_id, name = name, dir = dir, state = state, best = best or {}, panes = panes,
+      }
     end
   end
 end
@@ -83,7 +85,9 @@ end
 -- The tabs picker draws the rows; see its source for the format. A W row
 -- is WINDOW_ID, STATE, UPDATED_AT (RFC 3339) and MSG, empty for a tab with
 -- no status, as the registry's status fields want them (see
--- crates/core/src/tasks.rs). The B row is the busy pane count.
+-- crates/core/src/tasks.rs). A P row is SESSION_ID, WINDOW_ID and BLOCK_ID
+-- for each of the tab's panes, floating ones too. The B row is the busy pane
+-- count.
 local function clean(s) return (tostring(s or ""):gsub("[\t\r\n]", " ")) end
 local lines = {}
 for _, group in ipairs(groups) do
@@ -99,6 +103,9 @@ for _, group in ipairs(groups) do
       lines[#lines + 1] = table.concat({
         "W", tab.window_id, clean(tab.best.state), clean(tab.best.updated_at), clean(tab.best.msg),
       }, "\t")
+      for _, block_id in ipairs(tab.panes) do
+        lines[#lines + 1] = table.concat({ "P", session.session_id, tab.window_id, block_id }, "\t")
+      end
     end
   end
 end

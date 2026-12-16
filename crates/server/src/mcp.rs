@@ -1683,44 +1683,79 @@ struct Tab {
 }
 
 /// Where `block` is, from the first of `hosts` (Rex server names, `local`
-/// for this one) that has it.
+/// for this one) that has it, asking each host's Rex server. A host that
+/// fails other than by not having the block (a timeout, say) is logged and
+/// asked once more.
 fn block_window(hosts: &[String], block: &str) -> Option<Tab> {
     hosts.iter().find_map(|host| {
-        let mut cmd = switchyard_core::rex::rex_command();
-        if host != "local" {
-            cmd.args(["-S", host]);
-        }
-        let out = cmd
-            .args(["--timeout", "3s", "block", "inspect", block, "--json"])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()
-            .filter(|o| o.status.success())?;
-        let info: Value = serde_json::from_slice(&out.stdout).ok()?;
+        let out = (0..2).find_map(|_| {
+            let mut cmd = switchyard_core::rex::rex_command();
+            if host != "local" {
+                cmd.args(["-S", host]);
+            }
+            let out = cmd
+                .args(["--timeout", "5s", "block", "inspect", block, "--json"])
+                .stdin(std::process::Stdio::null())
+                .output();
+            match out {
+                Ok(o) if o.status.success() => Some(Some(o.stdout)),
+                Ok(o) if String::from_utf8_lossy(&o.stderr).contains("not found") => Some(None),
+                Ok(o) => {
+                    let err = String::from_utf8_lossy(&o.stderr);
+                    crate::log(&format!(
+                        "mcp: {host}: block inspect {block}: {}",
+                        err.trim()
+                    ));
+                    None
+                }
+                Err(e) => {
+                    crate::log(&format!("mcp: {host}: block inspect {block}: {e}"));
+                    None
+                }
+            }
+        })??;
+        let info: Value = serde_json::from_slice(&out).ok()?;
         let window = info["block"]["window_id"]
             .as_str()
             .filter(|w| !w.is_empty())?;
         Some(Tab {
-            host: if host == "local" {
-                local_label()
-            } else {
-                host.clone()
-            },
+            host: host_label(host),
             session: info["session_id"].as_str().unwrap_or("").to_string(),
             window: window.to_string(),
         })
     })
 }
 
+/// A watched host's Rex label: `local` is this machine's.
+fn host_label(host: &str) -> String {
+    if host == "local" {
+        local_label()
+    } else {
+        host.to_string()
+    }
+}
+
 /// Where the caller's block is, from the given session and block (see
-/// `parent_location`).
+/// `parent_location`): from the watchers' rows, or asking the Rex servers
+/// when the rows don't have it (yet).
 fn caller_tab(endpoint: &Endpoint, session: Option<&str>, block: Option<&str>) -> Option<Tab> {
     let block = block?;
-    let hosts = endpoint
-        .shared
-        .lock()
-        .hosts_for_session(session.unwrap_or(""));
+    let cached = {
+        let state = endpoint.shared.lock();
+        state
+            .block_tab(block)
+            .ok_or_else(|| state.hosts_for_session(session.unwrap_or("")))
+    };
+    let hosts = match cached {
+        Ok((host, session, window)) => {
+            return Some(Tab {
+                host: host_label(&host),
+                session,
+                window,
+            });
+        }
+        Err(hosts) => hosts,
+    };
     let found = block_window(&hosts, block);
     if found.is_none() {
         crate::log(&format!("mcp: no Rex server has block {block}"));
@@ -1934,6 +1969,24 @@ fn spawn(args: &Value, caller: &Caller, endpoint: &Endpoint) -> Result<Value, St
     let has_spawn_parent = !matches!(spawn_parent, SpawnParent::None);
     // Validate explicit checkpoint argument before touching the catalog.
     let _ = resolve_spawn_checkpoint(args, has_spawn_parent, notify, true)?;
+    // The spawner's tab, for nesting, notices and message_parent. A child
+    // launched without it would be silently orphaned, so fail instead, before
+    // taking a round-robin turn or routing.
+    let parent_tab;
+    let parent = match spawn_parent {
+        SpawnParent::None => None,
+        SpawnParent::Rex { session, block } => {
+            parent_tab = caller_tab(endpoint, session, Some(block))
+                .ok_or_else(|| format!("no Rex server has parent block {block}"))?;
+            Some(Parent::Rex {
+                host: &parent_tab.host,
+                session: &parent_tab.session,
+                window: &parent_tab.window,
+                notify,
+            })
+        }
+        SpawnParent::Callback { url, label } => Some(Parent::Callback { url, label, notify }),
+    };
     // Catalog projects only: a folder outside it would need its host's
     // checkout, which a remote caller can't see.
     let projects = catalog()?;
@@ -1956,22 +2009,6 @@ fn spawn(args: &Value, caller: &Caller, endpoint: &Endpoint) -> Result<Value, St
             WorkersAiClient::from_env_for_routing().map(|c| c.score_complexity(p, wi))
         });
     let harness = routing.harness.as_str();
-    let parent_tab;
-    let parent = match spawn_parent {
-        SpawnParent::None => None,
-        SpawnParent::Rex { session, block } => {
-            // The spawner's tab, so the picker can nest the task under it. Not
-            // finding it only costs the nesting.
-            parent_tab = caller_tab(endpoint, session, Some(block));
-            parent_tab.as_ref().map(|tab| Parent::Rex {
-                host: &tab.host,
-                session: &tab.session,
-                window: &tab.window,
-                notify,
-            })
-        }
-        SpawnParent::Callback { url, label } => Some(Parent::Callback { url, label, notify }),
-    };
     let checkpoint = if parent.is_some() {
         resolve_spawn_checkpoint(args, true, notify, found.worktree)?
     } else {
@@ -2698,6 +2735,65 @@ mod tests {
                 .unwrap()
                 .contains("both parent_block and parent_url")
         );
+    }
+
+    #[test]
+    fn caller_tab_finds_the_block_in_the_watchers_rows() {
+        let e = endpoint();
+        e.shared.update(|s| {
+            s.set_hosts(&["local".into(), "miller".into()]);
+            let now = std::time::Instant::now();
+            s.set_rows(
+                "local",
+                crate::state::split_rows("P\tsession:l\twindow:l\tblock:l\n"),
+                now,
+            );
+            s.set_rows(
+                "miller",
+                crate::state::split_rows("P\tsession:m\twindow:m\tblock:m\n"),
+                now,
+            )
+        });
+        assert_eq!(
+            caller_tab(&e, None, Some("block:m")),
+            Some(Tab {
+                host: "miller".into(),
+                session: "session:m".into(),
+                window: "window:m".into(),
+            })
+        );
+        assert_eq!(
+            caller_tab(&e, Some("session:l"), Some("block:l")),
+            Some(Tab {
+                host: local_label(),
+                session: "session:l".into(),
+                window: "window:l".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn spawn_fails_when_the_parent_block_is_nowhere() {
+        // No watched hosts: the lookup misses without asking any Rex server.
+        let e = endpoint();
+        let call = |args: Value| {
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "spawn_task", "arguments": args } })
+            .to_string()
+        };
+        let base = json!({ "project": "switchyard", "name": "test", "prompt": "hi" });
+        let mut explicit = base.clone();
+        explicit["parent_block"] = "block:gone".into();
+        let mut header = post(&call(base));
+        header.caller.block = Some("block:gone".into());
+        for req in [post(&call(explicit)), header] {
+            let reply = route(&req, &e).1.unwrap();
+            assert_eq!(reply["result"]["isError"], true);
+            assert_eq!(
+                reply["result"]["content"][0]["text"],
+                "no Rex server has parent block block:gone"
+            );
+        }
     }
 
     #[test]
