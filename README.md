@@ -150,12 +150,20 @@ are refused.
 | Tool             | Does                                                     |
 | ---------------- | -------------------------------------------------------- |
 | `list_tasks`     | Open tasks with live agent status                        |
-| `list_projects`  | Catalog projects that `spawn_task` accepts               |
+| `list_projects`  | Catalog projects that `spawn_task` accepts, grouped by profile, with defaults and recents |
+| `list_work_items`| A project's open cards or issues                         |
 | `spawn_task`     | Start a task: catalog project, name, prompt, harness     |
 | `read_task`      | Status, fast triage `status_tags`, and transcript entries (`entries: 0` for summary only) |
 | `message_task`   | Type text into the agent's tab (not while it's blocked)  |
 | `message_parent` | From a spawned task: send text to its spawner (Rex tab or callback URL) |
 | `stop_task`      | Archive (refused with uncommitted changes; optional `handoff`) |
+
+Launch UIs (the spawn picker, Marvin's launch sheet) follow one order:
+**project → work item (optional) → prompt → host/harness/model → spawn**.
+`list_projects` gives the projects (`groups` by profile, `recent` first),
+each with its `hosts` and its profile's `default_harness` (a pool's current
+turn, peeked; `rotating` when it changes per spawn); `list_work_items`
+gives the work items; `spawn_task` launches.
 
 Tasks are named `PROJECT/NAME`. `spawn_task` records the calling agent as
 the new task's parent when it knows how to reach it:

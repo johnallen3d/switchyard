@@ -56,6 +56,25 @@ pub fn load_tasks() -> Result<Vec<serde_json::Value>, String> {
     load_at(&tasks_path())
 }
 
+/// The projects of registry records `tasks`, ended ones included, most
+/// recently spawned first, each once.
+#[must_use]
+pub fn recent_projects(tasks: &[serde_json::Value]) -> Vec<String> {
+    let mut spawned: Vec<(u64, &str)> = tasks
+        .iter()
+        .filter_map(|t| Some((t["created_at"].as_u64()?, t["project"].as_str()?)))
+        .filter(|(_, project)| !project.is_empty())
+        .collect();
+    spawned.sort_by_key(|s| std::cmp::Reverse(s.0));
+    let mut out: Vec<String> = Vec::new();
+    for (_, project) in spawned {
+        if !out.iter().any(|p| p == project) {
+            out.push(project.to_string());
+        }
+    }
+    out
+}
+
 fn load_at(path: &Path) -> Result<Vec<serde_json::Value>, String> {
     read_at(path).map(|(tasks, _)| tasks)
 }
@@ -1653,6 +1672,16 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    #[test]
+    fn recent_projects_are_newest_first_once_each_including_ended() {
+        let tasks = [
+            serde_json::json!({"project":"a", "created_at":10}),
+            serde_json::json!({"project":"b", "created_at":30, "ended_at":40}),
+            serde_json::json!({"project":"a", "created_at":20}),
+            serde_json::json!({"project":"c"}),
+        ];
+        assert_eq!(recent_projects(&tasks), ["b", "a"]);
+    }
     #[test]
     fn inbox_state_saved_during_a_check_survives_it() {
         let mut tasks = vec![

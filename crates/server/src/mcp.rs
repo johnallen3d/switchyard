@@ -10,7 +10,9 @@
 //! it through DNS rebinding.
 //!
 //! Tools (see `tools`) wrap core: `list_tasks` (the snapshot's open tasks
-//! with live agent status), `list_projects` (`hosts::catalog`), `spawn_task`
+//! with live agent status), `list_projects` (`hosts::catalog` grouped by
+//! profile, with each one's peeked default and the registry's recent
+//! projects), `list_work_items` (`items::list_open`), `spawn_task`
 //! (`launch_text`), `read_task` (`transcript`), `message_task`
 //! (`actions::message`), `message_parent` (`notices::send`, to the agent that
 //! spawned the caller's task), `stop_task` (a plain archive cascading to open
@@ -49,17 +51,17 @@ use switchyard_core::checkpoint::Checkpoint;
 use switchyard_core::hosts::{Project, catalog};
 use switchyard_core::launch::{Parent, Placement, launch_text};
 use switchyard_core::naming::{
-    HARNESSES, default_harness, harness_spec, models, name_char, next_default_harness,
-    split_harness,
+    HARNESSES, default_harness, default_harness_rotating, harness_spec, models, name_char,
+    next_default_harness, split_harness,
 };
 use switchyard_core::rex::{local_label, now};
 use switchyard_core::tasks::{
-    in_window, live_tasks, load_tasks, record_nudge, set_checkpoint, set_handoff,
+    in_window, live_tasks, load_tasks, recent_projects, record_nudge, set_checkpoint, set_handoff,
 };
 use switchyard_core::workers_ai::{
     ComplexityScore, TriageResult, WorkersAiClient, route_harness_for_tier,
 };
-use switchyard_core::{actions, status_tags, transcript};
+use switchyard_core::{actions, items, status_tags, transcript};
 
 use crate::api;
 use crate::notices;
@@ -89,7 +91,7 @@ const THREAD_MAX: usize = atuin::MAX_THREAD_ENTRIES;
 const INSTRUCTIONS: &str = "Switchyard runs agent tasks: each is an agent (claude, pi or agy, the Antigravity CLI) in a Rex tab, \
 working in a Git worktree of a catalog project on one of John's hosts. Tasks are named PROJECT/NAME. \
 list_tasks shows the open ones with live status (working, idle, blocked on a prompt, scheduled to resume itself by a timer or background job, at wake_at when known, and watchdog retry info when active; pass include_suspended: true to also list explicitly suspended tasks). \
-list_projects shows the catalog projects you can spawn into; \
+list_projects shows the catalog projects you can spawn into (grouped by profile, with defaults and recent projects); list_work_items lists a project's open cards or issues; \
 spawn_task starts a task with a first prompt; read_task shows fast status_tags (e.g. ready-to-wrap, blocked-on-auth, stuck-in-clippy, needs-decision, suspended) and what its agent has been saying (pass entries: 0 for compact triage without raw transcript entries); \
 message_task types text into its tab; stop_task archives it and its open clean child tasks (refused while it has uncommitted changes, an active system-config deployment layer, or open linked Fizzy cards unless allow_open_cards is true; accepts an optional handoff summary); \
 suspend_task parks an open task (closing its Rex tab while preserving its worktree, uncommitted files, and agent session for later resume_task); \
@@ -484,6 +486,9 @@ fn handle(message: &Value, caller: &Caller, endpoint: &Endpoint) -> Option<Value
     Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
 }
 
+// A flat table of tool schemas: splitting it to fit the line limit would
+// only scatter one declarative list.
+#[allow(clippy::too_many_lines)]
 fn tools() -> Value {
     let task =
         json!({ "type": "string", "description": "The task, as PROJECT/NAME (see list_tasks)." });
@@ -505,8 +510,20 @@ fn tools() -> Value {
         },
         {
             "name": "list_projects",
-            "description": "List the configured catalog projects that spawn_task accepts, plus available harnesses and models.",
+            "description": "List the configured catalog projects that spawn_task accepts, in catalog order, each with its hosts and its profile's default_harness (a round-robin pool's current turn, not taken; rotating is true for a pool), plus groups (project names by profile, as the spawn picker groups them), recent (projects most recently spawned into first, archived tasks included), and available harnesses and models.",
             "inputSchema": { "type": "object", "properties": {} },
+            "annotations": { "readOnlyHint": true },
+        },
+        {
+            "name": "list_work_items",
+            "description": "List a catalog project's open work items: the open cards on its Fizzy board or open issues in its GitHub repo, whichever its tracker uses. Pass an item's url as spawn_task's work_item.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "Catalog project: its name (the folder name) or path (see list_projects)." },
+                },
+                "required": ["project"],
+            },
             "annotations": { "readOnlyHint": true },
         },
         {
@@ -774,7 +791,12 @@ fn call(name: &str, args: &Value, caller: &Caller, endpoint: &Endpoint) -> Resul
             }
             Ok(json!({ "tasks": listed }))
         }
-        "list_projects" => Ok(projects_list(&catalog()?, default_harness)),
+        "list_projects" => Ok(projects_list(
+            &catalog()?,
+            default_harness_rotating,
+            &recent_projects(&load_tasks()?),
+        )),
+        "list_work_items" => work_items(find_project(&catalog()?, str_arg(args, "project")?)?),
         "spawn_task" => spawn(args, caller, endpoint),
         "read_task" => {
             let wanted = args["entries"].as_u64().map_or(READ_DEFAULT, |n| {
@@ -1526,28 +1548,50 @@ fn summary(task: &Value, open: &[Value]) -> Value {
     out
 }
 
-/// Response payload for `list_projects`.
-fn projects_list(projects: &[Project], harness: impl Fn(&str) -> String) -> Value {
+/// Response payload for `list_projects`: `harness` gives a profile's
+/// default and whether it rotates; `recent` is the registry's projects,
+/// newest first, of which only catalog ones are listed.
+fn projects_list(
+    projects: &[Project],
+    harness: impl Fn(&str) -> (String, bool),
+    recent: &[String],
+) -> Value {
     let harnesses: serde_json::Map<String, Value> = HARNESSES
         .iter()
         .map(|&h| (h.to_string(), json!(&models(h)[1..])))
         .collect();
+    let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
+    for p in projects {
+        match groups.iter_mut().find(|(profile, _)| *profile == p.profile) {
+            Some((_, names)) => names.push(&p.name),
+            None => groups.push((&p.profile, vec![&p.name])),
+        }
+    }
     json!({
         "projects": projects
             .iter()
-            .map(|p| project_summary(p, &harness(&p.profile)))
+            .map(|p| project_summary(p, harness(&p.profile)))
+            .collect::<Vec<_>>(),
+        "groups": groups
+            .iter()
+            .map(|(profile, names)| json!({ "profile": profile, "projects": names }))
+            .collect::<Vec<_>>(),
+        "recent": recent
+            .iter()
+            .filter(|r| projects.iter().any(|p| &p.name == *r))
             .collect::<Vec<_>>(),
         "harnesses": harnesses,
     })
 }
 
 /// What a caller needs of a catalog project.
-fn project_summary(project: &Project, default_harness: &str) -> Value {
+fn project_summary(project: &Project, (default_harness, rotating): (String, bool)) -> Value {
     let mut out = json!({
         "name": project.name,
         "path": project.path,
         "profile": project.profile,
         "default_harness": default_harness,
+        "rotating": rotating,
         "worktree": project.worktree,
     });
     if !project.hosts.is_empty() {
@@ -1557,6 +1601,34 @@ fn project_summary(project: &Project, default_harness: &str) -> Value {
         out["tracker"] = json!(project.tracker);
     }
     out
+}
+
+/// The catalog project named by `wanted`, its name or path.
+fn find_project<'a>(projects: &'a [Project], wanted: &str) -> Result<&'a Project, String> {
+    projects
+        .iter()
+        .find(|p| p.name == wanted || p.path == wanted)
+        .ok_or_else(|| format!("{wanted} is not a catalog project (see list_projects)"))
+}
+
+/// Response payload for `list_work_items`: `project`'s open cards or issues.
+fn work_items(project: &Project) -> Result<Value, String> {
+    let open = items::list_open(project)?;
+    Ok(json!({
+        "noun": open.noun,
+        "items": open
+            .items
+            .iter()
+            .map(|i| json!({
+                "number": i.number,
+                "title": i.title,
+                "url": i.url,
+                "created": i.created,
+                "labels": i.labels,
+                "assignees": i.assignees,
+            }))
+            .collect::<Vec<_>>(),
+    }))
 }
 
 /// The open task `wanted` names (see `find_task`) alongside the open task
@@ -1990,10 +2062,7 @@ fn spawn(args: &Value, caller: &Caller, endpoint: &Endpoint) -> Result<Value, St
     // Catalog projects only: a folder outside it would need its host's
     // checkout, which a remote caller can't see.
     let projects = catalog()?;
-    let found = projects
-        .iter()
-        .find(|p| p.name == project || p.path == project)
-        .ok_or_else(|| format!("{project} is not a catalog project (see list_projects)"))?;
+    let found = find_project(&projects, project)?;
     let work_item = opt_arg(args, "work_item");
     let (harness, model) = (opt_arg(args, "harness"), opt_arg(args, "model"));
     // Only a spawn that asks for nothing takes the profile's round-robin
@@ -2843,7 +2912,7 @@ mod tests {
     }
 
     #[test]
-    fn lists_eleven_tools() {
+    fn lists_twelve_tools() {
         let e = endpoint();
         let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
         let reply = route(&post(&body.to_string()), &e).1.unwrap();
@@ -2854,6 +2923,7 @@ mod tests {
             [
                 "list_tasks",
                 "list_projects",
+                "list_work_items",
                 "spawn_task",
                 "read_task",
                 "message_task",
@@ -2979,10 +3049,14 @@ mod tests {
             "agy": &models("agy")[1..],
         });
         assert_eq!(
-            projects_list(&[full, minimal, in_place], |profile| match profile {
-                "personal" => "agy:gemini-4-neon".into(),
-                _ => "claude".into(),
-            }),
+            projects_list(
+                &[full, minimal, in_place],
+                |profile| match profile {
+                    "personal" => ("agy:gemini-4-neon".into(), true),
+                    _ => ("claude".into(), false),
+                },
+                &["notes".into(), "gone".into(), "switchyard".into()],
+            ),
             json!({
                 "projects": [
                     {
@@ -2990,6 +3064,7 @@ mod tests {
                         "path": "~/dev/src/playground/switchyard",
                         "profile": "personal",
                         "default_harness": "agy:gemini-4-neon",
+                        "rotating": true,
                         "worktree": true,
                         "hosts": ["omarchy", "config"],
                         "tracker": "fizzy:6284043/board-1",
@@ -2999,6 +3074,7 @@ mod tests {
                         "path": "~/dev/src/rex",
                         "profile": "work",
                         "default_harness": "claude",
+                        "rotating": false,
                         "worktree": true,
                     },
                     {
@@ -3006,16 +3082,22 @@ mod tests {
                         "path": "~/notes",
                         "profile": "personal",
                         "default_harness": "agy:gemini-4-neon",
+                        "rotating": true,
                         "worktree": false,
                         "hosts": ["omarchy"],
                     },
                 ],
+                "groups": [
+                    { "profile": "personal", "projects": ["switchyard", "notes"] },
+                    { "profile": "work", "projects": ["rex"] },
+                ],
+                "recent": ["notes", "switchyard"],
                 "harnesses": expected_harnesses,
             })
         );
         assert_eq!(
-            projects_list(&[], |_| "claude".into()),
-            json!({ "projects": [], "harnesses": expected_harnesses })
+            projects_list(&[], |_| ("claude".into(), false), &[]),
+            json!({ "projects": [], "groups": [], "recent": [], "harnesses": expected_harnesses })
         );
     }
 

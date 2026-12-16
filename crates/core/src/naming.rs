@@ -79,6 +79,19 @@ pub fn default_harness(profile: &str) -> String {
     }
 }
 
+/// `default_harness`, and whether `profile`'s default is a round-robin pool
+/// (more than one entry), so the default shown changes as work is spawned.
+#[must_use]
+pub fn default_harness_rotating(profile: &str) -> (String, bool) {
+    match crate::config::read() {
+        Ok(config) => (
+            default_harness_in(&config.harnesses, profile),
+            harness_pool_in(&config.harnesses, profile).len() > 1,
+        ),
+        Err(_) => (HARNESSES[0].to_string(), false),
+    }
+}
+
 /// `default_harness` under `harnesses`, a config's `[harnesses]` table.
 #[must_use]
 pub fn default_harness_in<S: std::hash::BuildHasher>(
