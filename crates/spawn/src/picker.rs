@@ -53,7 +53,7 @@ use switchyard_core::naming::{
 };
 use switchyard_core::prompts::prune_prompts;
 use switchyard_core::rex::{local_label, log, rex_command, select};
-use switchyard_core::server;
+use switchyard_core::{server, tasks};
 use switchyard_ui::Palette;
 use switchyard_ui::chrome;
 use switchyard_ui::draw::{self, cells, delete_word, highlight, pill, str_width};
@@ -68,8 +68,12 @@ use switchyard_ui::toast::{self, Toast};
 const SUGGEST_AFTER: Duration = Duration::from_millis(500);
 
 const ICON_REPO: &str = "\u{f0ea0}"; // nf-md-source_repository
+const ICON_RECENT: &str = "\u{f02da}"; // nf-md-history
 const ICON_GROUP: &str = "\u{f024b}"; // nf-md-folder_multiple
 const ICON_FOLDER: &str = "\u{f024b}"; // nf-md-folder
+
+/// Maximum catalog projects shown in the top "recent" group.
+const RECENT_LIMIT: usize = 5;
 
 /// What the picker prepares: a plain session in a folder, or agent work.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -110,8 +114,10 @@ const PROMPT_CHROME_ROWS: u16 = prompt_box::CHROME_ROWS;
 /// The most rows the work item menu shows at once.
 const ITEM_MENU_ROWS: u16 = 8;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Item {
+    Recent,
+    RecentProject(usize),
     Group(usize),
     Project(usize),
     /// The header of the listed host's folders.
@@ -120,7 +126,27 @@ enum Item {
 }
 
 fn selectable(i: &Item) -> bool {
-    matches!(i, Item::Project(_) | Item::Folder(_))
+    matches!(
+        i,
+        Item::RecentProject(_) | Item::Project(_) | Item::Folder(_)
+    )
+}
+
+/// Map `names` (from `tasks::recent_projects`) to catalog project indexes,
+/// preserving order, skipping non-catalog names, capped at `RECENT_LIMIT`.
+fn resolve_recent(projects: &[Project], names: &[String]) -> Vec<usize> {
+    let mut out = Vec::new();
+    for name in names {
+        if let Some(i) = projects.iter().position(|p| p.name == *name)
+            && !out.contains(&i)
+        {
+            out.push(i);
+            if out.len() >= RECENT_LIMIT {
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// Name and path (or folder display) hits for a row's fields.
@@ -230,11 +256,21 @@ impl Default for Suggestion {
     }
 }
 
+/// Recently spawned catalog projects (in `tasks::recent_projects` order,
+/// capped at `RECENT_LIMIT`), plus the in-flight remote fetch when running
+/// away from the control plane.
+#[derive(Default)]
+struct Recent {
+    projects: Vec<usize>,
+    rx: Option<Receiver<Vec<String>>>,
+}
+
 struct App {
     p: Palette,
     kind: Kind,
     projects: Vec<Project>,
     groups: Vec<String>,
+    recent: Recent,
     /// Host chip order: `auto` first, then this host, the config host, and
     /// the dev hosts.
     hosts: Vec<String>,
@@ -342,6 +378,7 @@ impl App {
             kind,
             projects,
             groups,
+            recent: Recent::default(),
             hosts,
             host: 0,
             here,
@@ -387,9 +424,38 @@ impl App {
             started: Instant::now(),
         };
         app.load_defaults();
+        app.load_recent();
         app.load_listed();
         app.refilter();
         app
+    }
+
+    /// Recently spawned catalog projects (newest first, archived included):
+    /// read from the local registry on the control plane, or fetched from
+    /// the remote control plane's snapshot in the background.
+    fn load_recent(&mut self) {
+        if server::remote_url().is_some() {
+            let (tx, rx) = mpsc::channel();
+            self.recent.rx = Some(rx);
+            std::thread::spawn(move || match server::snapshot() {
+                Ok(snap) => {
+                    let names = snap["tasks"]
+                        .as_array()
+                        .map(|list| tasks::recent_projects(list))
+                        .unwrap_or_default();
+                    let _ = tx.send(names);
+                }
+                Err(e) => log(&format!("recent projects: {e}")),
+            });
+            return;
+        }
+        match tasks::load_tasks() {
+            Ok(list) => {
+                self.recent.projects =
+                    resolve_recent(&self.projects, &tasks::recent_projects(&list));
+            }
+            Err(e) => log(&format!("recent projects: {e}")),
+        }
     }
 
     /// Each profile's default from the config: a pool's current turn peeked
@@ -795,6 +861,18 @@ impl App {
             Some(Err(TryRecvError::Empty)) | None => {}
         }
         let mut changed = false;
+        match self.recent.rx.as_ref().map(Receiver::try_recv) {
+            Some(Ok(names)) => {
+                self.recent.rx = None;
+                let recent = resolve_recent(&self.projects, &names);
+                if recent != self.recent.projects {
+                    self.recent.projects = recent;
+                    changed = true;
+                }
+            }
+            Some(Err(TryRecvError::Disconnected)) => self.recent.rx = None,
+            Some(Err(TryRecvError::Empty)) | None => {}
+        }
         while let Ok((host, r)) = self.rx.try_recv() {
             let load = match r {
                 Ok(text) => Load::Ready(folders::parse(&text)),
@@ -899,7 +977,7 @@ impl App {
 
     fn project(&self) -> Option<&Project> {
         match self.highlighted() {
-            Some(Item::Project(i)) => self.projects.get(i),
+            Some(Item::RecentProject(i) | Item::Project(i)) => self.projects.get(i),
             _ => None,
         }
     }
@@ -933,6 +1011,16 @@ impl App {
         let pattern = Pattern::parse(&self.query, CaseMatching::Smart, Normalization::Smart);
         let filtering = !self.query.trim().is_empty();
         let mut best: Option<(u32, Item)> = None;
+        if !filtering && !self.recent.projects.is_empty() {
+            self.rows.push(Item::Recent);
+            self.rows.extend(
+                self.recent
+                    .projects
+                    .iter()
+                    .copied()
+                    .map(Item::RecentProject),
+            );
+        }
         for g in 0..self.groups.len() {
             let mut matched = Vec::new();
             for i in 0..self.projects.len() {
@@ -1578,30 +1666,23 @@ impl App {
         // the kind.
         let folder_ok = self.kind == Kind::Session;
         match item {
+            Item::Recent => {
+                self.draw_group_row(
+                    f,
+                    row,
+                    edge,
+                    ICON_RECENT,
+                    "recent",
+                    self.recent.projects.len(),
+                );
+            }
             Item::Group(index) => {
                 let group = &self.groups[*index];
                 let count = self.projects.iter().filter(|x| &x.profile == group).count();
-                let spans = vec![
-                    edge,
-                    Span::styled(ICON_GROUP, Style::new().fg(p.subtle).bg(bg)),
-                    Span::styled("  ", Style::new().bg(bg)),
-                    Span::styled(
-                        group.clone(),
-                        Style::new().fg(p.text).bg(bg).add_modifier(Modifier::BOLD),
-                    ),
-                ];
-                f.render_widget(Line::from(spans), row);
-                let text = format!("{count} project{}", if count == 1 { "" } else { "s" });
-                let mut right = pill(
-                    vec![Span::styled(text, Style::new().fg(p.subtle))],
-                    p.overlay,
-                    bg,
-                );
-                right.push(Span::styled(" ", Style::new().bg(bg)));
-                f.render_widget(Line::from(right).right_aligned(), row);
+                self.draw_group_row(f, row, edge, ICON_GROUP, group, count);
             }
             Item::Folders => self.draw_folders_row(f, row),
-            Item::Project(_) => {
+            Item::RecentProject(_) | Item::Project(_) => {
                 self.draw_project_row(f, row, item, selected, last, RowLook { edge, bg, hl });
             }
             Item::Folder(j) => {
@@ -1632,6 +1713,38 @@ impl App {
                 f.render_widget(Line::from(spans), row);
             }
         }
+    }
+
+    /// A group header row ("recent" or a profile group) with its project count.
+    fn draw_group_row(
+        &self,
+        f: &mut Frame,
+        row: Rect,
+        edge: Span<'static>,
+        icon: &str,
+        label: &str,
+        count: usize,
+    ) {
+        let p = &self.p;
+        let bg = edge.style.bg.unwrap_or(p.base);
+        let spans = vec![
+            edge,
+            Span::styled(icon, Style::new().fg(p.subtle).bg(bg)),
+            Span::styled("  ", Style::new().bg(bg)),
+            Span::styled(
+                label,
+                Style::new().fg(p.text).bg(bg).add_modifier(Modifier::BOLD),
+            ),
+        ];
+        f.render_widget(Line::from(spans), row);
+        let text = format!("{count} project{}", if count == 1 { "" } else { "s" });
+        let mut right = pill(
+            vec![Span::styled(text, Style::new().fg(p.subtle))],
+            p.overlay,
+            bg,
+        );
+        right.push(Span::styled(" ", Style::new().bg(bg)));
+        f.render_widget(Line::from(right).right_aligned(), row);
     }
 
     /// The header over a host's folders: where they are listed from and how
@@ -1680,7 +1793,7 @@ impl App {
         last: bool,
         look: RowLook,
     ) {
-        let Item::Project(index) = item else {
+        let (Item::RecentProject(index) | Item::Project(index)) = item else {
             return;
         };
         let RowLook { edge, bg, hl } = look;
@@ -2307,6 +2420,7 @@ fn picker_loop(term: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
         term.draw(|f| app.draw(f))?;
         app.report()?;
         let wait = if app.waiting()
+            || app.recent.rx.is_some()
             || app.listing_items()
             || app.suggesting()
             || app.note.as_ref().is_some_and(Toast::is_progress)
@@ -2409,6 +2523,7 @@ mod tests {
         app.defaults.clear();
         app.rotating.clear();
         app.defaults_rx = None;
+        app.recent = Recent::default();
         app.refilter();
         app
     }
@@ -2796,5 +2911,67 @@ mod tests {
             app.pick(),
             format!("session/{}/{}", hex("picker-host"), hex("/repos/local"))
         );
+    }
+
+    #[test]
+    fn recent_projects_appear_first_capped_and_hidden_while_filtering() {
+        let project = |profile: &str, name: &str| Project {
+            profile: profile.into(),
+            path: format!("~/catalog/{name}"),
+            clone_url: "unused".into(),
+            name: name.into(),
+            hosts: vec![],
+            tracker: String::new(),
+            worktree: true,
+        };
+        let mut app = App::new(
+            Kind::Agent,
+            vec![
+                project("personal", "alpha"),
+                project("personal", "beta"),
+                project("personal", "gamma"),
+                project("work", "delta"),
+                project("work", "epsilon"),
+                project("work", "zeta"),
+            ],
+            "config-host".into(),
+            String::new(),
+            vec![],
+        );
+        app.loads.insert(app.here.clone(), Load::Ready(vec![]));
+        let registry = vec![
+            serde_json::json!({ "project": "alpha", "created_at": 100 }),
+            serde_json::json!({ "project": "zeta", "created_at": 600, "ended_at": 650 }),
+            serde_json::json!({ "project": "not-in-catalog", "created_at": 700 }),
+            serde_json::json!({ "project": "delta", "created_at": 500 }),
+            serde_json::json!({ "project": "gamma", "created_at": 400 }),
+            serde_json::json!({ "project": "beta", "created_at": 300 }),
+            serde_json::json!({ "project": "epsilon", "created_at": 200 }),
+        ];
+        app.recent = Recent {
+            projects: resolve_recent(&app.projects, &tasks::recent_projects(&registry)),
+            rx: None,
+        };
+        app.selected = None;
+        app.refilter();
+
+        assert_eq!(
+            &app.rows[..7],
+            &[
+                Item::Recent,
+                Item::RecentProject(5),
+                Item::RecentProject(3),
+                Item::RecentProject(2),
+                Item::RecentProject(1),
+                Item::RecentProject(4),
+                Item::Group(0),
+            ]
+        );
+        assert_eq!(app.project().map(|p| p.name.as_str()), Some("zeta"));
+
+        app.query = "zeta".into();
+        app.refilter();
+        assert!(!app.rows.contains(&Item::Recent));
+        assert_eq!(app.project().map(|p| p.name.as_str()), Some("zeta"));
     }
 }
