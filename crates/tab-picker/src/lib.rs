@@ -67,16 +67,16 @@
 //!   ctrl-l a pull request's diff and commits (see detail.rs); ctrl-u and
 //!   ctrl-d scroll it, in scrollback, as in Inbox.
 //! - Usage: read-only accounting (see usage.rs).
-//! - Archive (ctrl-a): ended tasks, newest first, each row naming its
-//!   project and how it ended. A task another agent spawned nests under its
-//!   ended parent (folded away by default with a `▸N` count; Right unfolds,
-//!   Left folds, and `/` searches them too). Spawned tasks whose parent
-//!   isn't listed carry a `↳` marker and parent hint. ctrl-s filters to
-//!   primary sessions only; ctrl-f hides the archived ones, leaving those
-//!   whose tab or worktree went without one. Tab opens a chooser over the
-//!   listed projects, as in Work, to show one project's tasks or all of
-//!   them (see projects.rs). ctrl-u and ctrl-d page by half a page here
-//!   instead of clearing the search.
+//! - Archive (ctrl-a): ended primary sessions, newest first, each row naming
+//!   its project and how it ended. Spawned child tasks are hidden by default;
+//!   ctrl-s toggles showing them (nesting under their ended parent folded
+//!   with a `▸N` count — Right unfolds, Left folds, and `/` searches them
+//!   too — while unnested spawned tasks carry a `↳` marker and parent hint).
+//!   ctrl-f hides the archived ones, leaving those whose tab or worktree
+//!   went without one. Tab opens a chooser over the listed projects, as in
+//!   Work, to show one project's tasks or all of them (see projects.rs).
+//!   ctrl-u and ctrl-d page by half a page here instead of clearing the
+//!   search.
 //!
 //! `?` (F1 where `?` is text) opens a float of every key, filtered with
 //! `/` (see help.rs); the footer keeps outcomes and confirmations.
@@ -1303,7 +1303,7 @@ struct App {
     /// In the archive, hide the tasks an archive ended (ctrl-f).
     kept: bool,
     /// In the archive, show only primary sessions, hiding tasks spawned by
-    /// another agent or callback (ctrl-s).
+    /// another agent or callback (default; ctrl-s toggles showing them).
     primary_only: bool,
     /// In the archive, a `g` was typed outside search: another jumps to
     /// the first row, as vim's `gg` does.
@@ -1475,7 +1475,7 @@ impl App {
             view,
             profile: Profile::All,
             kept: false,
-            primary_only: false,
+            primary_only: true,
             g_typed: false,
             project: None,
             projects: None,
@@ -5413,8 +5413,8 @@ impl App {
         {
             chip(project, p.iris);
         }
-        if self.view == View::Archive && self.primary_only {
-            chip("primary", p.foam);
+        if self.view == View::Archive && !self.primary_only {
+            chip("with spawned", p.foam);
         }
         if self.view == View::Archive && self.kept {
             chip("not archived", p.foam);
@@ -5725,6 +5725,68 @@ impl App {
         );
     }
 
+    /// Whether Archive's primary-only filter is hiding at least one ended
+    /// spawned task that matches the active profile and project filters.
+    fn has_hidden_spawned_archive_tasks(&self) -> bool {
+        self.primary_only
+            && self.tasks.iter().any(|t| {
+                t.ended.is_some()
+                    && t.is_spawned()
+                    && self.profile_passes(t.work())
+                    && self.project.as_deref().is_none_or(|p| p == t.project)
+            })
+    }
+
+    fn archive_empty_lines(&self, filtered: Option<&str>) -> Vec<Line<'static>> {
+        let p = &self.p;
+        let icon = |glyph: &'static str, color: Color| Line::styled(glyph, Style::new().fg(color));
+        let text = |s: String| Line::styled(s, Style::new().fg(p.subtle));
+        let muted = |s: String| Line::styled(s, Style::new().fg(p.muted));
+        match self.tasks_load {
+            Tasks::Waiting => vec![
+                Line::styled(
+                    SPINNER[tick(self.started) % SPINNER.len()],
+                    Style::new().fg(p.foam),
+                ),
+                Line::from(""),
+                text("Loading tasks…".into()),
+            ],
+            Tasks::Failed => vec![
+                icon(ICON_INBOX, p.hl_high),
+                Line::from(""),
+                text("No task registry".into()),
+                muted("Showing tabs only".into()),
+            ],
+            _ if self.kept => vec![
+                icon(ICON_INBOX, p.hl_high),
+                Line::from(""),
+                text(match filtered {
+                    Some(profile) => format!("No {profile} tasks ended without an archive"),
+                    None => "No tasks ended without an archive".into(),
+                }),
+                draw::key_hint(p, "⌃F", " shows archived"),
+            ],
+            _ if self.has_hidden_spawned_archive_tasks() => vec![
+                icon(ICON_INBOX, p.hl_high),
+                Line::from(""),
+                text(match filtered {
+                    Some(profile) => format!("No ended {profile} primary sessions"),
+                    None => "No ended primary sessions".into(),
+                }),
+                draw::key_hint(p, "⌃S", " shows spawned tasks"),
+            ],
+            _ => vec![
+                icon(ICON_INBOX, p.hl_high),
+                Line::from(""),
+                text(match filtered {
+                    Some(profile) => format!("No ended {profile} tasks"),
+                    None => "No ended tasks".into(),
+                }),
+                draw::key_hint(p, "⌃A", " shows all tabs"),
+            ],
+        }
+    }
+
     fn draw_empty(&self, f: &mut Frame, area: Rect) {
         let p = &self.p;
         let spin = || {
@@ -5764,42 +5826,7 @@ impl App {
                         draw::key_hint(p, "⌃O", " changes profile"),
                     ],
                 },
-                View::Archive => match self.tasks_load {
-                    Tasks::Waiting => vec![spin(), Line::from(""), text("Loading tasks…".into())],
-                    Tasks::Failed => vec![
-                        icon(ICON_INBOX, p.hl_high),
-                        Line::from(""),
-                        text("No task registry".into()),
-                        muted("Showing tabs only".into()),
-                    ],
-                    _ if self.kept => vec![
-                        icon(ICON_INBOX, p.hl_high),
-                        Line::from(""),
-                        text(match filtered {
-                            Some(profile) => format!("No {profile} tasks ended without an archive"),
-                            None => "No tasks ended without an archive".into(),
-                        }),
-                        draw::key_hint(p, "⌃F", " shows archived"),
-                    ],
-                    _ if self.primary_only => vec![
-                        icon(ICON_INBOX, p.hl_high),
-                        Line::from(""),
-                        text(match filtered {
-                            Some(profile) => format!("No ended {profile} primary sessions"),
-                            None => "No ended primary sessions".into(),
-                        }),
-                        draw::key_hint(p, "⌃S", " shows spawned tasks"),
-                    ],
-                    _ => vec![
-                        icon(ICON_INBOX, p.hl_high),
-                        Line::from(""),
-                        text(match filtered {
-                            Some(profile) => format!("No ended {profile} tasks"),
-                            None => "No ended tasks".into(),
-                        }),
-                        draw::key_hint(p, "⌃A", " shows all tabs"),
-                    ],
-                },
+                View::Archive => self.archive_empty_lines(filtered),
             }
         } else {
             let mut lines = vec![
@@ -12268,7 +12295,14 @@ mod tests {
             app.tasks_load = Tasks::Ready;
         });
 
-        // Children and grandchildren fold under their ended parent by default.
+        // Default Archive view hides spawned children (primary sessions only).
+        assert!(app.primary_only);
+        assert_eq!(app.rows, vec![Item::Task(0), Item::Task(4)]);
+        assert!(app.folds.is_empty());
+
+        // Toggling ctrl-s reveals spawned children, folded under their ended parent.
+        app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(!app.primary_only);
         assert_eq!(app.rows, vec![Item::Task(0), Item::Task(4)]);
         assert_eq!(app.folds.get(&Item::Task(0)), Some(&Fold::count(false, 3)));
 
@@ -12368,6 +12402,23 @@ mod tests {
             (buf, text)
         };
 
+        // Archive defaults to primary sessions only: spawned rows are hidden, no
+        // non-default filter chip is shown, and the footer offers `⌃S all`.
+        assert!(app.primary_only && !app.expanded);
+        assert_eq!(app.rows, vec![Item::Task(1), Item::Task(6)]);
+        let (_, default_screen) = render_full(&mut app);
+        assert!(
+            !default_screen.contains("child-of-open"),
+            "{default_screen}"
+        );
+        assert!(!default_screen.contains("with spawned"), "{default_screen}");
+        assert!(default_screen.contains("⌃S all"), "{default_screen}");
+
+        // ctrl-s reveals spawned tasks without toggling Inbox's expanded, shows
+        // the `with spawned` chip, and flips the footer hint to `⌃S primary`.
+        app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(!app.primary_only && !app.expanded);
+
         // Filter to system-config: relock-child's parent is in marvin, so all three
         // spawned tasks are unnested and carry `↳ ` + their respective origin hints.
         app.project = Some("system-config".into());
@@ -12411,20 +12462,58 @@ mod tests {
             all_screen.contains("↳ child-of-open") && all_screen.contains("← live-parent"),
             "{all_screen}"
         );
+        assert!(all_screen.contains("with spawned"), "{all_screen}");
         assert!(all_screen.contains("⌃S primary"), "{all_screen}");
 
-        // ctrl-s filters Archive to primary sessions only, without toggling Inbox's expanded.
+        // ctrl-s again returns to primary sessions only.
         app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
         assert!(app.primary_only && !app.expanded);
         assert_eq!(app.rows, vec![Item::Task(1), Item::Task(6)]);
-        let (_, prim_screen) = render_full(&mut app);
-        assert!(prim_screen.contains("primary"), "{prim_screen}");
-        assert!(prim_screen.contains("⌃S all"), "{prim_screen}");
 
         // Jumping from Search to a spawned child clears primary_only and unfolds its parent.
         app.focus_task_from_search(3);
         assert!(!app.primary_only);
         assert_eq!(app.selected_item(), Some(Item::Task(3)));
         assert!(app.tree.contains_key(&Item::Task(3)));
+    }
+
+    #[test]
+    fn archive_empty_state_mentions_spawned_toggle_only_when_spawned_tasks_exist() {
+        let render = |app: &mut App| {
+            let mut terminal = Terminal::new(TestBackend::new(90, 12)).unwrap();
+            terminal.draw(|f| app.draw(f)).unwrap();
+            let buf = terminal.backend().buffer();
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let mut empty = App::new((String::new(), String::new()), View::Archive);
+        empty.tasks_load = Tasks::Ready;
+        empty.refilter();
+        let screen = render(&mut empty);
+        assert!(screen.contains("No ended tasks"), "{screen}");
+        assert!(!screen.contains("No ended primary sessions"), "{screen}");
+
+        let mut spawned_only = App::new((String::new(), String::new()), View::Archive);
+        spawned_only.deliver(|app| {
+            app.tasks = parse_tasks(
+                &serde_json::json!([
+                    {"session_id":"s", "window_id":"w-kid", "project":"marvin", "name":"kid",
+                     "parent_window":"w-open", "host":"omarchy", "ended_at":500, "ended_reason":"archived"}
+                ])
+                .to_string(),
+            )
+            .unwrap();
+            app.tasks_load = Tasks::Ready;
+        });
+        let screen = render(&mut spawned_only);
+        assert!(screen.contains("No ended primary sessions"), "{screen}");
+        assert!(screen.contains("⌃S shows spawned tasks"), "{screen}");
     }
 }
