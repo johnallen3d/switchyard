@@ -67,12 +67,16 @@
 //!   ctrl-l a pull request's diff and commits (see detail.rs); ctrl-u and
 //!   ctrl-d scroll it, in scrollback, as in Inbox.
 //! - Usage: read-only accounting (see usage.rs).
-//! - Archive (ctrl-a): one flat list of ended tasks, newest first, each
-//!   row naming its project and how it ended; ctrl-f hides the archived
-//!   ones, leaving those whose tab or worktree went without one. Tab
-//!   opens a chooser over the listed projects, as in Work, to show one
-//!   project's tasks or all of them (see projects.rs). ctrl-u and ctrl-d
-//!   page by half a page here instead of clearing the search.
+//! - Archive (ctrl-a): ended tasks, newest first, each row naming its
+//!   project and how it ended. A task another agent spawned nests under its
+//!   ended parent (folded away by default with a `▸N` count; Right unfolds,
+//!   Left folds, and `/` searches them too). Spawned tasks whose parent
+//!   isn't listed carry a `↳` marker and parent hint. ctrl-s filters to
+//!   primary sessions only; ctrl-f hides the archived ones, leaving those
+//!   whose tab or worktree went without one. Tab opens a chooser over the
+//!   listed projects, as in Work, to show one project's tasks or all of
+//!   them (see projects.rs). ctrl-u and ctrl-d page by half a page here
+//!   instead of clearing the search.
 //!
 //! `?` (F1 where `?` is text) opens a float of every key, filtered with
 //! `/` (see help.rs); the footer keeps outcomes and confirmations.
@@ -611,6 +615,29 @@ fn descend(
     }
 }
 
+/// Break any cycle in `parent` (e.g. a reused window ID) by cutting each node
+/// that can reach itself.
+fn break_parent_cycles(parent: &mut HashMap<Item, Item>) {
+    let looped: Vec<Item> = parent
+        .keys()
+        .copied()
+        .filter(|&start| {
+            let mut seen = HashSet::new();
+            let mut at = start;
+            while let Some(&up) = parent.get(&at) {
+                if up == start || !seen.insert(up) {
+                    return up == start;
+                }
+                at = up;
+            }
+            false
+        })
+        .collect();
+    for item in looped {
+        parent.remove(&item);
+    }
+}
+
 /// Every row nested under `item`, at any depth.
 fn descendants(item: Item, children: &HashMap<Item, Vec<Item>>) -> Vec<Item> {
     let mut found = Vec::new();
@@ -632,6 +659,9 @@ struct Fold {
     rows: usize,
     /// Whether they are listed under it.
     open: bool,
+    /// Show only the compact count (` ▸N`), not a live urgency breakdown
+    /// (used in Archive where every descendant has already ended).
+    compact: bool,
     /// Descendants by state, in urgency order.
     error: usize,
     blocked: usize,
@@ -642,6 +672,16 @@ struct Fold {
 }
 
 impl Fold {
+    /// Build a compact count-only `Fold` (for ended Archive descendants).
+    fn count(open: bool, rows: usize) -> Self {
+        Self {
+            rows,
+            open,
+            compact: true,
+            ..Self::default()
+        }
+    }
+
     /// Build a `Fold` from a spawner's descendants' states.
     fn from_states<'a>(open: bool, states: impl IntoIterator<Item = &'a str>) -> Self {
         let mut fold = Self {
@@ -662,11 +702,14 @@ impl Fold {
         fold
     }
 
-    /// Plain text of the badge: ` ▾N` when open, else a status breakdown
-    /// (` ▸ ✗ 1  ● 1  ⠋ 2  ✓ 1`).
+    /// Plain text of the badge: ` ▾N` when open, ` ▸N` when compact, else a
+    /// status breakdown (` ▸ ✗ 1  ● 1  ⠋ 2  ✓ 1`).
     fn badge(self, tick: usize) -> String {
         if self.open {
             return format!(" ▾{}", self.rows);
+        }
+        if self.compact {
+            return format!(" ▸{}", self.rows);
         }
         let mut out = String::from(" ▸");
         let spin = SPINNER[tick % SPINNER.len()];
@@ -706,13 +749,20 @@ impl Fold {
         }
     }
 
-    /// Styled spans for the badge: ` ▾N` when open; when folded, per-state
-    /// colored counts if they fit in `max_width`, else an urgency-tinted ` ▸N`.
+    /// Styled spans for the badge: ` ▾N` when open; ` ▸N` when compact; when
+    /// folded with live states, per-state colored counts if they fit in
+    /// `max_width`, else an urgency-tinted ` ▸N`.
     fn spans(self, p: &Palette, bg: Color, tick: usize, max_width: usize) -> Vec<Span<'static>> {
         if self.open {
             return vec![Span::styled(
                 format!(" ▾{}", self.rows),
                 Style::new().fg(p.muted).bg(bg),
+            )];
+        }
+        if self.compact {
+            return vec![Span::styled(
+                format!(" ▸{}", self.rows),
+                Style::new().fg(p.subtle).bg(bg),
             )];
         }
         let full = self.badge(tick);
@@ -1252,6 +1302,9 @@ struct App {
     profile: Profile,
     /// In the archive, hide the tasks an archive ended (ctrl-f).
     kept: bool,
+    /// In the archive, show only primary sessions, hiding tasks spawned by
+    /// another agent or callback (ctrl-s).
+    primary_only: bool,
     /// In the archive, a `g` was typed outside search: another jumps to
     /// the first row, as vim's `gg` does.
     g_typed: bool,
@@ -1422,6 +1475,7 @@ impl App {
             view,
             profile: Profile::All,
             kept: false,
+            primary_only: false,
             g_typed: false,
             project: None,
             projects: None,
@@ -1868,7 +1922,7 @@ impl App {
             .rows
             .iter()
             .position(|&i| self.key_of(i).as_ref() == Some(want));
-        if at.is_some() || self.view != View::Inbox {
+        if at.is_some() || !matches!(self.view, View::Inbox | View::Archive) {
             return at;
         }
         let mut up = self.item_of_key(want).and_then(|i| self.parent_of(i));
@@ -2144,6 +2198,7 @@ impl App {
         let mut rows: Vec<usize> = (0..self.tasks.len())
             .filter(|&k| self.tasks[k].ended.is_some())
             .filter(|&k| !(self.kept && self.tasks[k].archived()))
+            .filter(|&k| !(self.primary_only && self.tasks[k].is_spawned()))
             .filter(|&k| !self.is_gone(Item::Task(k)))
             .collect();
         rows.sort_by_key(|&k| std::cmp::Reverse(self.tasks[k].since));
@@ -2469,19 +2524,67 @@ impl App {
         best.map(|(_, i)| i)
     }
 
-    /// The row for the agent that spawned `item`'s task: the tab in its
-    /// `parent_window`, or the open task there when its tab isn't listed.
+    /// The row for the agent that spawned `item`'s task: in Inbox, the tab in
+    /// its `parent_window` or the open task there; in Archive, the ended task
+    /// in its `parent_window`.
     fn parent_of(&self, item: Item) -> Option<Item> {
         let window = self
             .task_of(item)
             .map(|t| t.parent_window.as_str())
             .filter(|w| !w.is_empty())?;
+        if self.view == View::Archive {
+            return (0..self.tasks.len())
+                .find(|&k| self.tasks[k].ended.is_some() && self.tasks[k].window_id == window)
+                .map(Item::Task);
+        }
         if let Some(t) = self.tabs.iter().position(|t| t.window_id == window) {
             return Some(Item::Tab(t));
         }
         (0..self.tasks.len())
             .find(|&k| self.tasks[k].ended.is_none() && self.tasks[k].window_id == window)
             .map(Item::Task)
+    }
+
+    /// The task record (open or ended) that spawned `task`, when its
+    /// `parent_window` is tracked in `self.tasks`.
+    fn parent_task(&self, task: &Task) -> Option<&Task> {
+        if task.parent_window.is_empty() {
+            return None;
+        }
+        self.tasks
+            .iter()
+            .find(|t| t.window_id == task.parent_window)
+    }
+
+    /// Whether `item` is an Archive row for a spawned task that isn't nested
+    /// under a listed parent (parent is open, in another project, callback-
+    /// based, untracked, or filtered out).
+    fn is_unnested_archive_child(&self, item: Item) -> bool {
+        self.view == View::Archive
+            && !self.tree.contains_key(&item)
+            && self.task_of(item).is_some_and(Task::is_spawned)
+    }
+
+    /// Origin label for an unnested spawned Archive row (e.g.
+    /// `← marvin/siri-sync`, `← ios-icons`, or `spawned` when parent isn't
+    /// tracked).
+    fn archive_origin_hint(&self, item: Item) -> Option<String> {
+        if !self.is_unnested_archive_child(item) {
+            return None;
+        }
+        let task = self.task_of(item)?;
+        if let Some(parent) = self.parent_task(task) {
+            let name = parent.shown_name();
+            if parent.project.is_empty() || parent.project == task.project {
+                Some(format!("← {name}"))
+            } else {
+                Some(format!("← {}/{name}", parent.project))
+            }
+        } else if !task.parent_label.is_empty() {
+            Some(format!("← {}", task.parent_label))
+        } else {
+            Some("spawned".to_string())
+        }
     }
 
     /// Ancestor spawners of `item`, from root down to its direct spawner,
@@ -2547,24 +2650,7 @@ impl App {
         }
         // A loop of spawners (a resumed tab's window reused, say) has no
         // root: cut it at each row found on its own way up.
-        let looped: Vec<Item> = parent
-            .keys()
-            .copied()
-            .filter(|&start| {
-                let mut seen = HashSet::new();
-                let mut at = start;
-                while let Some(&up) = parent.get(&at) {
-                    if up == start || !seen.insert(up) {
-                        return up == start;
-                    }
-                    at = up;
-                }
-                false
-            })
-            .collect();
-        for item in looped {
-            parent.remove(&item);
-        }
+        break_parent_cycles(&mut parent);
         if parent.is_empty() {
             return;
         }
@@ -2664,7 +2750,55 @@ impl App {
             }
             self.rows.push(item);
         }
+        self.nest_archive(filtering);
         best.map(|(_, i)| i)
+    }
+
+    /// Nest ended Archive rows whose ended spawner is listed too under that
+    /// spawner, newest child first, folded away by default unless unfolded
+    /// (Right) or searching (`filtering`).
+    fn nest_archive(&mut self, filtering: bool) {
+        let listed: HashSet<Item> = self.rows.iter().copied().filter(selectable).collect();
+        let mut parent: HashMap<Item, Item> = HashMap::new();
+        for &item in &listed {
+            if let Some(up) = self
+                .parent_of(item)
+                .filter(|p| *p != item && listed.contains(p))
+            {
+                parent.insert(item, up);
+            }
+        }
+        break_parent_cycles(&mut parent);
+        if parent.is_empty() {
+            return;
+        }
+        let mut children: HashMap<Item, Vec<Item>> = HashMap::new();
+        for (&child, &up) in &parent {
+            children.entry(up).or_default().push(child);
+        }
+        for kids in children.values_mut() {
+            kids.sort_by_key(|&i| std::cmp::Reverse(self.flat(i).since));
+        }
+        let open: HashSet<Item> = children
+            .keys()
+            .copied()
+            .filter(|&up| filtering || self.key_of(up).is_some_and(|k| self.unfolded.contains(&k)))
+            .collect();
+        for &up in children.keys() {
+            let below = descendants(up, &children);
+            self.folds
+                .insert(up, Fold::count(open.contains(&up), below.len()));
+        }
+        let old = std::mem::take(&mut self.rows);
+        let mut rows = Vec::with_capacity(old.len());
+        for item in old {
+            if parent.contains_key(&item) {
+                continue;
+            }
+            rows.push(item);
+            descend(item, &[], &children, &open, &mut rows, &mut self.tree);
+        }
+        self.rows = rows;
     }
 
     // ------------------------------------------------------------ moving
@@ -3910,6 +4044,10 @@ impl App {
             } else {
                 View::Archive
             }),
+            KeyCode::Char('s') if ctrl && self.view == View::Archive => {
+                self.primary_only = !self.primary_only;
+                self.refilter();
+            }
             KeyCode::Char('f') if ctrl && self.view == View::Archive => {
                 self.kept = !self.kept;
                 self.refilter();
@@ -3937,8 +4075,8 @@ impl App {
             }
             KeyCode::Up if alt => self.jump_group(false),
             KeyCode::Down if alt => self.jump_group(true),
-            KeyCode::Right if self.view == View::Inbox => self.unfold(),
-            KeyCode::Left if self.view == View::Inbox => self.fold(),
+            KeyCode::Right if matches!(self.view, View::Inbox | View::Archive) => self.unfold(),
+            KeyCode::Left if matches!(self.view, View::Inbox | View::Archive) => self.fold(),
             KeyCode::Up => self.step(-1),
             KeyCode::Down => self.step(1),
             KeyCode::PageUp => self.step(-page),
@@ -5275,6 +5413,9 @@ impl App {
         {
             chip(project, p.iris);
         }
+        if self.view == View::Archive && self.primary_only {
+            chip("primary", p.foam);
+        }
         if self.view == View::Archive && self.kept {
             chip("not archived", p.foam);
         }
@@ -5466,7 +5607,10 @@ impl App {
         let name_w = flat()
             .map(|i| {
                 let w = str_width(self.flat(i).name);
-                let guide = self.tree.get(&i).map_or(0, Guide::width);
+                let guide = self.tree.get(&i).map_or_else(
+                    || usize::from(self.is_unnested_archive_child(i)) * 2,
+                    Guide::width,
+                );
                 let fold = self.folds.get(&i).map_or(0, |f| str_width(&f.badge(tick)));
                 guide
                     + fold
@@ -5636,6 +5780,15 @@ impl App {
                             None => "No tasks ended without an archive".into(),
                         }),
                         draw::key_hint(p, "⌃F", " shows archived"),
+                    ],
+                    _ if self.primary_only => vec![
+                        icon(ICON_INBOX, p.hl_high),
+                        Line::from(""),
+                        text(match filtered {
+                            Some(profile) => format!("No ended {profile} primary sessions"),
+                            None => "No ended primary sessions".into(),
+                        }),
+                        draw::key_hint(p, "⌃S", " shows spawned tasks"),
                     ],
                     _ => vec![
                         icon(ICON_INBOX, p.hl_high),
@@ -6154,6 +6307,63 @@ impl App {
         }
     }
 
+    /// Tree guide or unnested Archive child marker (`↳ `) before a flat row's
+    /// name; returns its width in cells.
+    fn push_flat_prefix(
+        &self,
+        item: Item,
+        bg: Color,
+        selected: bool,
+        left: &mut Vec<Span<'static>>,
+    ) -> usize {
+        if let Some(g) = self.tree.get(&item) {
+            let dim = Style::new().fg(self.p.hl_high).bg(bg);
+            let lit = Style::new().fg(self.p.iris).bg(bg);
+            left.extend(g.branch_spans(self.active_guide(), dim, lit));
+            return g.width();
+        }
+        if self.is_unnested_archive_child(item) {
+            let fg = if selected { self.p.iris } else { self.p.muted };
+            left.push(Span::styled("↳ ", Style::new().fg(fg).bg(bg)));
+            return 2;
+        }
+        0
+    }
+
+    /// Name style for a flat row: bold text when selected, muted for spawned
+    /// Archive tasks so primary sessions stand out, else normal text.
+    fn flat_name_style(&self, item: Item, bg: Color, selected: bool) -> Style {
+        let p = &self.p;
+        if selected {
+            Style::new().fg(p.text).bg(bg).add_modifier(Modifier::BOLD)
+        } else if self.view == View::Archive && self.task_of(item).is_some_and(Task::is_spawned) {
+            Style::new().fg(p.subtle).bg(bg)
+        } else {
+            Style::new().fg(p.text).bg(bg)
+        }
+    }
+
+    /// Append an unnested spawned Archive row's origin hint (e.g.
+    /// `← marvin/parent`) if it fits; returns whether the row handled its
+    /// trailing content (skipping message/tab-folder padding).
+    fn push_archive_origin(
+        &self,
+        item: Item,
+        bg: Color,
+        origin_room: usize,
+        left: &mut Vec<Span<'static>>,
+    ) -> bool {
+        let Some(hint) = self.archive_origin_hint(item) else {
+            return false;
+        };
+        if origin_room >= 6 {
+            let style = Style::new().fg(self.p.muted).bg(bg);
+            left.push(Span::styled("  ", Style::new().bg(bg)));
+            left.extend(highlight(&hint, &[], origin_room - 2, false, style, style));
+        }
+        true
+    }
+
     /// A flat row. A tab with no agent shows its folder on the right rather
     /// than a host and status.
     fn draw_flat_row(
@@ -6185,11 +6395,7 @@ impl App {
         ));
         let room = (r.width as usize).saturating_sub(3 + right_w + 1);
         let (proj_w, name_w, _) = cols;
-        let name_style = if selected {
-            Style::new().fg(p.text).bg(bg).add_modifier(Modifier::BOLD)
-        } else {
-            Style::new().fg(p.text).bg(bg)
-        };
+        let name_style = self.flat_name_style(item, bg, selected);
         let hl = Style::new()
             .fg(p.rose)
             .bg(bg)
@@ -6218,14 +6424,8 @@ impl App {
             Style::new().fg(proj_fg).bg(bg),
         );
         // A row an agent spawned hangs off its spawner's (see `nest`), its
-        // guide in the name column.
-        let guide = self.tree.get(&item);
-        let branch_w = guide.map_or(0, Guide::width);
-        if let Some(g) = guide {
-            let dim = Style::new().fg(p.hl_high).bg(bg);
-            let lit = Style::new().fg(p.iris).bg(bg);
-            left.extend(g.branch_spans(self.active_guide(), dim, lit));
-        }
+        // guide (or `↳ ` when unnested in Archive) in the name column.
+        let branch_w = self.push_flat_prefix(item, bg, selected, &mut left);
         // A spawner's fold badge follows its name, inside the column.
         let max_badge = name_w.saturating_sub(branch_w + str_width(t.name).min(10));
         let fold = self.fold_badge(item, bg, tick, max_badge);
@@ -6235,6 +6435,12 @@ impl App {
         let used: usize = spans.iter().map(|s| str_width(&s.content)).sum();
         left.extend(spans);
         left.extend(fold);
+        let origin_room = room.saturating_sub(proj_w + 2 + branch_w + used + fold_w);
+        if t.msg.is_empty() && self.push_archive_origin(item, bg, origin_room, &mut left) {
+            f.render_widget(Line::from(left), r);
+            f.render_widget(Line::from(right).right_aligned(), r);
+            return;
+        }
         left.push(Span::styled(
             " ".repeat(name_room.saturating_sub(used) + 2),
             Style::new().bg(bg),
@@ -6487,6 +6693,8 @@ impl App {
         ];
         if self.view == View::Inbox {
             moving.push(("⌥↑↓", "previous, next group"));
+        }
+        if matches!(self.view, View::Inbox | View::Archive) {
             moving.push(("→ ←", "unfold, fold the agents a task spawned"));
         }
         if self.view == View::Archive {
@@ -6539,6 +6747,14 @@ impl App {
             )),
             View::Archive => {
                 views.push(("⇥", "choose the project, or all"));
+                views.push((
+                    "⌃S",
+                    if self.primary_only {
+                        "show spawned tasks"
+                    } else {
+                        "show primary sessions only"
+                    },
+                ));
                 views.push((
                     "⌃F",
                     if self.kept {
@@ -6968,11 +7184,13 @@ impl App {
         if let Some(hints) = self.view_footer_hints() {
             return self.draw_hints(f, area, &hints);
         }
+        let archive_primary = if self.primary_only { "all" } else { "primary" };
         let hints: &[(&str, &str, Color)] = if self.quick {
             &[("⏎", "jump", p.subtle), ("esc", "close", p.subtle)]
         } else if self.view == View::Archive {
             &[
                 ("⇥", "project", p.subtle),
+                ("⌃S", archive_primary, p.subtle),
                 (VIEW_HINT.0, VIEW_HINT.1, p.subtle),
                 ("?", "keys", p.subtle),
             ]
@@ -8070,6 +8288,7 @@ impl App {
         let ended = task.ended.is_some();
         let work = task.work();
         let archived = task.archived();
+        let spawned = task.is_spawned();
         let label = task.label();
         if !self.profile_passes(work) {
             self.profile = Profile::All;
@@ -8081,7 +8300,15 @@ impl App {
             if archived {
                 self.kept = false;
             }
+            if spawned {
+                self.primary_only = false;
+            }
             self.set_view(View::Archive);
+            for ancestor in self.lineage_of(Item::Task(idx)) {
+                if let Some(k) = self.key_of(ancestor) {
+                    self.unfolded.insert(k);
+                }
+            }
         } else {
             self.set_view(View::Inbox);
         }
@@ -12014,5 +12241,190 @@ mod tests {
             diff_sb.cursor,
             diff_sb.len()
         );
+    }
+
+    #[test]
+    fn archive_nests_and_folds_spawned_children_with_compact_badge() {
+        let mut app = App::new((String::new(), String::new()), View::Archive);
+        app.follow = false;
+        app.now = 1_000;
+        app.deliver(|app| {
+            app.tasks = parse_tasks(
+                &serde_json::json!([
+                    {"session_id":"s", "window_id":"w-prim", "project":"marvin", "name":"primary-session",
+                     "host":"omarchy", "ended_at":500, "ended_reason":"merged", "status":"done"},
+                    {"session_id":"s", "window_id":"w-kid1", "project":"marvin", "name":"same-proj-kid",
+                     "parent_window":"w-prim", "host":"omarchy", "ended_at":480, "ended_reason":"archived", "status":"blocked"},
+                    {"session_id":"s", "window_id":"w-kid2", "project":"system-config", "name":"cross-proj-kid",
+                     "parent_window":"w-prim", "host":"omarchy", "ended_at":490, "ended_reason":"merged", "status":"error"},
+                    {"session_id":"s", "window_id":"w-grand", "project":"system-config", "name":"grandkid",
+                     "parent_window":"w-kid2", "host":"omarchy", "ended_at":485, "ended_reason":"archived"},
+                    {"session_id":"s", "window_id":"w-solo", "project":"switchyard", "name":"solo-session",
+                     "host":"m4-mbp", "ended_at":400, "ended_reason":"archived"}
+                ])
+                .to_string(),
+            )
+            .unwrap();
+            app.tasks_load = Tasks::Ready;
+        });
+
+        // Children and grandchildren fold under their ended parent by default.
+        assert_eq!(app.rows, vec![Item::Task(0), Item::Task(4)]);
+        assert_eq!(app.folds.get(&Item::Task(0)), Some(&Fold::count(false, 3)));
+
+        let render = |app: &mut App| {
+            let mut terminal = Terminal::new(TestBackend::new(110, 10)).unwrap();
+            terminal.draw(|f| app.draw_list(f, f.area())).unwrap();
+            let buf = terminal.backend().buffer();
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // Compact ended count (▸3), not live blocked/error urgency icons.
+        let folded = render(&mut app);
+        assert!(folded.contains("primary-session ▸3"), "{folded}");
+        assert!(
+            !folded.contains("● 1") && !folded.contains("✗ 1"),
+            "Archive fold badge should not show live urgency breakdown:\n{folded}"
+        );
+
+        // Right unfolds direct children (newest first), keeping grandchildren folded.
+        app.key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(
+            app.rows,
+            vec![Item::Task(0), Item::Task(2), Item::Task(1), Item::Task(4)]
+        );
+        let unfolded = render(&mut app);
+        assert!(unfolded.contains("primary-session ▾3"), "{unfolded}");
+        assert!(unfolded.contains("├╴cross-proj-kid ▸1"), "{unfolded}");
+        assert!(unfolded.contains("╰╴same-proj-kid"), "{unfolded}");
+
+        // Right on an unfolded parent moves onto its first child; Left folds back onto parent.
+        app.key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(app.selected_item(), Some(Item::Task(2)));
+        app.key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert_eq!(app.rows, vec![Item::Task(0), Item::Task(4)]);
+        assert_eq!(app.selected_item(), Some(Item::Task(0)));
+
+        // Searching finds a folded child directly and shows its unnested origin hint.
+        app.query = "same-proj-kid".into();
+        app.refilter();
+        assert_eq!(app.rows, vec![Item::Task(1)]);
+        let searched = render(&mut app);
+        assert!(
+            searched.contains("↳ same-proj-kid") && searched.contains("← primary-session"),
+            "{searched}"
+        );
+    }
+
+    #[test]
+    fn archive_unnested_spawned_rows_show_origin_and_ctrl_s_filters_primary_only() {
+        let mut app = App::new((String::new(), String::new()), View::Archive);
+        app.follow = false;
+        app.now = 1_000;
+        app.deliver(|app| {
+            app.tasks = parse_tasks(
+                &serde_json::json!([
+                    {"session_id":"s", "window_id":"w-open", "project":"marvin", "name":"live-parent",
+                     "host":"omarchy", "status":"working"},
+                    {"session_id":"s", "window_id":"w-ended-p", "project":"marvin", "name":"ended-parent",
+                     "host":"omarchy", "ended_at":600, "ended_reason":"merged"},
+                    {"session_id":"s", "window_id":"w-from-open", "project":"marvin", "name":"child-of-open",
+                     "parent_window":"w-open", "host":"omarchy", "ended_at":550, "ended_reason":"archived"},
+                    {"session_id":"s", "window_id":"w-cross", "project":"system-config", "name":"relock-child",
+                     "parent_window":"w-ended-p", "host":"omarchy", "ended_at":540, "ended_reason":"merged"},
+                    {"session_id":"s", "window_id":"w-cb", "project":"system-config", "name":"callback-child",
+                     "parent_url":"http://127.0.0.1/cb", "parent_label":"Marvin #42", "host":"omarchy",
+                     "ended_at":530, "ended_reason":"archived"},
+                    {"session_id":"s", "window_id":"w-untracked", "project":"system-config", "name":"orphan-parent-child",
+                     "parent_window":"w-gone", "host":"omarchy", "ended_at":520, "ended_reason":"archived"},
+                    {"session_id":"s", "window_id":"w-sc-prim", "project":"system-config", "name":"sc-primary",
+                     "host":"omarchy", "ended_at":510, "ended_reason":"merged"}
+                ])
+                .to_string(),
+            )
+            .unwrap();
+            app.tasks_load = Tasks::Ready;
+        });
+
+        let render_full = |app: &mut App| {
+            let mut terminal = Terminal::new(TestBackend::new(120, 14)).unwrap();
+            terminal.draw(|f| app.draw(f)).unwrap();
+            let buf = terminal.backend().buffer().clone();
+            let text = (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            (buf, text)
+        };
+
+        // Filter to system-config: relock-child's parent is in marvin, so all three
+        // spawned tasks are unnested and carry `↳ ` + their respective origin hints.
+        app.project = Some("system-config".into());
+        app.refilter();
+        // Highlight sc-primary so unselected spawned rows can be checked for muted fg.
+        app.selected = app.rows.iter().position(|&i| i == Item::Task(6));
+        let (buf, screen) = render_full(&mut app);
+        assert!(
+            screen.contains("↳ relock-child") && screen.contains("← marvin/ended-parent"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("↳ callback-child") && screen.contains("← Marvin #42"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("↳ orphan-parent-child") && screen.contains("spawned"),
+            "{screen}"
+        );
+        // Unselected spawned name uses p.subtle while unselected primary uses p.text.
+        let fg_of = |buf: &ratatui::buffer::Buffer, needle: &str| {
+            for y in 0..buf.area.height {
+                let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+                if let Some(byte) = row.find(needle) {
+                    let x = u16::try_from(row[..byte].chars().count()).unwrap();
+                    return buf[(x, y)].fg;
+                }
+            }
+            panic!("missing {needle}");
+        };
+        assert_eq!(fg_of(&buf, "relock-child"), app.p.subtle);
+        app.selected = Some(0);
+        let (buf2, _) = render_full(&mut app);
+        assert_eq!(fg_of(&buf2, "sc-primary"), app.p.text);
+
+        // Unfiltered view also shows child whose parent is still open in Inbox.
+        app.project = None;
+        app.refilter();
+        let (_, all_screen) = render_full(&mut app);
+        assert!(
+            all_screen.contains("↳ child-of-open") && all_screen.contains("← live-parent"),
+            "{all_screen}"
+        );
+        assert!(all_screen.contains("⌃S primary"), "{all_screen}");
+
+        // ctrl-s filters Archive to primary sessions only, without toggling Inbox's expanded.
+        app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(app.primary_only && !app.expanded);
+        assert_eq!(app.rows, vec![Item::Task(1), Item::Task(6)]);
+        let (_, prim_screen) = render_full(&mut app);
+        assert!(prim_screen.contains("primary"), "{prim_screen}");
+        assert!(prim_screen.contains("⌃S all"), "{prim_screen}");
+
+        // Jumping from Search to a spawned child clears primary_only and unfolds its parent.
+        app.focus_task_from_search(3);
+        assert!(!app.primary_only);
+        assert_eq!(app.selected_item(), Some(Item::Task(3)));
+        assert!(app.tree.contains_key(&Item::Task(3)));
     }
 }

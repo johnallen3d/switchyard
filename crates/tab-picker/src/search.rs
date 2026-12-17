@@ -1388,6 +1388,8 @@ mod tests {
             wake_at: 0,
             tab: None,
             parent_window: String::new(),
+            parent_url: String::new(),
+            parent_label: String::new(),
             triage: None,
             suspended_note: String::new(),
             watchdog: None,

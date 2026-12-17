@@ -415,8 +415,12 @@ pub struct Task {
     /// The listed tab it runs in, if open and listed.
     pub tab: Option<usize>,
     /// The Rex window of the agent that spawned it (`parent_window`), or
-    /// empty: Inbox nests it under that tab.
+    /// empty: Inbox and Archive nest it under that parent.
     pub parent_window: String,
+    /// Callback URL of the caller that spawned it (`parent_url`), or empty.
+    pub parent_url: String,
+    /// Human label for a callback caller (`parent_label`), or empty.
+    pub parent_label: String,
     /// Calibrated Clef-flash inbox triage verdict persisted on `settled`, if any.
     pub triage: Option<switchyard_core::workers_ai::TriageResult>,
     /// Optional parking note recorded when explicitly suspended.
@@ -443,6 +447,12 @@ impl Task {
 
     pub fn work(&self) -> bool {
         self.profile == "work"
+    }
+
+    /// Whether another agent or callback caller spawned this task rather than
+    /// John starting it directly as a primary session.
+    pub fn is_spawned(&self) -> bool {
+        !self.parent_window.is_empty() || !self.parent_url.is_empty()
     }
 
     /// Its first open (or draft) GitHub pull request, which Inbox's ctrl-t
@@ -586,6 +596,8 @@ pub fn parse_tasks(json: &str) -> Result<Vec<Task>, String> {
             wake_at: t["wake_at"].as_u64().unwrap_or(0),
             tab: None,
             parent_window: s(t, "parent_window"),
+            parent_url: s(t, "parent_url"),
+            parent_label: s(t, "parent_label"),
             triage: t.get("triage").filter(|v| !v.is_null()).and_then(|v| {
                 serde_json::from_value::<switchyard_core::workers_ai::TriageResult>(v.clone()).ok()
             }),
