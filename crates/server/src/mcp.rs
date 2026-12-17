@@ -14,7 +14,7 @@
 //! profile, with each one's peeked default and the registry's recent
 //! projects), `list_work_items` (`items::list_open`), `spawn_task`
 //! (`launch_text`), `read_task` (`transcript`), `message_task`
-//! (`actions::message`), `message_parent` (`notices::send`, to the agent that
+//! (`actions::message`), `list_commands` (`commands::fetch`, cached), `message_parent` (`notices::send`, to the agent that
 //! spawned the caller's task), `stop_task` (a plain archive cascading to open
 //! clean children, never force-archive), `resume_task` (`actions::act("resume", ...)` for an
 //! archived task), `search_threads` (`atuin::search` mapped to Switchyard
@@ -41,14 +41,15 @@
 
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use switchyard_core::atuin::{self, Store};
 use switchyard_core::checkpoint::Checkpoint;
-use switchyard_core::hosts::{Project, catalog};
+use switchyard_core::commands::{self, SlashCommand};
+use switchyard_core::hosts::{self, Project, catalog};
 use switchyard_core::launch::{Parent, Placement, launch_text};
 use switchyard_core::naming::{
     HARNESSES, default_harness, default_harness_rotating, harness_spec, models, name_char,
@@ -93,7 +94,7 @@ working in a Git worktree of a catalog project on one of John's hosts. Tasks are
 list_tasks shows the open ones with live status (working, idle, blocked on a prompt, scheduled to resume itself by a timer or background job, at wake_at when known, and watchdog retry info when active; pass include_suspended: true to also list explicitly suspended tasks). \
 list_projects shows the catalog projects you can spawn into (grouped by profile, with defaults and recent projects); list_work_items lists a project's open cards or issues; \
 spawn_task starts a task with a first prompt; read_task shows fast status_tags (e.g. ready-to-wrap, blocked-on-auth, stuck-in-clippy, needs-decision, suspended) and what its agent has been saying (pass entries: 0 for compact triage without raw transcript entries); \
-message_task types text into its tab; stop_task archives it and its open clean child tasks (refused while it has uncommitted changes, an active system-config deployment layer, or open linked Fizzy cards unless allow_open_cards is true; accepts an optional handoff summary); \
+message_task types text into its tab; list_commands lists the slash commands a task's agent (or a project's next session) offers; stop_task archives it and its open clean child tasks (refused while it has uncommitted changes, an active system-config deployment layer, or open linked Fizzy cards unless allow_open_cards is true; accepts an optional handoff summary); \
 suspend_task parks an open task (closing its Rex tab while preserving its worktree, uncommitted files, and agent session for later resume_task); \
 resume_task reopens an archived or suspended task (by PROJECT/NAME or by session_id + store). \
 search_threads searches past agent transcripts in Atuin Threads (keeping personal and work stores separate) and maps hits back to Switchyard tasks; \
@@ -557,7 +558,9 @@ fn tools() -> Value {
     for coordinator triage (ready-to-wrap, blocked-on-auth, stuck-in-clippy, stuck-in-loop, \
     needs-decision, blocked-on-prompt, failing-checks, working, scheduled, error, no-transcript), \
     optional calibrated Clef-flash triage probabilities when configured, \
-    parent_task/parent_label when present, and the last entries of its transcript (user and \
+    parent_task/parent_label when present, model (the spawn's explicit model, else the one its \
+    transcript shows; log_model is always the transcript's), tokens (the last turn's context \
+    tokens, when its transcript counts them), and the last entries of its transcript (user and \
     assistant messages, tool calls, questions). Pass entries: 0 to get only the summary, \
     status_tags, and triage without raw transcript entries. An agent just spawned may have no \
     transcript yet (transcript_error says why).",
@@ -587,6 +590,7 @@ fn tools() -> Value {
                 "required": ["task", "text"],
             },
         },
+        list_commands_tool(&task),
         message_parent_tool(),
         stop_task_tool(&task),
         suspend_task_tool(&task),
@@ -594,6 +598,28 @@ fn tools() -> Value {
         read_thread_tool(),
         resume_task_tool(),
     ])
+}
+
+fn list_commands_tool(task: &Value) -> Value {
+    json!({
+        "name": "list_commands",
+        "description": "The slash commands an agent offers (John's own commands, skills, prompt templates, \
+    plugins and extensions, not the harness's built-ins), as its prompt box completes them after /. \
+    Pass task for an open task's agent, or project (with optional harness and host) for a session \
+    not spawned yet. Returns harness, anywhere (whether a command may appear anywhere in a message \
+    rather than only at its start) and commands: [{name (without the /), description, hint}]. \
+    Asking the harness takes seconds; results are cached for 10 minutes.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task": task,
+                "project": { "type": "string", "description": "Catalog project, instead of task: its name or path (see list_projects). Commands are probed in the project's folder." },
+                "harness": { "type": "string", "enum": HARNESSES, "description": "With project: omit for the project's profile default." },
+                "host": { "type": "string", "description": "With project: Rex host label, or auto (the default) for this host when in the project's pool, else the pool's first." },
+            },
+        },
+        "annotations": { "readOnlyHint": true },
+    })
 }
 
 fn message_parent_tool() -> Value {
@@ -810,6 +836,10 @@ fn call(name: &str, args: &Value, caller: &Caller, endpoint: &Endpoint) -> Resul
                 transcript::fetch_on,
                 |t, l| status_tags::classify_with_clef(t, l, now()),
             )
+        }
+        "list_commands" => {
+            let target = commands_target(args, || find_open(str_arg(args, "task")?, endpoint))?;
+            COMMANDS.list(&target, commands::fetch)
         }
         "message_task" => message_task(args, endpoint),
         "message_parent" => message_parent(args, caller, endpoint),
@@ -1714,6 +1744,7 @@ fn read_task_with_triage(
     {
         out["triage"] = val;
     }
+    log_usage(&mut out, &log);
     // The task is there even when its log isn't (yet: an agent just
     // spawned writes none until it starts), so a poller still gets
     // its status.
@@ -1725,6 +1756,162 @@ fn read_task_with_triage(
         out["transcript_error"] = log["error"].take();
     }
     Ok(out)
+}
+
+/// Where `list_commands` asks for an agent's commands: host, profile,
+/// harness and folder, as `commands::fetch` takes them.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CommandsTarget {
+    host: String,
+    profile: String,
+    harness: String,
+    dir: String,
+}
+
+/// `list_commands`'s target: the open task `args` names (found by
+/// `find`), else its catalog project's.
+fn commands_target(
+    args: &Value,
+    find: impl FnOnce() -> Result<(Value, Vec<Value>), String>,
+) -> Result<CommandsTarget, String> {
+    match (opt_arg(args, "task"), opt_arg(args, "project")) {
+        (Some(_), Some(_)) => Err("give task or project, not both".into()),
+        (Some(_), None) => Ok(task_commands_target(&find()?.0)),
+        (None, Some(project)) => {
+            let projects = catalog()?;
+            let found = find_project(&projects, project)?;
+            let pool: Vec<String> = hosts::pool(found)
+                .iter()
+                .map(|h| hosts::resolve(h))
+                .collect();
+            project_commands_target(
+                found,
+                opt_arg(args, "harness"),
+                opt_arg(args, "host"),
+                &pool,
+                default_harness,
+            )
+        }
+        (None, None) => Err("give task (PROJECT/NAME) or project".into()),
+    }
+}
+
+/// Where an open task's agent runs, as `transcript::fetch_on` finds it.
+fn task_commands_target(task: &Value) -> CommandsTarget {
+    let f = |k: &str| task[k].as_str().unwrap_or("").to_string();
+    let dir = f("worktree");
+    let profile = match f("profile") {
+        p if !p.is_empty() => p,
+        _ if dir.contains("/dev/src/amfaro") => "work".into(),
+        _ => "personal".into(),
+    };
+    let harness = match split_harness(&f("harness")).0 {
+        "" => HARNESSES[0].to_string(),
+        h => h.to_string(),
+    };
+    CommandsTarget {
+        host: f("host"),
+        profile,
+        harness,
+        dir,
+    }
+}
+
+/// Where a session not spawned yet in `project` would run: `host` unless
+/// auto, else this host when `pool` (the project's resolved hosts) has it,
+/// else the pool's first; the profile default harness (peeked, so no
+/// round-robin turn is taken) unless `harness` is given.
+fn project_commands_target(
+    project: &Project,
+    harness: Option<&str>,
+    host: Option<&str>,
+    pool: &[String],
+    default: impl FnOnce(&str) -> String,
+) -> Result<CommandsTarget, String> {
+    let harness = match harness {
+        Some(h) if HARNESSES.contains(&h) => h.to_string(),
+        Some(h) => return Err(format!("unknown harness {h}")),
+        None => split_harness(&default(&project.profile)).0.to_string(),
+    };
+    let host = if let Some(h) = host.filter(|h| *h != "auto") {
+        hosts::resolve(h)
+    } else {
+        let here = local_label();
+        if pool.contains(&here) {
+            here
+        } else {
+            pool.first()
+                .cloned()
+                .ok_or_else(|| format!("{} has no hosts", project.name))?
+        }
+    };
+    Ok(CommandsTarget {
+        host,
+        profile: project.profile.clone(),
+        harness,
+        dir: project.path.clone(),
+    })
+}
+
+/// How long `list_commands` keeps a probe's result.
+const COMMANDS_TTL: Duration = Duration::from_mins(10);
+
+/// `list_commands`'s results by target, each with when it was fetched.
+static COMMANDS: CommandsCache = CommandsCache(Mutex::new(Vec::new()));
+
+struct CommandsCache(Mutex<Vec<(CommandsTarget, Instant, Vec<SlashCommand>)>>);
+
+impl CommandsCache {
+    /// `target`'s commands as `list_commands` returns them: cached for
+    /// `COMMANDS_TTL`, else fetched (outside the lock, so other targets
+    /// aren't held up; failures aren't cached).
+    fn list(
+        &self,
+        target: &CommandsTarget,
+        fetch: impl FnOnce(&str, &str, &str, &str) -> Result<Vec<SlashCommand>, String>,
+    ) -> Result<Value, String> {
+        let cached = {
+            let mut entries = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            entries.retain(|(_, at, _)| at.elapsed() < COMMANDS_TTL);
+            entries
+                .iter()
+                .find(|(t, _, _)| t == target)
+                .map(|(_, _, list)| list.clone())
+        };
+        let list = if let Some(list) = cached {
+            list
+        } else {
+            let list = fetch(&target.host, &target.profile, &target.harness, &target.dir)?;
+            let mut entries = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            entries.retain(|(t, _, _)| t != target);
+            entries.push((target.clone(), Instant::now(), list.clone()));
+            list
+        };
+        Ok(json!({
+            "harness": target.harness,
+            "anywhere": commands::anywhere(&target.harness),
+            "commands": list
+                .iter()
+                .map(|c| json!({ "name": c.name, "description": c.description, "hint": c.hint }))
+                .collect::<Vec<_>>(),
+        }))
+    }
+}
+
+/// Copy the transcript log's context usage and model into `out`: `tokens`
+/// (the last turn's context tokens) when the log counts them, and the log's
+/// assistant model as `log_model`, which also fills `model` when the task
+/// wasn't spawned with an explicit one.
+fn log_usage(out: &mut Value, log: &Value) {
+    if let Some(tokens) = log["tokens"].as_u64() {
+        out["tokens"] = tokens.into();
+    }
+    if let Some(model) = log["model"].as_str().filter(|m| !m.is_empty()) {
+        out["log_model"] = model.into();
+        if out["model"].as_str().is_none_or(str::is_empty) {
+            out["model"] = model.into();
+        }
+    }
 }
 
 /// The open task named `PROJECT/NAME`, or a bare NAME only one has.
@@ -2927,6 +3114,7 @@ mod tests {
                 "spawn_task",
                 "read_task",
                 "message_task",
+                "list_commands",
                 "message_parent",
                 "stop_task",
                 "suspend_task",
@@ -3012,6 +3200,118 @@ mod tests {
         assert!(INSTRUCTIONS.contains("search_threads"));
         assert!(INSTRUCTIONS.contains("read_thread"));
         assert!(INSTRUCTIONS.contains("resume_task"));
+    }
+
+    #[test]
+    fn read_task_reports_log_tokens_and_model() {
+        let mut spawned = task_record("switchyard", "pinned", "w-pinned", None);
+        spawned["model"] = "claude-opus-5-5".into();
+        let open = vec![task_record("switchyard", "plain", "w-plain", None), spawned];
+        let log = |_: &str, _: &str, _: &str| json!({ "entries": [], "tokens": 1215, "model": "claude-sonnet-5-5" });
+        let read = |name| read_task_with(name, 0, open.clone(), || unreachable!(), log).unwrap();
+        let plain = read("switchyard/plain");
+        assert_eq!(plain["tokens"], 1215);
+        assert_eq!(plain["model"], "claude-sonnet-5-5");
+        assert_eq!(plain["log_model"], "claude-sonnet-5-5");
+        let pinned = read("switchyard/pinned");
+        assert_eq!(pinned["model"], "claude-opus-5-5");
+        assert_eq!(pinned["log_model"], "claude-sonnet-5-5");
+        let bare = read_task_with(
+            "switchyard/plain",
+            0,
+            open.clone(),
+            || unreachable!(),
+            |_, _, _| json!({ "entries": [] }),
+        )
+        .unwrap();
+        assert!(bare.get("tokens").is_none() && bare.get("model").is_none());
+    }
+
+    #[test]
+    fn list_commands_targets_tasks_and_projects() {
+        let mut task = task_record("switchyard", "t", "w-t", None);
+        task["harness"] = "pi:gpt-6".into();
+        task["worktree"] = "/home/johna/dev/src/amfaro/x".into();
+        assert_eq!(
+            task_commands_target(&task),
+            CommandsTarget {
+                host: "omarchy".into(),
+                profile: "work".into(),
+                harness: "pi".into(),
+                dir: "/home/johna/dev/src/amfaro/x".into(),
+            }
+        );
+        let project = Project {
+            name: "switchyard".into(),
+            path: "~/dev/src/playground/switchyard".into(),
+            profile: "personal".into(),
+            clone_url: String::new(),
+            hosts: Vec::new(),
+            tracker: String::new(),
+            worktree: true,
+        };
+        let pool = ["nowhere".to_string(), local_label()];
+        let here =
+            project_commands_target(&project, None, None, &pool, |_| "agy:x".into()).unwrap();
+        assert_eq!(
+            (here.host.as_str(), here.harness.as_str()),
+            (local_label().as_str(), "agy")
+        );
+        assert_eq!(here.dir, project.path);
+        let there = project_commands_target(
+            &project,
+            Some("pi"),
+            Some("auto"),
+            &pool[..1],
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(
+            (there.host.as_str(), there.harness.as_str()),
+            ("nowhere", "pi")
+        );
+        assert!(
+            project_commands_target(&project, Some("vim"), None, &pool, |_| String::new()).is_err()
+        );
+        assert!(project_commands_target(&project, None, None, &[], |_| "claude".into()).is_err());
+        assert!(commands_target(&json!({}), || unreachable!()).is_err());
+        assert!(
+            commands_target(&json!({ "task": "a/b", "project": "c" }), || unreachable!()).is_err()
+        );
+    }
+
+    #[test]
+    fn list_commands_caches_probes_but_not_failures() {
+        let cache = CommandsCache(Mutex::new(Vec::new()));
+        let target = CommandsTarget {
+            host: "h".into(),
+            profile: "personal".into(),
+            harness: "claude".into(),
+            dir: "/d".into(),
+        };
+        assert!(
+            cache
+                .list(&target, |_, _, _, _| Err("down".into()))
+                .is_err()
+        );
+        let wrap = SlashCommand {
+            name: "wrap".into(),
+            description: "Commit and integrate".into(),
+            hint: "[no-push]".into(),
+        };
+        let first = cache
+            .list(&target, |_, _, _, _| Ok(vec![wrap.clone()]))
+            .unwrap();
+        assert_eq!(
+            first,
+            json!({
+                "harness": "claude",
+                "anywhere": true,
+                "commands": [{ "name": "wrap", "description": "Commit and integrate", "hint": "[no-push]" }],
+            })
+        );
+        let again = cache.list(&target, |_, _, _, _| unreachable!()).unwrap();
+        assert_eq!(again, first);
     }
 
     #[test]
