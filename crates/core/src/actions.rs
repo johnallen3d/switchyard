@@ -864,6 +864,38 @@ fn typing(text: &str) -> Vec<Typing> {
     steps
 }
 
+/// Where the per-pane typing locks live, beside the task registry.
+fn typing_lock_dir() -> std::path::PathBuf {
+    crate::tasks::tasks_path().with_file_name("switchyard-typing")
+}
+
+/// An exclusive lock on typing into `block` on `host`, held until the file
+/// is dropped. It is an flock in `dir`, so messages from other processes
+/// (the CLI, the tab picker) wait on it too, not just the server's threads.
+fn typing_lock(dir: &Path, host: &str, block: &str) -> Result<std::fs::File, String> {
+    let name: String = format!("{host}-{block}")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let path = dir.join(format!("{name}.lock"));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    file.lock()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(file)
+}
+
 /// Send `text` to the agent in `window` on `host`, as if John typed it in
 /// the tab: typed text with shift-Enter between its lines (so newlines stay
 /// in the message), then Enter. It is typed rather than pasted because an
@@ -935,6 +967,9 @@ fn message_from_hosts(
         ));
     }
     let text = carry_from(sources, host, text)?;
+    // Held until the Enter: two messages typed into one pane at once would
+    // interleave, and one's Enter would submit part of the other.
+    let _typing = typing_lock(&typing_lock_dir(), host, block)?;
     for step in typing(&text) {
         match step {
             Typing::Text(chunk) => rex(host, &["send", "-s", session, "-b", block, "--", &chunk])?,
@@ -2513,6 +2548,26 @@ mod tests {
                 Typing::Text(format!("é{}", "b".repeat(10))),
             ]
         );
+    }
+
+    #[test]
+    fn typing_into_one_pane_waits_for_the_message_before_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "switchyard-typing-test-{}-{}",
+            std::process::id(),
+            now()
+        ));
+        let held = typing_lock(&dir, "h", "block:1").unwrap();
+        let busy = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join("h-block_1.lock"))
+            .unwrap();
+        assert!(busy.try_lock().is_err(), "a second writer must wait");
+        let other = typing_lock(&dir, "h", "block:2").unwrap();
+        drop(held);
+        assert!(busy.try_lock().is_ok(), "free once the first is done");
+        drop(other);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
