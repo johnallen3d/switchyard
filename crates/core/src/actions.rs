@@ -2565,6 +2565,13 @@ mod tests {
         assert!(busy.try_lock().is_err(), "a second writer must wait");
         let other = typing_lock(&dir, "h", "block:2").unwrap();
         drop(held);
+        // A process another test is spawning holds a copy of every open
+        // file (close-on-exec ones too) until its exec finishes, and with
+        // it the lock, so it can take a moment to come free.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while busy.try_lock().is_err() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert!(busy.try_lock().is_ok(), "free once the first is done");
         drop(other);
         let _ = std::fs::remove_dir_all(&dir);
