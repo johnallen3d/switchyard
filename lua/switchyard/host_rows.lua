@@ -16,6 +16,23 @@ local groups = {}
 -- Agents report status per pane; a tab shows its most urgent one. Idle
 -- counts only for the W row: a tab whose agents are all idle shows none.
 local urgency = { idle = 1, done = 2, working = 3, error = 4, blocked = 5 }
+-- agy emits blocked/permission/"Approve plan" (non-blocking artifact review)
+-- after a turn writes under brain/<id>/, even though the chat prompt is open.
+-- Keep in sync with crates/core/src/rex.rs NORMALIZE_STATUS_LUA.
+local function normalize_status(r)
+  local app = r.effective_app or r.app or ""
+  if (app == "antigravity" or app == "agy")
+    and r.state == "blocked"
+    and (r.kind == nil or r.kind == "" or r.kind == "permission")
+    and r.msg == "Approve plan"
+  then
+    return {
+      state = "done", kind = "", msg = "", updated_at = r.updated_at,
+      app = r.app, effective_app = r.effective_app, owner = r.owner,
+    }
+  end
+  return r
+end
 local with_status = rex.args.status == "yes"
 -- Panes with an agent working or blocked, as hosts.rs's probe counts them.
 local busy = 0
@@ -44,7 +61,8 @@ do
         local status = server.block.call(terminal, "program_status",
           { session_id = session.session_id, block_id = id })
         local pane_busy = false
-        for _, record in ipairs((status and status.records) or {}) do
+        for _, raw in ipairs((status and status.records) or {}) do
+          local record = normalize_status(raw)
           if best == nil or (urgency[record.state] or 0) > (urgency[best.state] or 0) then
             best = record
           end

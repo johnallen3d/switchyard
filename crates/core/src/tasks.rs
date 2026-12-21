@@ -564,7 +564,8 @@ for _, s in ipairs((list and list.sessions) or {}) do
       if l.kind == "tiled" then
         for _, b in ipairs(l.blocks or {}) do
           local st = rex.block.call(T, "program_status", { session_id = s.session_id, block_id = b.block_id })
-          for _, r in ipairs((st and st.records) or {}) do
+          for _, raw in ipairs((st and st.records) or {}) do
+            local r = normalize_status(raw)
             if best == nil or (urgency[r.state] or 0) > (urgency[best.state] or 0) then best = r end
           end
         end
@@ -709,8 +710,9 @@ fn host_windows(host: &str) -> Option<HostWindows> {
     if host != local_label() {
         cmd.args(["-S", host]);
     }
+    let script = format!("{}{WINDOWS_SCRIPT}", crate::rex::NORMALIZE_STATUS_LUA);
     let out = cmd
-        .args(["do", "-e", WINDOWS_SCRIPT])
+        .args(["do", "-e", &script])
         .stdin(Stdio::null())
         .output()
         .ok()

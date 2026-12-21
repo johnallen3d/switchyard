@@ -195,7 +195,8 @@ for _, s in ipairs((list and list.sessions) or {}) do
     for _, l in ipairs(w.layers or {}) do
       for _, b in ipairs(l.blocks or {}) do
         local st = rex.block.call(T, "program_status", { session_id = s.session_id, block_id = b.block_id })
-        for _, r in ipairs((st and st.records) or {}) do
+        for _, raw in ipairs((st and st.records) or {}) do
+          local r = normalize_status(raw)
           if r.state == "working" or r.state == "blocked" then agents = agents + 1; break end
         end
       end
@@ -281,8 +282,9 @@ fn probe(host: &str, project: &str) -> Option<Probe> {
     if host != local_label() {
         cmd.args(["-S", host]);
     }
+    let script = format!("{}{PROBE_SCRIPT}", crate::rex::NORMALIZE_STATUS_LUA);
     let rex = cmd
-        .args(["do", "-e", PROBE_SCRIPT, &format!("project={project}")])
+        .args(["do", "-e", &script, &format!("project={project}")])
         .stdin(Stdio::null())
         .output()
         .ok()

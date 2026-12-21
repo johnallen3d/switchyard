@@ -156,6 +156,27 @@ pub fn rex_json(host: &str, args: &[&str]) -> Result<serde_json::Value, String> 
     serde_json::from_slice(&out.stdout).map_err(|e| format!("rex {}: {e}", args.join(" ")))
 }
 
+/// Lua preamble defining `normalize_status(r)` for Rex `program_status`
+/// records: `agy` emits `blocked`/`permission`/`"Approve plan"` (non-blocking
+/// artifact review) after a turn writes under `brain/<id>/`, even though the
+/// chat prompt is open. Keep in sync with `lua/switchyard/host_rows.lua`.
+pub(crate) const NORMALIZE_STATUS_LUA: &str = r#"
+local function normalize_status(r)
+  local app = r.effective_app or r.app or ""
+  if (app == "antigravity" or app == "agy")
+    and r.state == "blocked"
+    and (r.kind == nil or r.kind == "" or r.kind == "permission")
+    and r.msg == "Approve plan"
+  then
+    return {
+      state = "done", kind = "", msg = "", updated_at = r.updated_at,
+      app = r.app, effective_app = r.effective_app, owner = r.owner,
+    }
+  end
+  return r
+end
+"#;
+
 /// Run a Bash script on `host` from stdin: over SSH by Rex label (as `probe`
 /// reaches hosts; their login shell is Fish), or locally for the config
 /// host. None when it can't be started or the host can't be reached;

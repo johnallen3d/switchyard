@@ -98,7 +98,8 @@ for _, w in ipairs((view and view.windows) or {}) do
       if l.kind == "tiled" then
         for _, b in ipairs(l.blocks or {}) do
           local st = rex.block.call(T, "program_status", { session_id = sid, block_id = b.block_id })
-          for _, r in ipairs((st and st.records) or {}) do
+          for _, raw in ipairs((st and st.records) or {}) do
+            local r = normalize_status(raw)
             local u = urgency[r.state] or 0.5
             if rank == nil or u > rank then best, rank = { block = b.block_id, record = r }, u end
           end
@@ -159,7 +160,8 @@ pub fn pane_with_screen(host: &str, session: &str, window: &str) -> Result<Value
 
 fn pane_lookup(host: &str, session: &str, window: &str, screen: bool) -> Result<Value, String> {
     let args = json!({ "session": session, "window": window, "screen": screen }).to_string();
-    rex_json(host, &["do", "-e", PANE_SCRIPT, "--json", "--args", &args])
+    let script = format!("{}{PANE_SCRIPT}", crate::rex::NORMALIZE_STATUS_LUA);
+    rex_json(host, &["do", "-e", &script, "--json", "--args", &args])
 }
 
 /// The menu of a prompt an agent is blocked on, read from the end of its
