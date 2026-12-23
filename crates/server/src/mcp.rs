@@ -89,7 +89,7 @@ const SEARCH_MAX: usize = 100;
 const THREAD_DEFAULT: usize = atuin::DEFAULT_THREAD_ENTRIES;
 const THREAD_MAX: usize = atuin::MAX_THREAD_ENTRIES;
 
-const INSTRUCTIONS: &str = "Switchyard runs agent tasks: each is an agent (claude, pi or agy, the Antigravity CLI) in a Rex tab, \
+const INSTRUCTIONS: &str = "Switchyard runs agent tasks: each is an agent (claude or pi; some existing tasks run agy, the Antigravity CLI) in a Rex tab, \
 working in a Git worktree of a catalog project on one of John's hosts. Tasks are named PROJECT/NAME. \
 list_tasks shows the open ones with live status (working, idle, blocked on a prompt, scheduled to resume itself by a timer or background job, at wake_at when known, and watchdog retry info when active; pass include_suspended: true to also list explicitly suspended tasks). \
 list_projects shows the catalog projects you can spawn into (grouped by profile, with defaults and recent projects); list_work_items lists a project's open cards or issues; \
@@ -2093,10 +2093,9 @@ fn normalise(name: &str) -> String {
 fn model_help() -> String {
     let list = |h| models(h)[1..].join(", ");
     format!(
-        "Optional model for the harness; explicit model skips complexity auto-routing. Omit for the profile/harness default (or Clef-flash complexity tiering when Workers AI is configured; a model alone picks the harness that lists it). claude: {}. pi: {}. agy: {}.",
+        "Optional model for the harness; explicit model skips complexity auto-routing. Omit for the profile/harness default (or Clef-flash complexity tiering when Workers AI is configured; a model alone picks the harness that lists it). claude: {}. pi: {}.",
         list("claude"),
-        list("pi"),
-        list("agy")
+        list("pi")
     )
 }
 
@@ -2342,7 +2341,7 @@ mod tests {
         let explicit = super::resolve_spawn_harness_with(
             None,
             Some("opus"),
-            "agy:gemini-4-neon-high",
+            "pi",
             "Fix typo",
             None,
             |_, _| panic!("scorer must not run when model is explicitly specified"),
@@ -2354,20 +2353,20 @@ mod tests {
         let light = super::resolve_spawn_harness_with(
             None,
             None,
-            "agy:gemini-4-neon-high",
+            "claude:opus",
             "Fix typo in README",
             None,
             |_, _| Some(Ok(scored(ComplexityTier::Light, 0.25))),
         );
-        assert_eq!(light.harness, "agy:gemini-3.8-flash-high");
-        assert_eq!(light.default_spec, "agy:gemini-4-neon-high");
+        assert_eq!(light.harness, "claude:haiku");
+        assert_eq!(light.default_spec, "claude:opus");
         assert_eq!(light.score.unwrap().tier, ComplexityTier::Light);
 
         // Explicit harness without model routes within that harness.
         let harness_only = super::resolve_spawn_harness_with(
             Some("claude"),
             None,
-            "agy:gemini-4-neon-high",
+            "pi",
             "Fix typo",
             None,
             |_, _| Some(Ok(scored(ComplexityTier::Light, 0.3))),
@@ -2378,23 +2377,23 @@ mod tests {
         let heavy = super::resolve_spawn_harness_with(
             None,
             None,
-            "agy:gemini-4-neon-high",
+            "claude:opus",
             "Design distributed consensus",
             None,
             |_, _| Some(Ok(scored(ComplexityTier::Heavy, 2.9))),
         );
-        assert_eq!(heavy.harness, "agy:gemini-4-neon-high");
+        assert_eq!(heavy.harness, "claude:opus");
 
         // Unconfigured or API error fails open to default.
         let unconfigured = super::resolve_spawn_harness_with(
             None,
             None,
-            "agy:gemini-4-neon-high",
+            "claude:opus",
             "Fix typo",
             None,
             |_, _| None,
         );
-        assert_eq!(unconfigured.harness, "agy:gemini-4-neon-high");
+        assert_eq!(unconfigured.harness, "claude:opus");
         assert!(unconfigured.score.is_none());
 
         let errored =
@@ -3346,7 +3345,6 @@ mod tests {
         let expected_harnesses = json!({
             "claude": &models("claude")[1..],
             "pi": &models("pi")[1..],
-            "agy": &models("agy")[1..],
         });
         assert_eq!(
             projects_list(

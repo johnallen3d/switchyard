@@ -310,7 +310,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_task_offers_pi_and_agy_models() {
+    fn claude_task_offers_pi_models() {
         let mut c = Chooser::new(
             ("s".into(), "w".into()),
             "switchyard/demo".into(),
@@ -324,13 +324,13 @@ mod tests {
         assert!(c.question().unwrap().contains("Replaces the running agent"));
         assert_eq!(c.key(key(KeyCode::Enter)), Outcome::Switch("pi".into()));
 
-        // Last entry is an agy model, confirmed and switched cleanly.
+        // Last entry is a pi model, confirmed and switched cleanly.
         c.key(key(KeyCode::End));
         assert_eq!(c.key(key(KeyCode::Enter)), Outcome::Stay);
-        assert!(c.question().unwrap().contains("in agy:"));
+        assert!(c.question().unwrap().contains("in pi:"));
         match c.key(key(KeyCode::Enter)) {
-            Outcome::Switch(spec) => assert!(spec.starts_with("agy:"), "{spec}"),
-            other => panic!("expected Switch to agy, got {other:?}"),
+            Outcome::Switch(spec) => assert!(spec.starts_with("pi:"), "{spec}"),
+            other => panic!("expected Switch to pi, got {other:?}"),
         }
     }
 
@@ -407,7 +407,6 @@ mod tests {
         assert!(text.contains("Switch harness"), "{text}");
         assert!(text.contains("from claude:opus"), "{text}");
         assert!(text.contains("pi"), "{text}");
-        assert!(text.contains("agy"), "{text}");
         assert!(!text.contains("not supported by Atuin"), "{text}");
 
         c.key(key(KeyCode::Enter));

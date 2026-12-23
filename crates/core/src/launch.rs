@@ -666,7 +666,8 @@ fn launch_project(host: &str, path: &str, resume: Option<(&str, &str)>) -> Resul
 /// and work item before anything starts, and return the work item trimmed
 /// (None when blank). An empty or `auto` harness, the profile default, is
 /// left to the launch, except on a resume. A resume keeps whatever model the
-/// task recorded, even one since dropped from the list.
+/// task recorded, even one since dropped from the list, and may be on
+/// Antigravity, which new work can't start on.
 fn check_request<'a>(
     name: &str,
     harness: &str,
@@ -681,7 +682,8 @@ fn check_request<'a>(
     }
     if !wants_default(harness, resume) {
         let (harness, model) = split_harness(harness);
-        if !HARNESSES.contains(&harness) {
+        let known = HARNESSES.contains(&harness) || (resume && harness == "agy");
+        if !known {
             return Err(format!("unknown harness {harness}"));
         }
         if let Some(model) = model.filter(|m| !resume && !models(harness).contains(m)) {

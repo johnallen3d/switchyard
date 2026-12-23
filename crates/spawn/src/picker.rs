@@ -2556,8 +2556,10 @@ mod tests {
     #[test]
     fn a_followed_round_robin_default_launches_as_auto() {
         let mut app = app();
-        app.defaults
-            .insert("personal".into(), "agy:gemini-4-neon-high".into());
+        app.defaults.insert(
+            "personal".into(),
+            "pi:subscription-codex/gpt-6.1-sol".into(),
+        );
         app.rotating.insert("personal".into());
         app.query = "repo".into();
         app.refilter();
@@ -2565,21 +2567,23 @@ mod tests {
         assert_eq!(harness(&app), hex("auto"));
         assert_eq!(
             app.harness_spec(),
-            "agy:gemini-4-neon-high",
+            "pi:subscription-codex/gpt-6.1-sol",
             "shown as peeked"
         );
         app.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
         assert_eq!(harness(&app), hex(HARNESSES[0]), "a pick is launched as is");
         app.picked = None;
         app.rotating.clear();
-        assert_eq!(harness(&app), hex("agy:gemini-4-neon-high"));
+        assert_eq!(harness(&app), hex("pi:subscription-codex/gpt-6.1-sol"));
     }
 
     #[test]
     fn work_starts_on_its_profile_default_until_one_is_picked() {
         let mut app = app();
-        app.defaults
-            .insert("personal".into(), "agy:gemini-4-neon".into());
+        app.defaults.insert(
+            "personal".into(),
+            "pi:subscription-codex/gpt-6.1-sol".into(),
+        );
         let pick = |path: &str, spec: &str| {
             format!(
                 "agent/{}/{}/{}/{}",
@@ -2591,12 +2595,15 @@ mod tests {
         };
         app.query = "repo".into();
         app.refilter();
-        assert_eq!(app.pick(), pick("~/catalog/repo", "agy:gemini-4-neon"));
+        assert_eq!(
+            app.pick(),
+            pick("~/catalog/repo", "pi:subscription-codex/gpt-6.1-sol")
+        );
         let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
         app.key(ctrl('l'));
         assert_eq!(
             app.pick(),
-            pick("~/catalog/repo", "agy:gemini-4-neon-xhigh"),
+            pick("~/catalog/repo", "pi:subscription-codex/gpt-6-astra"),
             "ctrl-l steps on from the default's model"
         );
         app.key(ctrl('t'));

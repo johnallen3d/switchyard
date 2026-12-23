@@ -252,12 +252,11 @@ whenever credentials are absent or the API is unreachable):
   `stuck-in-clippy`) into `ready-to-wrap`.
 - **Task complexity routing (`@cf/cloudflare/clef-flash`):** Scores incoming
   `spawn_task` prompts on a `0..3` complexity/ambiguity rubric to route
-  straightforward tasks to lighter models (`claude:haiku`,
-  `agy:gemini-3.8-flash-high`) and moderate tasks to mid-tier models
-  (`claude:sonnet`, `agy:gemini-4-neon-medium`), while reserving the configured
-  default (`opus`, `agy:gemini-4-neon-high`) for complex, ambiguous, or
-  uncertain work. Explicit `model` overrides skip auto-routing, and missing
-  credentials or API errors fail open to the configured default.
+  straightforward tasks to lighter models (`claude:haiku`) and moderate tasks
+  to mid-tier models (`claude:sonnet`), while reserving the configured default
+  (`opus`) for complex, ambiguous, or uncertain work. Explicit `model`
+  overrides skip auto-routing, and missing credentials or API errors fail open
+  to the configured default.
 
 Secrets are never stored in `config.toml`; inject them from Doppler
 (`notes`/`prd`) into the `switchyard server` environment, e.g.:

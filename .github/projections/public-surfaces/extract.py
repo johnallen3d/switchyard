@@ -194,7 +194,7 @@ def infer_param_type(val_text: str) -> str:
         if lits:
             return " | ".join(f'"{lit}"' for lit in lits)
     if re.search(r'"enum"\s*:\s*HARNESSES', val_text):
-        return '"claude" | "pi" | "agy"'
+        return '"claude" | "pi"'
     type_m = re.search(r'"type"\s*:\s*"([^"]+)"', val_text)
     if not type_m:
         return "any"

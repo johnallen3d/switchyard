@@ -135,13 +135,13 @@ pub struct TriageResult {
 #[serde(rename_all = "snake_case")]
 pub enum ComplexityTier {
     /// Trivial or small scoped task (`0..1`): route to a fast, light model
-    /// (`haiku` / `gemini-3.8-flash-high`).
+    /// (`haiku`).
     Light,
     /// Moderate multi-file feature or scoped debugging (`~2`): route to a
-    /// balanced mid-tier model (`sonnet` / `gemini-4-neon-medium`).
+    /// balanced mid-tier model (`sonnet`).
     Standard,
     /// Complex, ambiguous, or uncertain task (`3` or tail-heavy): reserve the
-    /// configured default model (`opus` / `gemini-4-neon-high`).
+    /// configured default model (`opus`).
     Heavy,
 }
 
@@ -519,17 +519,6 @@ pub fn route_harness_for_tier(base_spec: &str, tier: ComplexityTier) -> String {
         },
         ("claude", ComplexityTier::Standard) => match base_model {
             None | Some("opus" | "fable") => Some("sonnet"),
-            other => other,
-        },
-        ("agy", ComplexityTier::Light) => match base_model {
-            Some(m) if m.starts_with("gemini-3.8-flash") => Some(m),
-            _ => Some("gemini-3.8-flash-high"),
-        },
-        ("agy", ComplexityTier::Standard) => match base_model {
-            None | Some("gemini-4-neon" | "gemini-4-neon-xhigh" | "gemini-4-neon-high") => {
-                Some("gemini-4-neon-medium")
-            }
-            Some("claude-opus-4-6-thinking") => Some("claude-sonnet-4-6"),
             other => other,
         },
         ("pi", ComplexityTier::Light | ComplexityTier::Standard) => match base_model {
@@ -1143,22 +1132,6 @@ mod tests {
             "claude:haiku"
         );
 
-        assert_eq!(
-            route_harness_for_tier("agy:gemini-4-neon-high", ComplexityTier::Light),
-            "agy:gemini-3.8-flash-high"
-        );
-        assert_eq!(
-            route_harness_for_tier("agy:gemini-4-neon-high", ComplexityTier::Standard),
-            "agy:gemini-4-neon-medium"
-        );
-        assert_eq!(
-            route_harness_for_tier("agy:gemini-4-neon-high", ComplexityTier::Heavy),
-            "agy:gemini-4-neon-high"
-        );
-        assert_eq!(
-            route_harness_for_tier("agy:gemini-3.8-flash-low", ComplexityTier::Light),
-            "agy:gemini-3.8-flash-low"
-        );
         assert_eq!(
             route_harness_for_tier("pi:anthropic/claude-opus-5-5", ComplexityTier::Light),
             "pi:anthropic/claude-sonnet-5-5"

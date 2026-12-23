@@ -244,12 +244,12 @@ in {
             type = types.attrsOf (types.either types.str (types.listOf types.str));
             default = {};
             example = {
-              work = "agy:gemini-4-neon";
-              personal = ["claude" "agy:gemini-4-neon-high"];
+              work = "claude:opus";
+              personal = ["claude" "pi:subscription-codex/gpt-6.1-sol"];
             };
             description = ''
               Default agent for new work per profile group, as
-              `HARNESS[:MODEL]` (harness claude, pi or agy; a model from the
+              `HARNESS[:MODEL]` (harness claude or pi; a model from the
               picker's list), or a list of them taken in turn (round-robin).
               The new-session picker starts on it, and the tab picker's Work
               view and MCP `spawn_task` use it when no harness is given.

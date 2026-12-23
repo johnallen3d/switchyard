@@ -6622,7 +6622,7 @@ impl App {
             row.push(("⌃B", "work items: open, read, comment, close, mark ready"));
         }
         if task.is_some_and(|t| !t.is_orphan()) {
-            row.push(("⌃E", "continue in another harness (claude, pi, agy)"));
+            row.push(("⌃E", "continue in another harness (claude, pi)"));
             row.push(("⌃H", "move task to another compatible host"));
         }
         if self.view == View::Inbox && task.is_some_and(|t| t.open_pr().is_some()) {

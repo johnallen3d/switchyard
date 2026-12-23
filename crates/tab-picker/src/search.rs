@@ -131,10 +131,7 @@ pub fn help_section() -> crate::help::Section {
             ("⌃O", "cycle store filter (all, personal, work)"),
             ("⌃R", "run the search again"),
             ("⌃B", "work items: open, read, comment, close, mark ready"),
-            (
-                "⌃E",
-                "continue mapped task in another harness (claude, pi, agy)",
-            ),
+            ("⌃E", "continue mapped task in another harness (claude, pi)"),
             ("⌃H", "move mapped task to another compatible host"),
             ("⌃Y", "copy store, harness, session ID and folder"),
             ("↑↓ j k ⌃P ⌃N", "move through results"),

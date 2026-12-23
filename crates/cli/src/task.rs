@@ -33,7 +33,7 @@ WORK_ITEM (/shepherd, or /skill:shepherd for pi, with the item's title
 and URL), opens the work's tab on HOST (auto: the catalog project's
 least busy host; Git folders use their listed host and primary
 checkout), records the task, and prints HOST<TAB>SESSION_ID<TAB>WINDOW_ID.
-HARNESS is claude, pi, or agy, or HARNESS:MODEL to start it on MODEL (launch
+HARNESS is claude or pi, or HARNESS:MODEL to start it on MODEL (launch
 takes the models the new-agent picker offers). run sets up the worktree
 and runs the harness in the current tab,
 starting AGENT_SESSION with PROMPT as its first message or resuming it.

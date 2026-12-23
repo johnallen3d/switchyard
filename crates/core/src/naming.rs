@@ -9,14 +9,14 @@ use std::path::{Path, PathBuf};
 
 use crate::config::HarnessDefault;
 
-/// The agent harnesses work can run in; the first is the default where the
-/// config's `[harnesses]` names none (see `default_harness`).
-pub const HARNESSES: [&str; 3] = ["claude", "pi", "agy"];
+/// The agent harnesses new work can run in; the first is the default where
+/// the config's `[harnesses]` names none (see `default_harness`). Tasks
+/// already on Antigravity (`agy`) still work, but nothing new starts on it.
+pub const HARNESSES: [&str; 2] = ["claude", "pi"];
 
 /// The models work can pick for `harness`; the first, empty, is the
 /// harness's own default. Claude's are its aliases for the latest of each
-/// family; pi's name their provider so the pattern is unambiguous;
-/// Antigravity's (`agy`) are IDs from `agy models`.
+/// family; pi's name their provider so the pattern is unambiguous.
 #[must_use]
 pub fn models(harness: &str) -> &'static [&'static str] {
     match harness {
@@ -28,19 +28,6 @@ pub fn models(harness: &str) -> &'static [&'static str] {
             "subscription-codex/gpt-6-luna",
             "anthropic/claude-opus-5-5",
             "anthropic/claude-sonnet-5-5",
-        ],
-        "agy" => &[
-            "",
-            "gemini-4-neon",
-            "gemini-4-neon-xhigh",
-            "gemini-4-neon-high",
-            "gemini-4-neon-medium",
-            "gemini-4-neon-low",
-            "gemini-3.8-flash-high",
-            "gemini-3.8-flash-medium",
-            "gemini-3.8-flash-low",
-            "claude-opus-4-6-thinking",
-            "claude-sonnet-4-6",
         ],
         _ => &[""],
     }
@@ -266,17 +253,10 @@ mod tests {
 
     #[test]
     fn configured_defaults_keep_only_known_harnesses_and_models() {
-        for spec in [
-            "agy:gemini-4-neon",
-            "agy:gemini-4-neon-xhigh",
-            "agy:gemini-4-neon-high",
-            "agy:gemini-4-neon-medium",
-            "agy:gemini-4-neon-low",
-            "pi",
-        ] {
+        for spec in ["claude:opus", "pi"] {
             assert_eq!(single(spec), [spec]);
         }
-        assert_eq!(single("agy:no-such-model"), ["agy"]);
+        assert_eq!(single("pi:no-such-model"), ["pi"]);
         assert_eq!(single("nope:opus"), [HARNESSES[0]]);
         assert_eq!(single(""), [HARNESSES[0]]);
         assert_eq!(harness_pool_in(&HashMap::new(), "p"), [HARNESSES[0]]);
@@ -291,7 +271,7 @@ mod tests {
         };
         assert_eq!(
             list(&["claude", "nope", "agy:bad", "claude:opus", "claude"]),
-            ["claude", "agy", "claude:opus", "claude"]
+            ["claude", "claude:opus", "claude"]
         );
         assert_eq!(list(&[]), [HARNESSES[0]]);
         assert_eq!(list(&["nope"]), [HARNESSES[0]]);
