@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 
 use serde::Deserialize;
 
+use crate::naming::{HARNESSES, split_harness};
 use crate::rex::{home, local_label};
 
 #[derive(Debug, Default, Deserialize)]
@@ -43,6 +44,57 @@ pub struct Config {
     /// new work, or a list of them to take in turn (see
     /// `naming::default_harness`).
     pub harnesses: HashMap<String, HarnessDefault>,
+    /// `[harnesses_off]`: the harnesses new work can't use, per profile
+    /// group. A table of its own, since binaries from before it ignore an
+    /// unknown table but reject an unknown shape in `[harnesses]`.
+    pub harnesses_off: HarnessesOff,
+}
+
+/// `[harnesses_off]`: harness names by profile group. Tasks already on one
+/// still list, resume and archive.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(transparent)]
+pub struct HarnessesOff(HashMap<String, Vec<String>>);
+
+impl HarnessesOff {
+    /// The harnesses new work under `profile` can use. A task with no
+    /// recorded profile is personal.
+    #[must_use]
+    pub fn available(&self, profile: &str) -> Vec<&'static str> {
+        let profile = if profile.is_empty() {
+            "personal"
+        } else {
+            profile
+        };
+        let off = self.0.get(profile).map_or(&[][..], Vec::as_slice);
+        HARNESSES
+            .into_iter()
+            .filter(|h| !off.iter().any(|o| o == h))
+            .collect()
+    }
+
+    /// Check that new work under `profile` can use `spec`, a known
+    /// `HARNESS[:MODEL]`.
+    ///
+    /// # Errors
+    ///
+    /// Fails, naming the harnesses that are available, when it is turned off.
+    pub fn check(&self, profile: &str, spec: &str) -> Result<(), String> {
+        let harness = split_harness(spec).0;
+        let available = self.available(profile);
+        if available.contains(&harness) {
+            return Ok(());
+        }
+        let available = if available.is_empty() {
+            "none".to_string()
+        } else {
+            available.join(", ")
+        };
+        Err(format!(
+            "can't use {spec}: {harness} is turned off for {profile} work \
+             ([harnesses_off] in Switchyard's config); available: {available}"
+        ))
+    }
 }
 
 /// A `[harnesses]` entry: one `HARNESS[:MODEL]`, or a round-robin pool.
@@ -327,6 +379,7 @@ pub fn read() -> Result<Config, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::naming::harness_pool_in;
 
     #[test]
     fn harnesses_take_a_spec_or_a_pool() {
@@ -343,6 +396,27 @@ mod tests {
             cfg.harnesses["personal"],
             HarnessDefault::Pool(vec!["claude".into(), "agy:gemini-4-neon-high".into()])
         );
+    }
+
+    #[test]
+    fn a_turned_off_harness_is_refused_and_skipped_for_its_profile_only() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [harnesses]
+            personal = ["pi", "claude:opus"]
+            work = "pi"
+            [harnesses_off]
+            personal = ["pi"]
+            "#,
+        )
+        .unwrap();
+        let off = &cfg.harnesses_off;
+        let err = off.check("personal", "pi:some/model").unwrap_err();
+        assert!(err.contains("available: claude"), "{err}");
+        assert!(off.check("personal", "claude").is_ok());
+        assert!(off.check("work", "pi").is_ok());
+        assert_eq!(harness_pool_in(&cfg, "personal"), ["claude:opus"]);
+        assert_eq!(harness_pool_in(&cfg, "work"), ["pi"]);
     }
 
     #[test]

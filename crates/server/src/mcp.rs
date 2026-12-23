@@ -49,6 +49,7 @@ use serde_json::{Value, json};
 use switchyard_core::atuin::{self, Store};
 use switchyard_core::checkpoint::Checkpoint;
 use switchyard_core::commands::{self, SlashCommand};
+use switchyard_core::config::HarnessesOff;
 use switchyard_core::hosts::{self, Project, catalog};
 use switchyard_core::launch::{Parent, Placement, launch_text};
 use switchyard_core::naming::{
@@ -511,7 +512,7 @@ fn tools() -> Value {
         },
         {
             "name": "list_projects",
-            "description": "List the configured catalog projects that spawn_task accepts, in catalog order, each with its hosts and its profile's default_harness (a round-robin pool's current turn, not taken; rotating is true for a pool), plus groups (project names by profile, as the spawn picker groups them), recent (projects most recently spawned into first, archived tasks included), and available harnesses and models.",
+            "description": "List the configured catalog projects that spawn_task accepts, in catalog order, each with its hosts and its profile's default_harness (a round-robin pool's current turn, not taken; rotating is true for a pool) and available_harnesses (the only ones spawn_task accepts for it), plus groups (project names by profile, as the spawn picker groups them), recent (projects most recently spawned into first, archived tasks included), and harnesses (every harness and its models; a profile may have some turned off, see available_harnesses).",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": { "readOnlyHint": true },
         },
@@ -537,7 +538,7 @@ fn tools() -> Value {
                 "properties": {
                     "project": { "type": "string", "description": "Catalog project: its name (the folder name) or path (see list_projects)." },
                     "name": { "type": "string", "description": "Optional task name, normalised as the picker does (lowercase, spaces become dashes); omit or leave empty to auto-name from prompt. For worktree projects, the branch is feature/NAME." },
-                    "harness": { "type": "string", "enum": HARNESSES, "description": "Omit for the project's profile default (the config's [harnesses], else claude)." },
+                    "harness": { "type": "string", "enum": HARNESSES, "description": "Omit for the project's profile default (the config's [harnesses], else claude). Must be one of the project's available_harnesses (see list_projects)." },
                     "model": { "type": "string", "description": model_help() },
                     "prompt": { "type": "string", "description": "The agent's first message." },
                     "host": { "type": "string", "description": "Rex host label, or auto (the default) for the project's least busy host." },
@@ -820,6 +821,9 @@ fn call(name: &str, args: &Value, caller: &Caller, endpoint: &Endpoint) -> Resul
         "list_projects" => Ok(projects_list(
             &catalog()?,
             default_harness_rotating,
+            &switchyard_core::config::read()
+                .map(|c| c.harnesses_off)
+                .unwrap_or_default(),
             &recent_projects(&load_tasks()?),
         )),
         "list_work_items" => work_items(find_project(&catalog()?, str_arg(args, "project")?)?),
@@ -1579,11 +1583,12 @@ fn summary(task: &Value, open: &[Value]) -> Value {
 }
 
 /// Response payload for `list_projects`: `harness` gives a profile's
-/// default and whether it rotates; `recent` is the registry's projects,
+/// default and whether it rotates; `off` the harnesses it can't use; `recent` is the registry's projects,
 /// newest first, of which only catalog ones are listed.
 fn projects_list(
     projects: &[Project],
     harness: impl Fn(&str) -> (String, bool),
+    off: &HarnessesOff,
     recent: &[String],
 ) -> Value {
     let harnesses: serde_json::Map<String, Value> = HARNESSES
@@ -1600,7 +1605,11 @@ fn projects_list(
     json!({
         "projects": projects
             .iter()
-            .map(|p| project_summary(p, harness(&p.profile)))
+            .map(|p| {
+                let mut out = project_summary(p, harness(&p.profile));
+                out["available_harnesses"] = json!(off.available(&p.profile));
+                out
+            })
             .collect::<Vec<_>>(),
         "groups": groups
             .iter()
@@ -3353,6 +3362,7 @@ mod tests {
                     "personal" => ("agy:gemini-4-neon".into(), true),
                     _ => ("claude".into(), false),
                 },
+                &HarnessesOff::default(),
                 &["notes".into(), "gone".into(), "switchyard".into()],
             ),
             json!({
@@ -3363,6 +3373,7 @@ mod tests {
                         "profile": "personal",
                         "default_harness": "agy:gemini-4-neon",
                         "rotating": true,
+                        "available_harnesses": ["claude", "pi"],
                         "worktree": true,
                         "hosts": ["omarchy", "config"],
                         "tracker": "fizzy:6284043/board-1",
@@ -3373,6 +3384,7 @@ mod tests {
                         "profile": "work",
                         "default_harness": "claude",
                         "rotating": false,
+                        "available_harnesses": ["claude", "pi"],
                         "worktree": true,
                     },
                     {
@@ -3381,6 +3393,7 @@ mod tests {
                         "profile": "personal",
                         "default_harness": "agy:gemini-4-neon",
                         "rotating": true,
+                        "available_harnesses": ["claude", "pi"],
                         "worktree": false,
                         "hosts": ["omarchy"],
                     },
@@ -3394,7 +3407,12 @@ mod tests {
             })
         );
         assert_eq!(
-            projects_list(&[], |_| ("claude".into(), false), &[]),
+            projects_list(
+                &[],
+                |_| ("claude".into(), false),
+                &HarnessesOff::default(),
+                &[]
+            ),
             json!({ "projects": [], "groups": [], "recent": [], "harnesses": expected_harnesses })
         );
     }

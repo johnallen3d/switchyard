@@ -42,7 +42,7 @@ use ratatui::{DefaultTerminal, Frame};
 use ratatui_textarea::TextArea;
 use switchyard_core::autoname::{nameable, suggest_name, warm_up};
 use switchyard_core::commands::{self, SlashCommand};
-use switchyard_core::config;
+use switchyard_core::config::{self, HarnessesOff};
 use switchyard_core::folders::{self, Folder};
 use switchyard_core::hosts::{AUTO, CONFIG, Project, catalog, compatible, dev_hosts, pool};
 use switchyard_core::items::{self, OpenItem, OpenItems};
@@ -293,8 +293,10 @@ struct App {
     defaults_rx: Option<Receiver<HashMap<String, String>>>,
     /// The harness and model picked with ctrl-t and ctrl-l, as indexes
     /// into `HARNESSES` and the harness's `models` (0 is its own default);
-    /// None follows the highlighted target's profile default.
+    /// None follows the highlighted target's profile default. Read through
+    /// `picked`, which drops a harness in `off` for the target's profile.
     picked: Option<(usize, usize)>,
+    off: HarnessesOff,
     focus: Focus,
     query: String,
     /// The name, work item and prompt fields: readline-style editors (see
@@ -391,6 +393,7 @@ impl App {
             rotating: HashSet::new(),
             defaults_rx: None,
             picked: None,
+            off: HarnessesOff::default(),
             focus: Focus::Project,
             query: String::new(),
             name: text_field(),
@@ -465,15 +468,16 @@ impl App {
             return;
         };
         let remote = server::remote_url().is_some();
+        self.off = config.harnesses_off.clone();
         for profile in config.harnesses.keys() {
-            let pool = harness_pool_in(&config.harnesses, profile);
+            let pool = harness_pool_in(config, profile);
             if pool.len() > 1 {
                 self.rotating.insert(profile.clone());
             }
             let spec = if remote || pool.len() <= 1 {
                 pool[0].clone()
             } else {
-                default_harness_in(&config.harnesses, profile)
+                default_harness_in(config, profile)
             };
             self.defaults.insert(profile.clone(), spec);
         }
@@ -549,10 +553,10 @@ impl App {
     /// The highlighted target's profile default harness and model, as
     /// indexes like `picked`'s.
     fn default_choice(&self) -> (usize, usize) {
-        let spec = self
-            .defaults
-            .get(&self.target_profile())
-            .map_or(HARNESSES[0], String::as_str);
+        let profile = self.target_profile();
+        let available = self.off.available(&profile);
+        let first = available.first().copied().unwrap_or(HARNESSES[0]);
+        let spec = self.defaults.get(&profile).map_or(first, String::as_str);
         let (harness, model) = split_harness(spec);
         let h = HARNESSES.iter().position(|x| *x == harness).unwrap_or(0);
         let m = model
@@ -564,7 +568,13 @@ impl App {
     /// The harness and model new work would get: as picked, else the
     /// default.
     fn choice(&self) -> (usize, usize) {
-        self.picked.unwrap_or_else(|| self.default_choice())
+        self.picked().unwrap_or_else(|| self.default_choice())
+    }
+
+    /// `picked`, unless its harness is off for the highlighted target.
+    fn picked(&self) -> Option<(usize, usize)> {
+        let available = self.off.available(&self.target_profile());
+        self.picked.filter(|p| available.contains(&HARNESSES[p.0]))
     }
 
     /// The chosen model, or None for the harness's own default.
@@ -585,7 +595,7 @@ impl App {
     /// followed, so the launch takes the pool's turn rather than the one
     /// shown; else `harness_spec`.
     fn launch_harness(&self) -> String {
-        if self.picked.is_none() && self.rotating.contains(&self.target_profile()) {
+        if self.picked().is_none() && self.rotating.contains(&self.target_profile()) {
             "auto".into()
         } else {
             self.harness_spec()
@@ -1312,7 +1322,13 @@ impl App {
             KeyCode::Char('s') if ctrl => self.toggle_kind(),
             KeyCode::Char('t') if ctrl && self.kind == Kind::Agent => {
                 let (h, _) = self.choice();
-                self.picked = Some(((h + 1) % HARNESSES.len(), 0));
+                let available = self.off.available(&self.target_profile());
+                let next = (1..HARNESSES.len())
+                    .map(|n| (h + n) % HARNESSES.len())
+                    .find(|n| available.contains(&HARNESSES[*n]));
+                if let Some(next) = next {
+                    self.picked = Some((next, 0));
+                }
             }
             KeyCode::Char('l') if ctrl && self.kind == Kind::Agent => {
                 let (h, m) = self.choice();
@@ -2521,6 +2537,7 @@ mod tests {
         app.name.insert_str("folder-work");
         // Claude on its own default, whatever this host's config says.
         app.defaults.clear();
+        app.off = HarnessesOff::default();
         app.rotating.clear();
         app.defaults_rx = None;
         app.recent = Recent::default();

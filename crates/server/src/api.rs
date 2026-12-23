@@ -264,7 +264,7 @@ fn default_harnesses() -> Value {
             c.harnesses
                 .keys()
                 .map(|profile| {
-                    let spec = naming::default_harness_in(&c.harnesses, profile);
+                    let spec = naming::default_harness_in(&c, profile);
                     (profile.clone(), Value::String(spec))
                 })
                 .collect()

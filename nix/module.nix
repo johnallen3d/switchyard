@@ -256,6 +256,19 @@ in {
               Groups without an entry use claude.
             '';
           };
+          harnesses_off = mkOption {
+            type = types.attrsOf (types.listOf (types.enum ["claude" "pi"]));
+            default = {};
+            example = {
+              personal = ["pi"];
+            };
+            description = ''
+              Harnesses new work can't use, per profile group: the pickers
+              don't offer them, launches and harness switches refuse them, and
+              `harnesses` entries on them are skipped. Existing tasks still
+              list, resume and archive.
+            '';
+          };
           palette = mkOption {
             type = types.attrsOf types.str;
             default = {};

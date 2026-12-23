@@ -108,6 +108,12 @@ impl Chooser {
         }
     }
 
+    /// Offer only targets in `harnesses`; None when that leaves nothing.
+    pub fn only(mut self, harnesses: &[&str]) -> Option<Self> {
+        self.entries.retain(|e| harnesses.contains(&e.harness));
+        (!self.entries.is_empty()).then_some(self)
+    }
+
     pub fn key(&mut self, k: KeyEvent) -> Outcome {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         if let Some(spec) = self.confirm.take() {

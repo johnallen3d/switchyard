@@ -1458,6 +1458,8 @@ struct App {
     excluded: Vec<std::path::PathBuf>,
     /// The same folders as written, for tabs on other hosts.
     excluded_raw: Vec<String>,
+    /// The config's `[harnesses_off]`, which ctrl-e leaves out.
+    harnesses_off: switchyard_core::config::HarnessesOff,
     /// Queued `(pick, dir, rex_direction)` from a `rex-data:split` paste.
     pending_split: Option<(String, String, &'static str)>,
 }
@@ -1508,6 +1510,7 @@ impl App {
             edit_requested: false,
             excluded: Vec::new(),
             excluded_raw: Vec::new(),
+            harnesses_off: switchyard_core::config::HarnessesOff::default(),
             pending: HashMap::new(),
             list_area: Rect::default(),
             started: Instant::now(),
@@ -3105,12 +3108,19 @@ impl App {
             return;
         }
         let (model, ended) = (t.model.clone(), t.ended.is_some());
+        let available = self.harnesses_off.available(&t.profile);
         let Some(key) = self.selected_key() else {
             return;
         };
         self.armed = Armed::No;
         self.moved();
-        self.harness = Some(harness::Chooser::new(key, label, source, model, ended));
+        self.harness =
+            harness::Chooser::new(key, label.clone(), source, model, ended).only(&available);
+        if self.harness.is_none() {
+            self.note = Some(Toast::error(format!(
+                "no other harness is turned on for {label}'s profile"
+            )));
+        }
     }
 
     /// A key for the switch-harness float: what it does here, and what it
@@ -8541,9 +8551,9 @@ fn start(view: View, current: Option<&str>, quick: bool, fed: bool) -> io::Resul
     let mut app = App::new((String::new(), String::new()), view);
     app.quick = quick;
     app.fed = fed;
-    app.excluded_raw = switchyard_core::config::read()
-        .map(|c| c.inbox.exclude)
-        .unwrap_or_default();
+    let config = switchyard_core::config::read().unwrap_or_default();
+    app.excluded_raw = config.inbox.exclude;
+    app.harnesses_off = config.harnesses_off;
     app.excluded = resolve_folders(&app.excluded_raw);
     if let Some(c) = current {
         app.set_current(c);

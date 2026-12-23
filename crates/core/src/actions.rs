@@ -298,7 +298,8 @@ fn migrate_resumed_record(
 ///
 /// # Errors
 ///
-/// Fails when the target spec is unknown, no matching task exists, the task
+/// Fails when the target spec is unknown or turned off for the task's
+/// profile, no matching task exists, the task
 /// is an orphan worktree, Atuin doesn't support the profile or source/target
 /// harness, no source session exists, conversion fails, or Rex can't launch
 /// the new pane/tab.
@@ -323,6 +324,9 @@ pub fn switch_harness(
         ));
     }
     let profile = field("profile");
+    crate::launch::harnesses_off()
+        .check(&profile, &spec)
+        .map_err(|e| format!("{label}: {e}"))?;
     let source_harness = match field("harness").as_str() {
         "" => "claude".to_string(),
         h => h.to_string(),

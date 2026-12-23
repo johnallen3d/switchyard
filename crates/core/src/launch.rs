@@ -458,6 +458,9 @@ fn launch_with(
     } else {
         harness
     };
+    if resume.is_none() {
+        harnesses_off().check(&project.profile, spec)?;
+    }
     // `task run` takes the whole spec; the registry keeps its parts.
     let (harness, model) = split_harness(spec);
     let host = launch_host(host, &project, name)?;
@@ -695,6 +698,14 @@ fn check_request<'a>(
         return Err(format!("{}: {problem}", work_item.unwrap_or_default()));
     }
     Ok(work_item)
+}
+
+/// The config's `[harnesses_off]`, read fresh so a long-running server sees
+/// edits; nothing is off when it can't be read.
+pub(crate) fn harnesses_off() -> crate::config::HarnessesOff {
+    crate::config::read()
+        .map(|c| c.harnesses_off)
+        .unwrap_or_default()
 }
 
 /// Whether a launch's harness asks for the profile default: empty or `auto`,

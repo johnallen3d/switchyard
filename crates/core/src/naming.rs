@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 
-use crate::config::HarnessDefault;
+use crate::config::{Config, HarnessDefault};
 
 /// The agent harnesses new work can run in; the first is the default where
 /// the config's `[harnesses]` names none (see `default_harness`). Tasks
@@ -61,7 +61,7 @@ pub fn harness_spec(harness: &str, model: Option<&str>) -> String {
 #[must_use]
 pub fn default_harness(profile: &str) -> String {
     match crate::config::read() {
-        Ok(config) => default_harness_in(&config.harnesses, profile),
+        Ok(config) => default_harness_in(&config, profile),
         Err(_) => HARNESSES[0].to_string(),
     }
 }
@@ -72,20 +72,17 @@ pub fn default_harness(profile: &str) -> String {
 pub fn default_harness_rotating(profile: &str) -> (String, bool) {
     match crate::config::read() {
         Ok(config) => (
-            default_harness_in(&config.harnesses, profile),
-            harness_pool_in(&config.harnesses, profile).len() > 1,
+            default_harness_in(&config, profile),
+            harness_pool_in(&config, profile).len() > 1,
         ),
         Err(_) => (HARNESSES[0].to_string(), false),
     }
 }
 
-/// `default_harness` under `harnesses`, a config's `[harnesses]` table.
+/// `default_harness` under `config`.
 #[must_use]
-pub fn default_harness_in<S: std::hash::BuildHasher>(
-    harnesses: &HashMap<String, HarnessDefault, S>,
-    profile: &str,
-) -> String {
-    let pool = harness_pool_in(harnesses, profile);
+pub fn default_harness_in(config: &Config, profile: &str) -> String {
+    let pool = harness_pool_in(config, profile);
     if pool.len() <= 1 {
         return pool[0].clone();
     }
@@ -113,28 +110,31 @@ pub fn next_default_harness(profile: &str) -> String {
 /// fresh so a long-running server sees `[harnesses]` edits.
 fn configured_pool(profile: &str) -> Vec<String> {
     match crate::config::read() {
-        Ok(config) => harness_pool_in(&config.harnesses, profile),
+        Ok(config) => harness_pool_in(&config, profile),
         Err(_) => vec![HARNESSES[0].to_string()],
     }
 }
 
-/// `profile`'s defaults under `harnesses`, a config's `[harnesses]` table,
-/// as known `HARNESS[:MODEL]` specs in order: unknown harnesses are dropped,
-/// unknown models fall back to the harness's own default, and an empty pool
-/// becomes the first harness. Never empty.
+/// `profile`'s defaults under `config`'s `[harnesses]`, as known
+/// `HARNESS[:MODEL]` specs in order: unknown harnesses and those turned off
+/// for `profile` are dropped, unknown models fall back to the harness's own
+/// default, and an empty pool becomes the first available harness. Never
+/// empty.
 #[must_use]
-pub fn harness_pool_in<S: std::hash::BuildHasher>(
-    harnesses: &HashMap<String, HarnessDefault, S>,
-    profile: &str,
-) -> Vec<String> {
-    let specs: &[String] = match harnesses.get(profile) {
+pub fn harness_pool_in(config: &Config, profile: &str) -> Vec<String> {
+    let available = config.harnesses_off.available(profile);
+    let specs: &[String] = match config.harnesses.get(profile) {
         Some(HarnessDefault::Single(spec)) => std::slice::from_ref(spec),
         Some(HarnessDefault::Pool(specs)) => specs,
         None => &[],
     };
-    let pool: Vec<String> = specs.iter().filter_map(|s| known_harness(s)).collect();
+    let pool: Vec<String> = specs
+        .iter()
+        .filter_map(|s| known_harness(s))
+        .filter(|s| available.contains(&split_harness(s).0))
+        .collect();
     if pool.is_empty() {
-        vec![HARNESSES[0].to_string()]
+        vec![available.first().unwrap_or(&HARNESSES[0]).to_string()]
     } else {
         pool
     }
@@ -244,7 +244,11 @@ mod tests {
     use super::*;
 
     fn pool(entry: HarnessDefault) -> Vec<String> {
-        harness_pool_in(&HashMap::from([("p".to_string(), entry)]), "p")
+        let config = Config {
+            harnesses: HashMap::from([("p".to_string(), entry)]),
+            ..Config::default()
+        };
+        harness_pool_in(&config, "p")
     }
 
     fn single(spec: &str) -> Vec<String> {
@@ -259,7 +263,7 @@ mod tests {
         assert_eq!(single("pi:no-such-model"), ["pi"]);
         assert_eq!(single("nope:opus"), [HARNESSES[0]]);
         assert_eq!(single(""), [HARNESSES[0]]);
-        assert_eq!(harness_pool_in(&HashMap::new(), "p"), [HARNESSES[0]]);
+        assert_eq!(harness_pool_in(&Config::default(), "p"), [HARNESSES[0]]);
     }
 
     #[test]

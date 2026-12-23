@@ -111,6 +111,9 @@ Settings live in system-config's
 generated config. The Mac owns the task registry; standalone Linux pickers show
 tabs only.
 
+`harnesses_off.personal = ["pi"];` stops new personal work from using Pi;
+existing Pi tasks still resume and archive.
+
 ## Server
 
 `switchyard server` keeps the pickers' data current on the Mac: one
@@ -162,8 +165,8 @@ Launch UIs (the spawn picker, Marvin's launch sheet) follow one order:
 **project → work item (optional) → prompt → host/harness/model → spawn**.
 `list_projects` gives the projects (`groups` by profile, `recent` first),
 each with its `hosts` and its profile's `default_harness` (a pool's current
-turn, peeked; `rotating` when it changes per spawn); `list_work_items`
-gives the work items; `spawn_task` launches.
+turn, peeked; `rotating` when it changes per spawn) and
+`available_harnesses` (those its profile allows); `list_work_items` gives the work items; `spawn_task` launches.
 
 Tasks are named `PROJECT/NAME`. `spawn_task` records the calling agent as
 the new task's parent when it knows how to reach it:
