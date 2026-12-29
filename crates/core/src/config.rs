@@ -30,6 +30,8 @@ pub struct Config {
     pub control_plane: ControlPlane,
     /// switchyard-server's MCP endpoint for agents on the tailnet.
     pub mcp: Mcp,
+    /// `[access]`: the Tailscale devices that may use the server's HTTP port.
+    pub access: Access,
     /// `[inbox]`: what the tab picker's Inbox leaves out.
     pub inbox: Inbox,
     /// `[watchdog]`: automatic recovery of non-interactive stalls in
@@ -145,6 +147,42 @@ impl Default for Mcp {
         Mcp {
             enabled: None,
             port: 7391,
+        }
+    }
+}
+
+/// `[access]`: which Tailscale devices may use switchyard-server's HTTP port
+/// (see the server's `access`).
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Access {
+    pub mode: AccessMode,
+    /// Stable Tailscale device IDs by a readable name.
+    pub devices: HashMap<String, String>,
+}
+
+/// What happens to a device outside `[access.devices]`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccessMode {
+    /// Nothing is checked.
+    #[default]
+    Off,
+    /// It's logged and answered.
+    Log,
+    /// It's logged and refused.
+    Enforce,
+}
+
+impl AccessMode {
+    /// The mode `name` gives in the config, if any.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "off" => Some(Self::Off),
+            "log" => Some(Self::Log),
+            "enforce" => Some(Self::Enforce),
+            _ => None,
         }
     }
 }
@@ -452,6 +490,23 @@ mod tests {
         );
         assert_eq!(cfg.control_host_on("m4-mbp"), "omarchy");
         assert!(!cfg.mcp_enabled_on("m4-mbp"));
+    }
+
+    #[test]
+    fn access_is_off_unless_set() {
+        assert_eq!(Config::default().access.mode, AccessMode::Off);
+        let cfg: Config = toml::from_str(
+            r#"
+            [access]
+            mode = "log"
+            [access.devices]
+            mac = "nMac"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.access.mode, AccessMode::Log);
+        assert_eq!(cfg.access.devices["mac"], "nMac");
+        assert!(toml::from_str::<Config>("[access]\nmode = \"on\"").is_err());
     }
 
     #[test]

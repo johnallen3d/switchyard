@@ -2,7 +2,8 @@
 //! host. Only the config host (the Mac) can spawn, and nothing can reach it
 //! but this: the endpoint listens on loopback and the Mac's Tailscale
 //! address, and answers peers from loopback or the tailnet only. There is
-//! no token; the tailnet is the boundary.
+//! no token; the tailnet is the boundary, narrowed to chosen devices when
+//! `[access]` in the config says so (see `access`).
 //!
 //! Transport: MCP's Streamable HTTP, at `POST /mcp`, with every reply a
 //! single JSON body (no SSE streams, so `GET /mcp` is 405) and no sessions.
@@ -65,6 +66,7 @@ use switchyard_core::workers_ai::{
 };
 use switchyard_core::{actions, items, status_tags, transcript};
 
+use crate::access::Access;
 use crate::api;
 use crate::notices;
 use crate::socket::Asks;
@@ -110,6 +112,8 @@ pub struct Endpoint {
     pub asks: Asks,
     /// Whether `POST /mcp` is served (remote `/api/*` is always served).
     pub mcp_enabled: bool,
+    /// Which devices are answered, on every route.
+    pub access: Arc<Access>,
 }
 
 /// Listen on loopback now and on the Tailscale address once there is one.
@@ -399,6 +403,7 @@ fn connection(stream: TcpStream, endpoint: &Endpoint) -> io::Result<()> {
         crate::log(&format!("mcp: refused {peer}: not on the tailnet"));
         return Ok(());
     }
+    let local = stream.local_addr()?;
     stream.set_read_timeout(Some(IDLE))?;
     let mut out = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
@@ -407,6 +412,10 @@ fn connection(stream: TcpStream, endpoint: &Endpoint) -> io::Result<()> {
             Ok(req) => req,
             Err(status) => return respond(&mut out, status, None, true, false),
         };
+        if !endpoint.access.admits(peer.ip(), local.ip(), &req.path) {
+            let body = json!({ "error": "this device may not use Switchyard" });
+            return respond(&mut out, 403, Some(&body), true, false);
+        }
         if req.path == "/api/subscribe" {
             if req.origin.is_some() {
                 return respond(
@@ -2462,6 +2471,7 @@ mod tests {
             shared: Arc::new(Shared::new()),
             asks: Asks { refresh, folders },
             mcp_enabled: true,
+            access: Arc::default(),
         }
     }
 

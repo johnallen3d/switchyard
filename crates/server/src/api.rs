@@ -465,6 +465,7 @@ mod tests {
                 folders: folders_tx,
             },
             mcp_enabled: false,
+            access: Arc::default(),
         };
         thread::spawn(move || {
             for _ in 0..8 {
@@ -528,6 +529,7 @@ mod tests {
                 folders: folders_tx,
             },
             mcp_enabled: false,
+            access: Arc::default(),
         };
         let req = |method: &str, path: &str, body: &[u8]| {
             let mut r = crate::mcp::Request::default();

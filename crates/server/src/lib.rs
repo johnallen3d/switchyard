@@ -21,12 +21,14 @@
 //!
 //! It also serves agents on the tailnet an MCP endpoint for the task
 //! operations (see `mcp`), since only this host can spawn and nothing else
-//! reaches it. `[mcp]` in the config turns it off or moves its port.
+//! reaches it. `[mcp]` in the config turns it off or moves its port, and
+//! `[access]` limits the port to chosen Tailscale devices (see `access`).
 //!
 //! Modes: bare (or `serve`) runs the server in the foreground; `snapshot`
 //! prints the running server's snapshot as JSON; `subscribe` prints one
 //! line per change until interrupted.
 
+mod access;
 mod api;
 mod hostinfo;
 mod mcp;
@@ -147,12 +149,16 @@ fn serve() -> Result<(), String> {
         refresh: closed.clone(),
         folders: wake,
     };
-    let cfg = switchyard_core::config::read().unwrap_or_default();
+    let cfg = access::config_or_closed(
+        switchyard_core::config::read(),
+        &switchyard_core::config::path(),
+    );
     mcp::start(
         mcp::Endpoint {
             shared: shared.clone(),
             asks: asks.clone(),
             mcp_enabled: cfg.mcp_enabled_on(&local),
+            access: Arc::new(access::Access::from_config(&cfg.access)),
         },
         cfg.mcp.port,
     );

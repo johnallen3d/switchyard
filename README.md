@@ -147,7 +147,7 @@ Only the Mac can spawn tasks, and nothing else can reach it, so the server
 also gives agents on the tailnet an MCP endpoint (Streamable HTTP, plain
 JSON replies). It listens on loopback and the Mac's Tailscale address, port
 7391, and answers only loopback and tailnet peers. There is no token: the
-tailnet is the boundary. Requests from browsers (with an `Origin` header)
+tailnet is the boundary, unless `[access]` narrows it (below). Requests from browsers (with an `Origin` header)
 are refused.
 
 | Tool             | Does                                                     |
@@ -236,6 +236,50 @@ and block in their first message, and pass them to `message_parent` and
 `spawn_task` themselves.
 
 `[mcp]` in the config sets `enabled` (default: on macOS only) and `port`.
+
+### Limiting which devices can connect
+
+By default any tailnet device can use the port. `[access]` narrows that to
+chosen Tailscale devices, on every route (`/mcp` and `/api/*`):
+
+```toml
+[access]
+mode = "log" # off (default), log or enforce
+
+[access.devices] # name = stable device ID
+macbook = "nAbCdEf12CNTRL"
+```
+
+- `log` answers everyone and logs who `enforce` would refuse, once an hour
+  per device, route and reason:
+  `access: would refuse nas (nXyz, 100.64.0.3) on /mcp: not in the device list`.
+- `enforce` logs the same way and answers 403. It also refuses a caller
+  Tailscale can't identify, which `log` lets through.
+- The server's own machine always passes, over loopback or its Tailscale
+  address. The names are only labels; the ID is what counts, and it changes
+  if a device is removed from the tailnet and added again.
+- `tailscale whois --json ADDRESS | jq -r .Node.StableID` gives an ID. The
+  server asks tailscaled's Linux socket (`/run/tailscale/tailscaled.sock`),
+  so on macOS every other device counts as unidentified. Don't use
+  `enforce` on a macOS server: it would refuse every other device.
+- A caller that arrives through a proxy or SSH tunnel on the server's machine
+  counts as that machine, so it always passes.
+- If the config file is there but can't be read or parsed, the server acts as
+  `enforce` with an empty list, and says so in its log. A missing file means
+  `off`.
+
+The server reads this when it starts. If `enforce` shuts out a device it
+shouldn't, go back to logging from a shell on the server's machine, without
+a deployment:
+
+```bash
+systemctl --user set-environment SWITCHYARD_ACCESS_MODE=log
+systemctl --user restart switchyard-server
+```
+
+That overrides `mode` until the user manager restarts (a reboot, usually), so
+fix the config too, then run `systemctl --user unset-environment
+SWITCHYARD_ACCESS_MODE`.
 
 ### Workers AI triage & complexity routing
 

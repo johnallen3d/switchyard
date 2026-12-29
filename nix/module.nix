@@ -141,6 +141,37 @@ in {
               };
             };
           };
+          access = mkOption {
+            default = {};
+            description = ''
+              Which Tailscale devices may use switchyard-server's HTTP port
+              (`/mcp` and `/api/*`). The server's own machine always may. Read
+              when the server starts.
+            '';
+            type = types.submodule {
+              options = {
+                mode = mkOption {
+                  type = types.enum ["off" "log" "enforce"];
+                  default = "off";
+                  description = ''
+                    What happens to a device outside `devices`: `off` checks
+                    nothing, `log` logs it and answers, `enforce` refuses it.
+                    Don't use `enforce` on a macOS server: devices can only be
+                    looked up on Linux, so it would refuse all the others.
+                  '';
+                };
+                devices = mkOption {
+                  type = types.attrsOf types.str;
+                  default = {};
+                  example = {macbook = "nAbCdEf12CNTRL";};
+                  description = ''
+                    Stable Tailscale device IDs by a readable name; see
+                    `tailscale whois --json ADDRESS` (`.Node.StableID`).
+                  '';
+                };
+              };
+            };
+          };
           watchdog = mkOption {
             default = {};
             description = ''
