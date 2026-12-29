@@ -46,7 +46,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
-use switchyard_core::server;
+use switchyard_core::server::{self, Fields};
 
 use crate::state::Shared;
 use crate::watch::Events;
@@ -69,7 +69,7 @@ pub fn main(args: &[String]) {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match a.as_slice() {
         [] | ["serve"] => serve(),
-        ["snapshot"] => server::snapshot().map(|snap| println!("{snap}")),
+        ["snapshot"] => server::snapshot(Fields::All).map(|snap| println!("{snap}")),
         ["subscribe"] => subscribe(),
         ["-h" | "--help"] => {
             println!("{USAGE}");
@@ -87,7 +87,7 @@ pub fn main(args: &[String]) {
 }
 
 fn subscribe() -> Result<(), String> {
-    for snap in server::subscribe()? {
+    for snap in server::subscribe(Fields::All)? {
         println!("{}", snap?);
     }
     Ok(())

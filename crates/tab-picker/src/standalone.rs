@@ -16,14 +16,16 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
+use serde_json::Value;
+use switchyard_core::actions;
 use switchyard_core::item_actions::{self, Action, Item};
 use switchyard_core::rex::{local_label, log, rex_command, select};
+use switchyard_core::server::{self, Fields};
 use switchyard_core::tasks::{live_tasks, reconcile_tasks};
-use switchyard_core::{actions, server};
 use switchyard_ui::protocol::{DATA, unhex};
 
 use crate::{changes, preview};
@@ -87,9 +89,11 @@ const RETRY: Duration = Duration::from_secs(5);
 /// and tries for a server every RETRY. A snapshot carries the whole state,
 /// so switching either way needs no catching up.
 ///
-/// `poke` asks for the data now, after an action: from the server, one
-/// snapshot (the action's own effects follow as pushes when the server
-/// hears of them); directly, a fetch.
+/// `poke` asks for the data now, after an action: with a live subscription,
+/// the snapshot it last gave, again (the action's own effects follow as
+/// pushes when the server hears of them); on one that may have died, a new
+/// snapshot from the server; directly, a fetch. The usage accounting takes
+/// its tasks from the subscription's snapshot too.
 pub struct Feed {
     pub rx: Receiver<String>,
     poke: Sender<()>,
@@ -109,8 +113,16 @@ impl Feed {
         let newest = Arc::new(Newest::default());
         // Try the server before anything starts, so a running one fills the
         // picker without a direct fetch beside it.
-        let first = server::subscribe().ok();
+        let mut first = server::subscribe(Fields::Lean).ok();
         on_server.store(first.is_some(), Ordering::Relaxed);
+        // Its first snapshot is here already: keep it before the usage
+        // accounting starts, which would download another.
+        if let Some(sub) = &mut first
+            && let Some(Ok(snap)) = sub.next()
+        {
+            newest.send(&tx, snap, true);
+            newest.follow(Some(sub.pulse()));
+        }
         {
             let (tx, poke, on_server, newest) =
                 (tx.clone(), poke.clone(), on_server.clone(), newest.clone());
@@ -119,12 +131,16 @@ impl Feed {
         let (preview, wants) = mpsc::channel();
         let (changes, changes_wanted) = mpsc::channel();
         if !quick {
-            let usage_tx = tx.clone();
+            let (usage_tx, newest) = (tx.clone(), newest.clone());
             thread::spawn(move || {
                 let mut collector = switchyard_core::usage::Collector::default();
                 loop {
-                    let body =
-                        serde_json::to_string(&collector.collect().summary()).unwrap_or_default();
+                    let usage = collector.collect(|| {
+                        newest
+                            .held()
+                            .map_or_else(|| server::snapshot(Fields::Lean), Ok)
+                    });
+                    let body = serde_json::to_string(&usage.summary()).unwrap_or_default();
                     if usage_tx.send(format!("{DATA}usage\n{body}")).is_err() {
                         return;
                     }
@@ -172,52 +188,83 @@ fn follow_server(
     loop {
         if let Some(sub) = sub.take() {
             on_server.store(true, Ordering::Relaxed);
+            let pulse = sub.pulse();
             for snap in sub {
                 let Ok(snap) = snap else { break };
-                if !newest.send(tx, &snap, true) {
+                if !newest.send(tx, snap, true) {
                     return;
                 }
+                newest.follow(Some(pulse.clone()));
             }
+            newest.follow(None);
             on_server.store(false, Ordering::Relaxed);
             if poke.send(()).is_err() {
                 return;
             }
         }
         thread::sleep(RETRY);
-        sub = server::subscribe().ok();
+        sub = server::subscribe(Fields::Lean).ok();
     }
 }
 
-/// The newest server snapshot sent to the picker, by `seq`. Pushes arrive in
-/// order on the subscription, but the snapshot a poke asks for comes on its
-/// own connection and can land after a newer push: one taken just before an
-/// archive's registry write would then put the archived task back as open
-/// until the next push.
+/// The newest server snapshot sent to the picker, by `seq`, kept to answer
+/// pokes and the usage accounting while the subscription is live. Pushes
+/// arrive in order on the subscription, but the snapshot a poke asks for
+/// comes on its own connection and can land after a newer push: one taken
+/// just before an archive's registry write would then put the archived task
+/// back as open until the next push.
 #[derive(Default)]
-struct Newest(Mutex<Option<u64>>);
+struct Newest {
+    snap: Mutex<Option<Value>>,
+    /// The subscription's, once `snap` is from it and until it ends.
+    pulse: Mutex<Option<server::Pulse>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 impl Newest {
     /// Send `snap`'s pastes unless it is a polled snapshot older than one
     /// already sent; a push always goes, and resets the order should the
     /// server have restarted. False once the picker has gone.
-    fn send(&self, tx: &Sender<String>, snap: &serde_json::Value, pushed: bool) -> bool {
-        let mut newest = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let seq = snap["seq"].as_u64();
-        if !pushed && seq.zip(*newest).is_some_and(|(seq, newest)| seq < newest) {
+    fn send(&self, tx: &Sender<String>, snap: Value, pushed: bool) -> bool {
+        let mut newest = lock(&self.snap);
+        let seq = |snap: &Value| snap["seq"].as_u64();
+        let last = newest.as_ref().and_then(seq);
+        if !pushed && seq(&snap).zip(last).is_some_and(|(seq, last)| seq < last) {
             return true;
         }
-        if seq.is_some() {
-            *newest = seq;
+        send_pastes(tx, newest.insert(snap))
+    }
+
+    fn follow(&self, pulse: Option<server::Pulse>) {
+        *lock(&self.pulse) = pulse;
+    }
+
+    /// Whether the kept snapshot is current: the subscription it came from
+    /// would have delivered any change.
+    fn live(&self) -> bool {
+        lock(&self.pulse).as_ref().is_some_and(server::Pulse::alive)
+    }
+
+    /// The current snapshot, if that needs no asking.
+    fn held(&self) -> Option<Value> {
+        self.live().then(|| lock(&self.snap).clone()).flatten()
+    }
+
+    /// Send the current snapshot's pastes again; None if it has to be asked
+    /// for, false once the picker has gone.
+    fn resend(&self, tx: &Sender<String>) -> Option<bool> {
+        if !self.live() {
+            return None;
         }
-        send_pastes(tx, snap)
+        lock(&self.snap).as_ref().map(|snap| send_pastes(tx, snap))
     }
 }
 
 /// Send a snapshot's pastes; false once the picker has gone.
-fn send_pastes(tx: &Sender<String>, snap: &serde_json::Value) -> bool {
+fn send_pastes(tx: &Sender<String>, snap: &Value) -> bool {
     let mut pastes = server::pastes(snap);
     if !switchyard_core::config::has_control_plane() {
         // A server elsewhere has no registry worth showing.
@@ -232,7 +279,8 @@ fn send_pastes(tx: &Sender<String>, snap: &serde_json::Value) -> bool {
 const NO_REGISTRY: &str = "no control plane configured for the task registry";
 
 /// Fetch directly whenever the server isn't answering: at once, after
-/// REFRESH and on a poke. With it answering, a poke gets one snapshot.
+/// REFRESH and on a poke. With it answering, a poke gets the current
+/// snapshot, downloaded only when the subscription may have died.
 fn fetch_when_needed(
     tx: &Sender<String>,
     poked: &Receiver<()>,
@@ -243,9 +291,11 @@ fn fetch_when_needed(
     loop {
         if due {
             let sent = if on_server.load(Ordering::Relaxed) {
-                // Should the server have just gone, follow_server's poke
-                // fetches directly.
-                server::snapshot().map_or(true, |snap| newest.send(tx, &snap, false))
+                newest.resend(tx).unwrap_or_else(|| {
+                    // Should the server have just gone, follow_server's poke
+                    // fetches directly.
+                    server::snapshot(Fields::Lean).map_or(true, |snap| newest.send(tx, snap, false))
+                })
             } else {
                 fetch(tx)
             };
@@ -633,6 +683,7 @@ fn logged(action: &str, r: Result<String, String>) -> Result<String, String> {
 mod tests {
     use super::Newest;
     use std::sync::mpsc::{Receiver, channel};
+    use switchyard_core::server;
 
     #[test]
     fn a_polled_snapshot_older_than_a_push_is_dropped() {
@@ -640,17 +691,33 @@ mod tests {
         let newest = Newest::default();
         let snap = |seq: u64| serde_json::json!({ "seq": seq, "tasks": [], "tasks_checked": true });
         let got = |rx: &Receiver<String>| rx.try_iter().count();
-        assert!(newest.send(&tx, &snap(206), true));
+        assert!(newest.send(&tx, snap(206), true));
         let pushed = got(&rx);
         assert!(pushed > 0);
         // The poke's snapshot, taken before the push, arrives after it.
-        assert!(newest.send(&tx, &snap(205), false));
+        assert!(newest.send(&tx, snap(205), false));
         assert_eq!(got(&rx), 0);
         // One as new still goes; a push after a server restart resets the order.
-        assert!(newest.send(&tx, &snap(206), false));
+        assert!(newest.send(&tx, snap(206), false));
         assert_eq!(got(&rx), pushed);
-        assert!(newest.send(&tx, &snap(3), true));
-        assert!(newest.send(&tx, &snap(4), false));
+        assert!(newest.send(&tx, snap(3), true));
+        assert!(newest.send(&tx, snap(4), false));
         assert_eq!(got(&rx), 2 * pushed);
+    }
+
+    #[test]
+    fn the_kept_snapshot_answers_only_while_the_subscription_is_live() {
+        let (tx, rx) = channel();
+        let newest = Newest::default();
+        let snap = |seq: u64| serde_json::json!({ "seq": seq, "tasks": [], "tasks_checked": true });
+        assert!(newest.send(&tx, snap(1), true));
+        assert!(newest.resend(&tx).is_none() && newest.held().is_none());
+        let sent = rx.try_iter().count();
+        newest.follow(Some(server::Pulse::default()));
+        assert_eq!(newest.resend(&tx), Some(true));
+        assert_eq!(rx.try_iter().count(), sent);
+        assert_eq!(newest.held(), Some(snap(1)));
+        newest.follow(None);
+        assert!(newest.resend(&tx).is_none() && newest.held().is_none());
     }
 }

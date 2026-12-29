@@ -204,8 +204,9 @@ pub struct State {
     alert: Option<Alert>,
     seq: u64,
     subscribers: Vec<Sender<String>>,
-    /// The subscribers that take deltas, and the snapshot they all have.
-    delta_subscribers: Vec<Sender<String>>,
+    /// The subscribers that take deltas, and whether lean ones, and the
+    /// snapshot they all have (a lean one's lacks some fields).
+    delta_subscribers: Vec<(Sender<String>, bool)>,
     base: Option<Value>,
 }
 
@@ -525,16 +526,26 @@ impl State {
     }
 
     /// Send `tx` every change from now on, as deltas if it takes them; the
-    /// snapshot they follow, which it needs first.
-    pub fn subscribe(&mut self, tx: Sender<String>, deltas: bool, now: Instant) -> Value {
-        let snap = self.snapshot(now);
+    /// snapshot they follow, which it needs first. `lean` leaves out what the
+    /// pickers don't read, from deltas and their snapshot.
+    pub fn subscribe(
+        &mut self,
+        tx: Sender<String>,
+        deltas: bool,
+        lean: bool,
+        now: Instant,
+    ) -> Value {
+        let mut snap = self.snapshot(now);
         if deltas {
             // Not every change to the state is published (an expired alert,
             // say), so this can differ from what the others have. One base
             // serves them all: bring them up to it.
             self.send_deltas(&snap, false);
-            self.delta_subscribers.push(tx);
+            self.delta_subscribers.push((tx, lean));
             self.base = Some(snap.clone());
+            if lean {
+                deltas::make_lean(&mut snap);
+            }
         } else {
             self.subscribers.push(tx);
         }
@@ -565,11 +576,21 @@ impl State {
         let Some(base) = self.base.as_ref() else {
             return;
         };
-        let delta = deltas::diff(base, snap);
+        let mut delta = deltas::diff(base, snap);
         if counted || deltas::changes_lists(&delta) {
-            let line = delta.to_string();
-            self.delta_subscribers
-                .retain(|tx| tx.send(line.clone()).is_ok());
+            let full = delta.to_string();
+            let trimmed = self
+                .delta_subscribers
+                .iter()
+                .any(|(_, lean)| *lean)
+                .then(|| {
+                    deltas::make_lean(&mut delta);
+                    delta.to_string()
+                });
+            self.delta_subscribers.retain(|(tx, lean)| {
+                let line = trimmed.as_ref().filter(|_| *lean).unwrap_or(&full);
+                tx.send(line.clone()).is_ok()
+            });
         }
     }
 }
@@ -1046,8 +1067,8 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let (gone, gone_rx) = mpsc::channel();
         drop(gone_rx);
-        s.subscribe(tx, false, Instant::now());
-        s.subscribe(gone, false, Instant::now());
+        s.subscribe(tx, false, false, Instant::now());
+        s.subscribe(gone, false, false, Instant::now());
         s.publish(Instant::now());
         let got: Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
         assert_eq!(got["seq"], 1);
@@ -1069,14 +1090,14 @@ mod tests {
 
         let ((old_tx, old), (a_tx, a), (b_tx, b)) =
             (mpsc::channel(), mpsc::channel(), mpsc::channel());
-        s.subscribe(old_tx, false, t0);
-        let mut a_snap = s.subscribe(a_tx, true, t0);
+        s.subscribe(old_tx, false, false, t0);
+        let mut a_snap = s.subscribe(a_tx, true, false, t0);
         assert_eq!(a_snap["tasks"][0]["brief"], long.as_str());
 
         // Rows set but not yet published when another subscribes: the first
         // is brought up to the same snapshot.
         s.set_rows("miller", split_rows("S\tx\n"), t0);
-        let mut b_snap = s.subscribe(b_tx, true, t0);
+        let mut b_snap = s.subscribe(b_tx, true, false, t0);
         apply(&mut a_snap, &next(&a));
         assert_eq!(a_snap, b_snap);
         assert!(b.try_recv().is_err());

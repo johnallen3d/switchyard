@@ -17,6 +17,12 @@
 //! option ignores it and sends full snapshots, which are used as they come,
 //! and a client that doesn't ask gets full ones.
 //!
+//! Over HTTP, often a slow link, the client also asks for compression
+//! (`Accept-Encoding: deflate`; see `deflate`) and, for the pickers, for
+//! snapshots without the task fields they don't read (`lean=1`; see
+//! `deltas::make_lean`). Both are likewise ignored by a server that doesn't
+//! know them.
+//!
 //! `pastes` turns a snapshot into the tab picker's data pastes (see the
 //! tab-picker's standalone.rs), rewriting `"local"` / `"-"` host markers when
 //! viewing snapshots from a remote control plane.
@@ -26,15 +32,16 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::deflate::Inflate;
 use crate::deltas;
 use crate::links::Unlinked;
-use crate::rex::{local_label, runtime_dir};
+use crate::rex::{local_label, now, runtime_dir};
 
 /// Set by `switchyard-server` itself so it never forwards RPCs back out to a
 /// remote `control_plane.url`, even if misconfigured.
@@ -86,8 +93,20 @@ const ACTION_HTTP_TIMEOUT: Duration = Duration::from_secs(180);
 /// keepalive blank line every 30 s, so 90 s means the connection went dead,
 /// e.g. across laptop sleep).
 const SUBSCRIBE_HTTP_TIMEOUT: Duration = Duration::from_secs(90);
+/// How long a remote subscription can be silent and still be trusted to
+/// deliver changes: a keepalive's 30 s, and some for a slow link.
+const QUIET: u64 = 45;
 /// Maximum HTTP response headers size we accept from the control plane.
 const MAX_HTTP_HEADERS: usize = 64 * 1024;
+
+/// Which task fields to ask a remote server for. The local socket always
+/// gives them all.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Fields {
+    All,
+    /// All but the long ones the pickers don't read.
+    Lean,
+}
 
 fn send(cmd: &str) -> Result<BufReader<UnixStream>, String> {
     request(&json!({ "cmd": cmd }))
@@ -184,9 +203,17 @@ fn connect_http(url: &str, timeout: Duration) -> Result<(TcpStream, String, Stri
     ))
 }
 
-/// Read HTTP response status code and optional `Content-Length`, leaving
-/// `reader` positioned at the first byte of the response body.
-fn read_http_head(reader: &mut impl BufRead) -> Result<(u16, Option<usize>), String> {
+/// What a response's status line and headers say of it.
+struct Head {
+    status: u16,
+    length: Option<usize>,
+    /// The body is compressed.
+    deflate: bool,
+}
+
+/// Read an HTTP response's head, leaving `reader` positioned at the first
+/// byte of the response body.
+fn read_http_head(reader: &mut impl BufRead) -> Result<Head, String> {
     let mut status_line = String::new();
     if reader
         .read_line(&mut status_line)
@@ -205,7 +232,7 @@ fn read_http_head(reader: &mut impl BufRead) -> Result<(u16, Option<usize>), Str
                 status_line.trim()
             )
         })?;
-    let mut length = None;
+    let (mut length, mut deflate) = (None, false);
     let mut total = status_line.len();
     loop {
         let mut line = String::new();
@@ -224,14 +251,20 @@ fn read_http_head(reader: &mut impl BufRead) -> Result<(u16, Option<usize>), Str
         if trimmed.is_empty() {
             break;
         }
-        if let Some((name, val)) = trimmed.split_once(':')
-            && name.trim().eq_ignore_ascii_case("content-length")
-            && let Ok(n) = val.trim().parse::<usize>()
-        {
-            length = Some(n);
+        if let Some((name, val)) = trimmed.split_once(':') {
+            let (name, val) = (name.trim(), val.trim());
+            if name.eq_ignore_ascii_case("content-length") {
+                length = val.parse().ok().or(length);
+            } else if name.eq_ignore_ascii_case("content-encoding") {
+                deflate = val.eq_ignore_ascii_case("deflate");
+            }
         }
     }
-    Ok((status, length))
+    Ok(Head {
+        status,
+        length,
+        deflate,
+    })
 }
 
 fn http_json(
@@ -244,7 +277,7 @@ fn http_json(
     let (mut stream, host_header, base_path) = connect_http(url, timeout)?;
     let payload = body.map(Value::to_string).unwrap_or_default();
     let mut head = format!(
-        "{method} {base_path}{path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n"
+        "{method} {base_path}{path} HTTP/1.1\r\nHost: {host_header}\r\nAccept-Encoding: deflate\r\nConnection: close\r\n"
     );
     if body.is_some() {
         let _ = write!(
@@ -260,7 +293,11 @@ fn http_json(
         .and_then(|()| stream.flush())
         .map_err(|e| format!("control plane write failed: {e}"))?;
     let mut reader = BufReader::new(stream);
-    let (status, length) = read_http_head(&mut reader)?;
+    let Head {
+        status,
+        length,
+        deflate,
+    } = read_http_head(&mut reader)?;
     let mut buf = Vec::new();
     if let Some(len) = length {
         buf.resize(len, 0);
@@ -271,6 +308,13 @@ fn http_json(
         reader
             .read_to_end(&mut buf)
             .map_err(|e| format!("control plane read failed: {e}"))?;
+    }
+    if deflate {
+        let mut plain = Vec::new();
+        Inflate::new(buf.as_slice())
+            .read_to_end(&mut plain)
+            .map_err(|e| format!("control plane read failed: {e}"))?;
+        buf = plain;
     }
     let parsed: Result<Value, _> = serde_json::from_slice(&buf);
     if !(200..300).contains(&status) {
@@ -303,8 +347,12 @@ pub fn rpc_at(url: &str, body: &Value, timeout: Duration) -> Result<Value, Strin
 /// # Errors
 ///
 /// Fails when the control plane can't be reached or returns invalid JSON.
-pub fn snapshot_at(url: &str) -> Result<Value, String> {
-    let reply = http_json(url, "GET", "/api/snapshot", None, FAST_HTTP_TIMEOUT)?;
+pub fn snapshot_at(url: &str, fields: Fields) -> Result<Value, String> {
+    let path = match fields {
+        Fields::All => "/api/snapshot",
+        Fields::Lean => "/api/snapshot?lean=1",
+    };
+    let reply = http_json(url, "GET", path, None, FAST_HTTP_TIMEOUT)?;
     if let Some(e) = reply["error"].as_str() {
         return Err(format!("switchyard-server: {e}"));
     }
@@ -317,33 +365,48 @@ pub fn snapshot_at(url: &str) -> Result<Value, String> {
 ///
 /// Fails when the control plane can't be reached, rejects the stream, or
 /// fails to send the initial snapshot.
-pub fn subscribe_at(url: &str) -> Result<Subscription, String> {
+pub fn subscribe_at(url: &str, fields: Fields) -> Result<Subscription, String> {
     let (mut stream, host_header, base_path) = connect_http(url, FAST_HTTP_TIMEOUT)?;
+    let lean = match fields {
+        Fields::All => "",
+        Fields::Lean => "&lean=1",
+    };
     let head = format!(
-        "GET {base_path}/api/subscribe?deltas=1 HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n"
+        "GET {base_path}/api/subscribe?deltas=1{lean} HTTP/1.1\r\nHost: {host_header}\r\nAccept-Encoding: deflate\r\nConnection: close\r\n\r\n"
     );
     stream
         .write_all(head.as_bytes())
         .and_then(|()| stream.flush())
         .map_err(|e| format!("control plane write failed: {e}"))?;
+    let socket = stream.try_clone().map_err(|e| e.to_string())?;
     let mut reader = BufReader::new(stream);
-    let (status, _) = read_http_head(&mut reader)?;
-    if status != 200 {
-        return Err(format!("control plane subscribe returned HTTP {status}"));
+    let head = read_http_head(&mut reader)?;
+    if head.status != 200 {
+        return Err(format!(
+            "control plane subscribe returned HTTP {}",
+            head.status
+        ));
     }
-    let first = read_http_stream_line(&mut reader)?;
-    let _ = reader
-        .get_ref()
-        .set_read_timeout(Some(SUBSCRIBE_HTTP_TIMEOUT));
-    Ok(Subscription::new(first, SubReader::Http(reader)))
+    let mut reader: Box<dyn BufRead + Send> = if head.deflate {
+        Box::new(BufReader::new(Inflate::new(reader)))
+    } else {
+        Box::new(reader)
+    };
+    let last = Arc::new(AtomicU64::new(0));
+    let first = read_http_stream_line(&mut reader, &last)?;
+    // The clone is the same socket.
+    let _ = socket.set_read_timeout(Some(SUBSCRIBE_HTTP_TIMEOUT));
+    Ok(Subscription::new(first, SubReader::Http(reader, last)))
 }
 
-fn read_http_stream_line(reader: &mut BufReader<TcpStream>) -> Result<Value, String> {
+/// The stream's next message, noting in `heard` when each line comes.
+fn read_http_stream_line(reader: &mut impl BufRead, heard: &AtomicU64) -> Result<Value, String> {
     loop {
         let mut line = String::new();
         match reader.read_line(&mut line) {
             Ok(0) => return Err("switchyard-server hung up".into()),
             Ok(_) => {
+                heard.store(now(), Ordering::Relaxed);
                 // Blank lines are periodic keepalives.
                 if line.trim().is_empty() {
                     continue;
@@ -366,9 +429,9 @@ fn read_http_stream_line(reader: &mut BufReader<TcpStream>) -> Result<Value, Str
 /// # Errors
 ///
 /// Fails when no server answers or its reply is an error or unreadable.
-pub fn snapshot() -> Result<Value, String> {
+pub fn snapshot(fields: Fields) -> Result<Value, String> {
     if let Some(url) = remote_url() {
-        return snapshot_at(&url);
+        return snapshot_at(&url, fields);
     }
     read_reply(&mut send("snapshot")?)
 }
@@ -472,9 +535,9 @@ pub fn alert(text: &str) {
 /// # Errors
 ///
 /// Fails when no server answers or its first snapshot can't be read.
-pub fn subscribe() -> Result<Subscription, String> {
+pub fn subscribe(fields: Fields) -> Result<Subscription, String> {
     if let Some(url) = remote_url() {
-        return subscribe_at(&url);
+        return subscribe_at(&url, fields);
     }
     let mut reader = request(&json!({ "cmd": "subscribe", "deltas": true }))?;
     // The first reply comes at once, so it gets the usual timeout ...
@@ -489,7 +552,25 @@ pub fn subscribe() -> Result<Subscription, String> {
 
 enum SubReader {
     Unix(BufReader<UnixStream>),
-    Http(BufReader<TcpStream>),
+    /// And when it last sent anything.
+    Http(Box<dyn BufRead + Send>, Arc<AtomicU64>),
+}
+
+/// Tells whether a subscription can still be trusted to deliver changes.
+#[derive(Clone, Default)]
+pub struct Pulse(Option<Arc<AtomicU64>>);
+
+impl Pulse {
+    /// False when a remote server has missed a keepalive: the connection may
+    /// have died without saying so, such as while a laptop slept. A local
+    /// socket always says so.
+    #[must_use]
+    pub fn alive(&self) -> bool {
+        // Wall time, as the monotonic clock stops in sleep.
+        self.0
+            .as_ref()
+            .is_none_or(|heard| now().saturating_sub(heard.load(Ordering::Relaxed)) < QUIET)
+    }
 }
 
 pub struct Subscription {
@@ -507,6 +588,14 @@ impl Subscription {
             first: true,
             reader: Some(reader),
         }
+    }
+
+    #[must_use]
+    pub fn pulse(&self) -> Pulse {
+        Pulse(match &self.reader {
+            Some(SubReader::Http(_, heard)) => Some(heard.clone()),
+            _ => None,
+        })
     }
 
     /// Bring `snap` up to date with the server's next message.
@@ -529,7 +618,7 @@ impl Iterator for Subscription {
         }
         let reply = match self.reader.as_mut()? {
             SubReader::Unix(r) => read_reply(r),
-            SubReader::Http(r) => read_http_stream_line(r),
+            SubReader::Http(r, heard) => read_http_stream_line(r, heard),
         };
         let next = reply.and_then(|reply| self.advance(reply));
         if next.is_err() {
@@ -1147,6 +1236,14 @@ mod tests {
                 ("tasks-error", "ssh: timeout".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn a_remote_subscription_gone_quiet_is_not_trusted() {
+        let heard = |ago: u64| Pulse(Some(Arc::new(AtomicU64::new(now() - ago))));
+        assert!(heard(31).alive());
+        assert!(!heard(QUIET + 1).alive());
+        assert!(Pulse(None).alive());
     }
 
     #[test]

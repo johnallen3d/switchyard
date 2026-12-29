@@ -235,7 +235,9 @@ pub struct Request {
     pub method: String,
     pub path: String,
     /// What follows the target's `?`, or empty.
-    query: String,
+    pub query: String,
+    /// The client takes a compressed reply.
+    pub deflate: bool,
     pub origin: Option<String>,
     caller: Caller,
     close: bool,
@@ -303,6 +305,7 @@ fn read_request(reader: &mut impl BufRead) -> io::Result<Option<Result<Request, 
                 Err(_) => return Ok(Some(Err(400))),
             },
             "transfer-encoding" => return Ok(Some(Err(411))),
+            "accept-encoding" => req.deflate = takes_deflate(value),
             "origin" => req.origin = Some(value.to_string()),
             "x-rex-session" => req.caller.session = location(value).map(String::from),
             "x-rex-block" => req.caller.block = location(value).map(String::from),
@@ -324,6 +327,17 @@ fn read_request(reader: &mut impl BufRead) -> io::Result<Option<Result<Request, 
     Ok(Some(Ok(req)))
 }
 
+/// Whether an `Accept-Encoding` lists deflate, without refusing it (`q=0`).
+fn takes_deflate(accept: &str) -> bool {
+    accept.split(',').any(|coding| {
+        let (name, q) = coding.split_once(';').unwrap_or((coding, ""));
+        name.trim().eq_ignore_ascii_case("deflate")
+            && q.trim()
+                .strip_prefix("q=")
+                .is_none_or(|q| q.parse::<f32>().is_ok_and(|q| q > 0.0))
+    })
+}
+
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
@@ -339,8 +353,22 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
-fn respond(out: &mut impl Write, status: u16, body: Option<&Value>, close: bool) -> io::Result<()> {
-    let body = body.map(Value::to_string).unwrap_or_default();
+/// The smallest body worth compressing.
+const DEFLATE_MIN: usize = 1024;
+
+/// Send a reply, compressed if `deflate` and big enough to gain by it.
+fn respond(
+    out: &mut impl Write,
+    status: u16,
+    body: Option<&Value>,
+    close: bool,
+    deflate: bool,
+) -> io::Result<()> {
+    let mut body = body.map(Value::to_string).unwrap_or_default().into_bytes();
+    let deflate = deflate && body.len() >= DEFLATE_MIN;
+    if deflate {
+        body = switchyard_core::deflate::compress(&body)?;
+    }
     let mut head = format!(
         "HTTP/1.1 {status} {}\r\nContent-Length: {}\r\n",
         reason(status),
@@ -348,6 +376,9 @@ fn respond(out: &mut impl Write, status: u16, body: Option<&Value>, close: bool)
     );
     if !body.is_empty() {
         head.push_str("Content-Type: application/json\r\n");
+    }
+    if deflate {
+        head.push_str("Content-Encoding: deflate\r\n");
     }
     if status == 405 {
         head.push_str("Allow: POST\r\n");
@@ -358,7 +389,7 @@ fn respond(out: &mut impl Write, status: u16, body: Option<&Value>, close: bool)
         "Connection: keep-alive\r\n\r\n"
     });
     out.write_all(head.as_bytes())?;
-    out.write_all(body.as_bytes())?;
+    out.write_all(&body)?;
     out.flush()
 }
 
@@ -374,7 +405,7 @@ fn connection(stream: TcpStream, endpoint: &Endpoint) -> io::Result<()> {
     while let Some(req) = read_request(&mut reader)? {
         let req = match req {
             Ok(req) => req,
-            Err(status) => return respond(&mut out, status, None, true),
+            Err(status) => return respond(&mut out, status, None, true, false),
         };
         if req.path == "/api/subscribe" {
             if req.origin.is_some() {
@@ -383,15 +414,18 @@ fn connection(stream: TcpStream, endpoint: &Endpoint) -> io::Result<()> {
                     403,
                     Some(&json!({ "error": "browser requests are refused" })),
                     true,
+                    false,
                 );
             }
             if req.method != "GET" {
-                return respond(&mut out, 405, None, true);
+                return respond(&mut out, 405, None, true, false);
             }
-            return api::subscribe(&mut out, &endpoint.shared, &req.query);
+            return api::subscribe(out, &endpoint.shared, &req);
         }
         let (status, body) = route(&req, endpoint);
-        respond(&mut out, status, body.as_ref(), req.close)?;
+        // MCP clients keep their plain replies.
+        let deflate = req.deflate && req.path.starts_with("/api/");
+        respond(&mut out, status, body.as_ref(), req.close, deflate)?;
         if req.close {
             break;
         }

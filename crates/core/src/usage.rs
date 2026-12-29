@@ -454,7 +454,9 @@ impl Collector {
 
     /// Hosts are runtime settings, never a compiled-in pool. Missing binaries,
     /// old protocols and unreachable hosts remain visible as partial coverage.
-    pub fn collect(&mut self) -> Snapshot {
+    ///
+    /// `tasks` gets the server's snapshot, for the tasks in it.
+    pub fn collect(&mut self, tasks: impl FnOnce() -> Result<Value, String>) -> Snapshot {
         let now = rex::now();
         let host = rex::local_label();
         let config = config::read();
@@ -510,7 +512,7 @@ impl Collector {
             Err(e) => snap.warnings.push(e),
         }
         snap.stale_after_secs = stale_after;
-        if let Some((tasks, checked)) = collect_tasks(&mut snap.warnings) {
+        if let Some((tasks, checked)) = collect_tasks(tasks(), &mut snap.warnings) {
             let (autonomy, stale_worktrees) = summarize_tasks(&tasks, checked, now, stale_after);
             snap.autonomy = autonomy;
             snap.stale_worktrees = stale_worktrees;
@@ -520,12 +522,15 @@ impl Collector {
     }
 }
 
-/// Fetch the control-plane task list for autonomy and stale-worktree metrics.
-/// Prefers `switchyard-server`'s reconciled snapshot (which carries live
+/// The control-plane task list for autonomy and stale-worktree metrics.
+/// Prefers `snapshot`, `switchyard-server`'s reconciled one (which carries live
 /// status and verified `worktree_left` / `dirty_count` / `branch_merged`),
 /// falling back to the local registry on the control-plane host.
-fn collect_tasks(warnings: &mut Vec<String>) -> Option<(Vec<Value>, bool)> {
-    match crate::server::snapshot() {
+fn collect_tasks(
+    snapshot: Result<Value, String>,
+    warnings: &mut Vec<String>,
+) -> Option<(Vec<Value>, bool)> {
+    match snapshot {
         Ok(snap) => {
             let checked = snap["tasks_checked"].as_bool().unwrap_or(false);
             if let Some(tasks) = snap["tasks"].as_array() {

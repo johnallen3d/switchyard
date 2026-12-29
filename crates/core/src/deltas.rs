@@ -31,6 +31,12 @@ use serde_json::{Map, Value, json};
 
 use crate::tasks::task_key;
 
+/// Task fields the pickers don't read, nearly half of a snapshot: what an
+/// agent wrote as it finished. Others do read them (Marvin's archive search
+/// takes `handoff` from `/api/snapshot`), so they're left out only for a
+/// client that asks for `lean`.
+const UNREAD: [&str; 3] = ["handoff", "brief", "checkpoint"];
+
 /// The snapshot's lists that are sent as edits.
 const LISTS: [&str; 2] = ["hosts", "tasks"];
 
@@ -143,6 +149,30 @@ pub fn changes_lists(delta: &Value) -> bool {
     LISTS
         .iter()
         .any(|list| delta.get(list).is_some() || delta["fields"].get(list).is_some())
+}
+
+/// Take the fields the pickers don't read out of a message, a snapshot or a
+/// delta. A lean delta applied to a lean snapshot gives the next lean one.
+pub fn make_lean(msg: &mut Value) {
+    fn trim(task: &mut Value) {
+        if let Some(task) = task.as_object_mut() {
+            for field in UNREAD {
+                task.remove(field);
+            }
+        }
+    }
+    for list in ["/tasks", "/delta/fields/tasks"] {
+        let tasks = msg.pointer_mut(list).and_then(Value::as_array_mut);
+        tasks.into_iter().flatten().for_each(trim);
+    }
+    for edits in ["/delta/tasks/added", "/delta/tasks/changed"] {
+        let pairs = msg.pointer_mut(edits).and_then(Value::as_array_mut);
+        for pair in pairs.into_iter().flatten() {
+            if let Some(task) = pair.get_mut(1) {
+                trim(task);
+            }
+        }
+    }
 }
 
 fn index(v: &Value) -> Option<usize> {
@@ -304,6 +334,35 @@ mod tests {
             let new = snap(2, 5, "A", &tasks);
             assert_eq!(round_trip(&old, &new)["fields"]["tasks"], tasks);
             round_trip(&new, &old.clone());
+        }
+    }
+
+    #[test]
+    fn lean_deltas_rebuild_the_lean_snapshot() {
+        let full = |name: &str, status: &str| {
+            let mut t = task(name, status);
+            for field in UNREAD {
+                t[field] = json!("long");
+            }
+            t
+        };
+        let lean = |snap: &Value| {
+            let mut snap = snap.clone();
+            make_lean(&mut snap);
+            snap
+        };
+        let old = snap(1, 5, "A", &json!([full("a", "idle"), full("b", "idle")]));
+        assert_eq!(lean(&old)["tasks"][0], task("a", "idle"));
+        for tasks in [
+            json!([full("a", "done"), full("b", "idle"), full("c", "idle")]),
+            json!([full("b", "idle"), full("a", "idle")]),
+        ] {
+            let new = snap(2, 5, "A", &tasks);
+            let delta = lean(&diff(&old, &new));
+            assert!(!delta.to_string().contains("long"), "{delta}");
+            let mut got = lean(&old);
+            apply(&mut got, delta["delta"].clone()).unwrap();
+            assert_eq!(got, lean(&new));
         }
     }
 

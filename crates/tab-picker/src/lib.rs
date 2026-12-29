@@ -174,6 +174,7 @@ use ratatui::{DefaultTerminal, Frame};
 use switchyard_core::commands::{self, SlashCommand};
 use switchyard_core::item_actions::Action;
 use switchyard_core::rex::log;
+use switchyard_core::server::{self, Fields};
 use switchyard_ui::Palette;
 use switchyard_ui::chrome;
 use switchyard_ui::draw::{self, delete_word, highlight, pill, str_width};
@@ -8586,7 +8587,11 @@ pub fn usage_json(local: bool) -> io::Result<()> {
             now(),
         ))
     } else {
-        serde_json::to_string(&collector.collect().summary())
+        serde_json::to_string(
+            &collector
+                .collect(|| server::snapshot(Fields::Lean))
+                .summary(),
+        )
     };
     println!("{}", json.map_err(io::Error::other)?);
     Ok(())

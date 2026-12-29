@@ -7,12 +7,14 @@
 
 use std::io::{self, Write};
 use std::sync::Arc;
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use switchyard_core::links::Unlinked;
-use switchyard_core::{actions, changes, config, folders, launch, naming, tasks, transcript};
+use switchyard_core::{
+    actions, changes, config, deflate, deltas, folders, launch, naming, tasks, transcript,
+};
 
 use crate::hostinfo::FOLDERS_STALE;
 use crate::mcp::{Endpoint, Request};
@@ -22,24 +24,46 @@ use crate::state::Shared;
 /// (e.g. a sleeping laptop) are noticed promptly.
 const KEEPALIVE: Duration = Duration::from_secs(30);
 
-/// `GET /api/snapshot`: the current snapshot JSON.
+/// Whether the request's query has `option`.
+fn has_option(req: &Request, option: &str) -> bool {
+    req.query.split('&').any(|q| q == option)
+}
+
+/// `GET /api/snapshot`: the current snapshot JSON. With `?lean=1`, without
+/// the task fields the pickers don't read (see core's `deltas`).
 pub fn route_snapshot(req: &Request, endpoint: &Endpoint) -> (u16, Option<Value>) {
     if req.method != "GET" {
         return (405, None);
     }
-    (200, Some(endpoint.shared.lock().snapshot(Instant::now())))
+    let mut snap = endpoint.shared.lock().snapshot(Instant::now());
+    if has_option(req, "lean=1") {
+        deltas::make_lean(&mut snap);
+    }
+    (200, Some(snap))
 }
 
 /// `GET /api/subscribe`: stream the initial snapshot and each subsequent
 /// change as newline-delimited JSON, with periodic blank keepalive lines.
-/// With `?deltas=1`, each change is a delta (see core's `deltas`).
-pub fn subscribe(out: &mut impl Write, shared: &Arc<Shared>, query: &str) -> io::Result<()> {
-    let deltas = query.split('&').any(|q| q == "deltas=1");
+/// With `?deltas=1`, each change is a delta (see core's `deltas`), and with
+/// `lean=1` too, it all comes without the fields the pickers don't read.
+/// Compressed when the client takes that, flushed at each message.
+pub fn subscribe(mut out: impl Write, shared: &Arc<Shared>, req: &Request) -> io::Result<()> {
+    let (deltas, lean) = (has_option(req, "deltas=1"), has_option(req, "lean=1"));
     let (tx, rx) = mpsc::channel();
-    let first = shared.lock().subscribe(tx, deltas, Instant::now());
+    let first = shared.lock().subscribe(tx, deltas, lean, Instant::now());
     out.write_all(
-        b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-cache\r\nConnection: close\r\n",
     )?;
+    if req.deflate {
+        out.write_all(b"Content-Encoding: deflate\r\n\r\n")?;
+        stream(deflate::writer(out), &first, &rx)
+    } else {
+        out.write_all(b"\r\n")?;
+        stream(out, &first, &rx)
+    }
+}
+
+fn stream(mut out: impl Write, first: &Value, rx: &Receiver<String>) -> io::Result<()> {
     writeln!(out, "{first}")?;
     out.flush()?;
     loop {
@@ -357,7 +381,7 @@ fn rpc_unlink(body: &Value, endpoint: &Endpoint) -> Result<Value, String> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
     use std::sync::Arc;
     use std::sync::mpsc;
@@ -365,7 +389,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use serde_json::{Value, json};
-    use switchyard_core::server;
+    use switchyard_core::server::{self, Fields};
 
     use crate::mcp::{Endpoint, accept_once};
     use crate::socket::Asks;
@@ -408,7 +432,7 @@ mod tests {
             mcp_enabled: false,
         };
         thread::spawn(move || {
-            for _ in 0..5 {
+            for _ in 0..8 {
                 if !accept_once(&listener, &endpoint) {
                     break;
                 }
@@ -425,7 +449,7 @@ mod tests {
     #[test]
     fn http_snapshot_and_rpc_round_trip() {
         let (url, _, refresh_rx, _) = test_server();
-        let snap = server::snapshot_at(&url).unwrap();
+        let snap = server::snapshot_at(&url, Fields::All).unwrap();
         assert_eq!(snap["server_host"], "omarchy");
         assert_eq!(snap["tasks"][0]["window_id"], "w1");
 
@@ -491,7 +515,7 @@ mod tests {
     #[test]
     fn http_subscribe_streams_initial_snapshot_and_updates() {
         let (url, shared, _, _) = test_server();
-        let mut sub = server::subscribe_at(&url).unwrap();
+        let mut sub = server::subscribe_at(&url, Fields::Lean).unwrap();
         let first = sub.next().unwrap().unwrap();
         assert_eq!(first["seq"], 0);
         assert_eq!(first["server_host"], "omarchy");
@@ -521,6 +545,48 @@ mod tests {
             .lines()
             .map_while(Result::ok)
             .filter_map(|line| serde_json::from_str(&line).ok())
+    }
+
+    #[test]
+    fn http_replies_are_lean_and_compressed_only_when_asked() {
+        let (url, shared, _, _) = test_server();
+        let long = "x".repeat(20_000);
+        let set = |status: &str| {
+            let task = json!({ "window_id": "w1", "status": status, "handoff": long });
+            shared.update(|s| s.set_tasks(Ok(vec![task]), true, Instant::now()));
+        };
+        set("idle");
+        let get = |target: &str, accept: &str| {
+            let mut stream = TcpStream::connect(url.trim_start_matches("http://")).unwrap();
+            write!(
+                stream,
+                "GET {target} HTTP/1.1\r\n{accept}Connection: close\r\n\r\n"
+            )
+            .unwrap();
+            let mut got = Vec::new();
+            stream.read_to_end(&mut got).unwrap();
+            got
+        };
+        // One that asks for nothing gets it all, as it is.
+        let plain = String::from_utf8(get("/api/snapshot", "")).unwrap();
+        assert!(plain.contains(&long) && !plain.contains("Content-Encoding"));
+        assert!(get("/api/snapshot", "Accept-Encoding: gzip, deflate\r\n").len() < 2000);
+
+        let handoff = |snap: &Value| snap["tasks"][0].get("handoff").is_some();
+        assert!(handoff(&server::snapshot_at(&url, Fields::All).unwrap()));
+        assert!(!handoff(&server::snapshot_at(&url, Fields::Lean).unwrap()));
+        // Both kinds of subscriber, each update arriving as it's sent.
+        let mut all = server::subscribe_at(&url, Fields::All).unwrap();
+        let mut lean = server::subscribe_at(&url, Fields::Lean).unwrap();
+        assert!(handoff(&all.next().unwrap().unwrap()));
+        assert!(!handoff(&lean.next().unwrap().unwrap()));
+        for status in ["working", "done"] {
+            set(status);
+            let (all, lean) = (all.next().unwrap().unwrap(), lean.next().unwrap().unwrap());
+            assert_eq!(all["tasks"][0]["status"], status);
+            assert_eq!(lean["tasks"][0]["status"], status);
+            assert!(handoff(&all) && !handoff(&lean));
+        }
     }
 
     #[test]
@@ -560,12 +626,12 @@ mod tests {
                 }
             }
         });
-        let mut sub = server::subscribe_at(&url).unwrap();
+        let mut sub = server::subscribe_at(&url, Fields::Lean).unwrap();
         assert_eq!(sub.next().unwrap().unwrap(), full(1));
         assert_eq!(sub.next().unwrap().unwrap(), full(2));
         assert!(sub.next().unwrap().is_err());
         assert!(sub.next().is_none());
-        let mut again = server::subscribe_at(&url).unwrap();
+        let mut again = server::subscribe_at(&url, Fields::Lean).unwrap();
         assert_eq!(again.next().unwrap().unwrap(), full(8));
     }
 

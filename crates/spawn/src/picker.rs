@@ -440,7 +440,7 @@ impl App {
         if server::remote_url().is_some() {
             let (tx, rx) = mpsc::channel();
             self.recent.rx = Some(rx);
-            std::thread::spawn(move || match server::snapshot() {
+            std::thread::spawn(move || match server::snapshot(server::Fields::Lean) {
                 Ok(snap) => {
                     let names = snap["tasks"]
                         .as_array()
