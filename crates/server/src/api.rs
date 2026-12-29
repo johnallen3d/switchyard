@@ -6,12 +6,14 @@
 //! local Unix socket and direct `spawn-tasks.json` access.
 
 use std::io::{self, Write};
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use switchyard_core::links::Unlinked;
+use switchyard_core::server::Fields;
+use switchyard_core::usage::Collector;
 use switchyard_core::{
     actions, changes, config, deflate, deltas, folders, launch, naming, tasks, transcript,
 };
@@ -29,14 +31,30 @@ fn has_option(req: &Request, option: &str) -> bool {
     req.query.split('&').any(|q| q == option)
 }
 
+/// What of the tasks a request asks for.
+fn fields(req: &Request) -> Fields {
+    if has_option(req, "open=1") {
+        Fields::Open
+    } else if has_option(req, "lean=1") {
+        Fields::Lean
+    } else {
+        Fields::All
+    }
+}
+
 /// `GET /api/snapshot`: the current snapshot JSON. With `?lean=1`, without
-/// the task fields the pickers don't read (see core's `deltas`).
+/// the task fields the pickers don't read, and with `?open=1`, without the
+/// ended tasks either (see core's `deltas`).
 pub fn route_snapshot(req: &Request, endpoint: &Endpoint) -> (u16, Option<Value>) {
     if req.method != "GET" {
         return (405, None);
     }
     let mut snap = endpoint.shared.lock().snapshot(Instant::now());
-    if has_option(req, "lean=1") {
+    let fields = fields(req);
+    if fields == Fields::Open {
+        snap = deltas::open_only(&snap);
+    }
+    if fields != Fields::All {
         deltas::make_lean(&mut snap);
     }
     (200, Some(snap))
@@ -45,12 +63,14 @@ pub fn route_snapshot(req: &Request, endpoint: &Endpoint) -> (u16, Option<Value>
 /// `GET /api/subscribe`: stream the initial snapshot and each subsequent
 /// change as newline-delimited JSON, with periodic blank keepalive lines.
 /// With `?deltas=1`, each change is a delta (see core's `deltas`), and with
-/// `lean=1` too, it all comes without the fields the pickers don't read.
+/// `lean=1` or `open=1` too, it all comes as `route_snapshot` has it.
 /// Compressed when the client takes that, flushed at each message.
 pub fn subscribe(mut out: impl Write, shared: &Arc<Shared>, req: &Request) -> io::Result<()> {
-    let (deltas, lean) = (has_option(req, "deltas=1"), has_option(req, "lean=1"));
+    let deltas = has_option(req, "deltas=1");
     let (tx, rx) = mpsc::channel();
-    let first = shared.lock().subscribe(tx, deltas, lean, Instant::now());
+    let first = shared
+        .lock()
+        .subscribe(tx, deltas, fields(req), Instant::now());
     out.write_all(
         b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-cache\r\nConnection: close\r\n",
     )?;
@@ -125,6 +145,7 @@ fn dispatch(cmd: &str, body: &Value, endpoint: &Endpoint) -> Result<Value, Strin
             Ok(endpoint.shared.lock().probes_reply(project, Instant::now()))
         }
         "default_harnesses" => Ok(default_harnesses()),
+        "usage" => Ok(usage(body)),
         "refresh" => {
             let _ = endpoint.asks.refresh.send("refresh");
             Ok(json!({ "ok": true }))
@@ -170,6 +191,20 @@ fn dispatch(cmd: &str, body: &Value, endpoint: &Endpoint) -> Result<Value, Strin
         "unlink" => rpc_unlink(body, endpoint),
         _ => Err(format!("unknown rpc command: {cmd}")),
     }
+}
+
+/// The other hosts' usage for a picker on `host` (see core's `usage`). The
+/// collector is kept for every picker, and waits on hosts, so it has its own
+/// lock.
+pub fn usage(body: &Value) -> Value {
+    static COLLECTOR: LazyLock<Mutex<Collector>> = LazyLock::new(Mutex::default);
+    let sessions = body["sessions"].as_array().into_iter().flatten();
+    let sessions = sessions.filter_map(Value::as_str).collect();
+    let others = COLLECTOR
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .others(body["host"].as_str().unwrap_or(""), &sessions);
+    serde_json::to_value(others).unwrap_or_else(|e| json!({ "error": e.to_string() }))
 }
 
 fn rpc_folders(body: &Value, endpoint: &Endpoint) -> Value {
@@ -587,6 +622,37 @@ mod tests {
             assert_eq!(lean["tasks"][0]["status"], status);
             assert!(handoff(&all) && !handoff(&lean));
         }
+    }
+
+    #[test]
+    fn a_float_gets_only_the_open_tasks() {
+        let (url, shared, _, _) = test_server();
+        let set = |status: &str, ended: Option<u64>| {
+            let tasks = vec![
+                json!({ "window_id": "old", "ended_at": 5 }),
+                json!({ "window_id": "w1", "status": status, "ended_at": ended }),
+                json!({ "window_id": "w2" }),
+            ];
+            shared.update(|s| s.set_tasks(Ok(tasks), true, Instant::now()));
+        };
+        set("idle", None);
+        let windows = |snap: &Value| -> Vec<String> {
+            let tasks = snap["tasks"].as_array().unwrap();
+            tasks.iter().map(|t| t["window_id"].to_string()).collect()
+        };
+        let mut sub = server::subscribe_at(&url, Fields::Open).unwrap();
+        assert_eq!(
+            windows(&sub.next().unwrap().unwrap()),
+            [r#""w1""#, r#""w2""#]
+        );
+        set("working", None);
+        let snap = sub.next().unwrap().unwrap();
+        assert_eq!(snap["tasks"][0]["status"], "working");
+        // One that ends leaves the list.
+        set("working", Some(9));
+        assert_eq!(windows(&sub.next().unwrap().unwrap()), [r#""w2""#]);
+        let polled = server::snapshot_at(&url, Fields::Open).unwrap();
+        assert_eq!(windows(&polled), [r#""w2""#]);
     }
 
     #[test]

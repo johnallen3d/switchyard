@@ -22,10 +22,12 @@ use std::time::Duration;
 
 use serde_json::Value;
 use switchyard_core::actions;
+use switchyard_core::deltas::open_only;
 use switchyard_core::item_actions::{self, Action, Item};
-use switchyard_core::rex::{local_label, log, rex_command, select};
+use switchyard_core::rex::{local_label, log, now, rex_command, select};
 use switchyard_core::server::{self, Fields};
 use switchyard_core::tasks::{live_tasks, reconcile_tasks};
+use switchyard_core::usage;
 use switchyard_ui::protocol::{DATA, unhex};
 
 use crate::{changes, preview};
@@ -101,19 +103,24 @@ pub struct Feed {
     preview: Sender<Option<preview::Pane>>,
     /// The tab whose changes to fetch for the preview (see changes.rs).
     changes: Sender<Option<preview::Pane>>,
+    /// Whether Usage is shown (see `follow_usage`).
+    usage: Sender<bool>,
 }
 
 impl Feed {
-    /// `quick` (the cmd+k float) wants only the rows and tasks: no usage
+    /// `quick` (the cmd+k float) wants only the rows and open tasks: no usage
     /// accounting, and no transcripts, as it has no preview.
     pub fn start(quick: bool) -> Feed {
         let (tx, rx) = mpsc::channel();
         let (poke, poked) = mpsc::channel();
         let on_server = Arc::new(AtomicBool::new(false));
-        let newest = Arc::new(Newest::default());
+        let newest = Arc::new(Newest {
+            quick,
+            ..Newest::default()
+        });
         // Try the server before anything starts, so a running one fills the
         // picker without a direct fetch beside it.
-        let mut first = server::subscribe(Fields::Lean).ok();
+        let mut first = server::subscribe(newest.fields()).ok();
         on_server.store(first.is_some(), Ordering::Relaxed);
         // Its first snapshot is here already: keep it before the usage
         // accounting starts, which would download another.
@@ -130,23 +137,10 @@ impl Feed {
         }
         let (preview, wants) = mpsc::channel();
         let (changes, changes_wanted) = mpsc::channel();
+        let (usage, usage_shown) = mpsc::channel();
         if !quick {
             let (usage_tx, newest) = (tx.clone(), newest.clone());
-            thread::spawn(move || {
-                let mut collector = switchyard_core::usage::Collector::default();
-                loop {
-                    let usage = collector.collect(|| {
-                        newest
-                            .held()
-                            .map_or_else(|| server::snapshot(Fields::Lean), Ok)
-                    });
-                    let body = serde_json::to_string(&usage.summary()).unwrap_or_default();
-                    if usage_tx.send(format!("{DATA}usage\n{body}")).is_err() {
-                        return;
-                    }
-                    thread::sleep(switchyard_core::usage::REFRESH);
-                }
-            });
+            thread::spawn(move || follow_usage(&usage_shown, &usage_tx, &newest));
             let preview_tx = tx.clone();
             thread::spawn(move || preview::follow(&wants, &preview_tx));
             let changes_tx = tx.clone();
@@ -158,6 +152,7 @@ impl Feed {
             poke,
             preview,
             changes,
+            usage,
         }
     }
 
@@ -170,9 +165,48 @@ impl Feed {
         let _ = self.preview.send(want);
     }
 
+    /// Whether Usage is shown from now on.
+    pub fn usage(&self, shown: bool) {
+        let _ = self.usage.send(shown);
+    }
+
     /// Fetch this tab's changes for the preview from now on (None: none).
     pub fn changes(&self, want: Option<preview::Pane>) {
         let _ = self.changes.send(want);
+    }
+}
+
+/// Collect usage at the start, so the view opens on figures, then every
+/// REFRESH while it is shown: a picker stays open, mostly on other views.
+fn follow_usage(shown: &Receiver<bool>, tx: &Sender<String>, newest: &Newest) {
+    let mut collector = switchyard_core::usage::Collector::default();
+    let mut on = false;
+    loop {
+        let at = now();
+        let usage = collector.collect(|| {
+            newest
+                .held()
+                .map_or_else(|| server::snapshot(Fields::Lean), Ok)
+        });
+        let body = serde_json::to_string(&usage).unwrap_or_default();
+        if tx.send(format!("{DATA}usage\n{body}")).is_err() {
+            return;
+        }
+        loop {
+            let due = usage::REFRESH.saturating_sub(Duration::from_secs(now().saturating_sub(at)));
+            let next = if !on {
+                shown.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            } else if due.is_zero() {
+                break;
+            } else {
+                shown.recv_timeout(due)
+            };
+            match next {
+                Ok(now_on) => on = now_on,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
     }
 }
 
@@ -203,7 +237,7 @@ fn follow_server(
             }
         }
         thread::sleep(RETRY);
-        sub = server::subscribe(Fields::Lean).ok();
+        sub = server::subscribe(newest.fields()).ok();
     }
 }
 
@@ -218,6 +252,8 @@ struct Newest {
     snap: Mutex<Option<Value>>,
     /// The subscription's, once `snap` is from it and until it ends.
     pulse: Mutex<Option<server::Pulse>>,
+    /// For the cmd+k float, which gets only the open tasks.
+    quick: bool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -225,6 +261,23 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Newest {
+    fn fields(&self) -> Fields {
+        if self.quick {
+            Fields::Open
+        } else {
+            Fields::Lean
+        }
+    }
+
+    fn send_pastes(&self, tx: &Sender<String>, snap: &Value) -> bool {
+        if self.quick {
+            // The local socket and older servers send ended ones too.
+            send_pastes(tx, &open_only(snap))
+        } else {
+            send_pastes(tx, snap)
+        }
+    }
+
     /// Send `snap`'s pastes unless it is a polled snapshot older than one
     /// already sent; a push always goes, and resets the order should the
     /// server have restarted. False once the picker has gone.
@@ -235,7 +288,7 @@ impl Newest {
         if !pushed && seq(&snap).zip(last).is_some_and(|(seq, last)| seq < last) {
             return true;
         }
-        send_pastes(tx, newest.insert(snap))
+        self.send_pastes(tx, newest.insert(snap))
     }
 
     fn follow(&self, pulse: Option<server::Pulse>) {
@@ -259,7 +312,9 @@ impl Newest {
         if !self.live() {
             return None;
         }
-        lock(&self.snap).as_ref().map(|snap| send_pastes(tx, snap))
+        lock(&self.snap)
+            .as_ref()
+            .map(|snap| self.send_pastes(tx, snap))
     }
 }
 
@@ -294,10 +349,11 @@ fn fetch_when_needed(
                 newest.resend(tx).unwrap_or_else(|| {
                     // Should the server have just gone, follow_server's poke
                     // fetches directly.
-                    server::snapshot(Fields::Lean).map_or(true, |snap| newest.send(tx, snap, false))
+                    server::snapshot(newest.fields())
+                        .map_or(true, |snap| newest.send(tx, snap, false))
                 })
             } else {
-                fetch(tx)
+                fetch(tx, newest.quick)
             };
             if !sent {
                 return;
@@ -317,7 +373,7 @@ fn fetch_when_needed(
 
 /// Fetch the rows and tasks directly, at once, sending each as it comes;
 /// false once the picker has gone.
-fn fetch(tx: &Sender<String>) -> bool {
+fn fetch(tx: &Sender<String>, quick: bool) -> bool {
     let rows_tx = tx.clone();
     let rows = thread::spawn(move || {
         rows_tx
@@ -327,11 +383,11 @@ fn fetch(tx: &Sender<String>) -> bool {
             })
             .is_ok()
     });
-    let tasks = fetch_tasks(tx);
+    let tasks = fetch_tasks(tx, quick);
     rows.join().unwrap_or(false) && tasks
 }
 
-fn fetch_tasks(tx: &Sender<String>) -> bool {
+fn fetch_tasks(tx: &Sender<String>, quick: bool) -> bool {
     if !switchyard_core::config::has_control_plane() {
         return tx.send(format!("{DATA}tasks-error\n{NO_REGISTRY}")).is_ok();
     }
@@ -341,6 +397,12 @@ fn fetch_tasks(tx: &Sender<String>) -> bool {
         } else {
             reconcile_tasks()
         };
+        let got = got.map(|mut tasks| {
+            if quick {
+                tasks.retain(|t| t["ended_at"].is_null());
+            }
+            tasks
+        });
         let (msg, failed) = match got {
             Ok(tasks) => (
                 format!("{DATA}{kind}\n{}", serde_json::Value::from(tasks)),

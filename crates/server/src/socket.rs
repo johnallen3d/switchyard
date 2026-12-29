@@ -1,8 +1,8 @@
 //! The Unix socket clients ask (see core's `server` for the protocol and
 //! path). Each connection gets a thread: every reply is built from memory,
-//! so a request never waits on a host, and a subscriber's thread only waits
-//! for the next change. `refresh` and a stale `folders` only prompt the
-//! background work.
+//! so a request never waits on a host (but for `usage`), and a subscriber's
+//! thread only waits for the next change. `refresh` and a stale `folders`
+//! only prompt the background work.
 
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -14,7 +14,9 @@ use std::thread;
 use std::time::Instant;
 
 use serde_json::json;
+use switchyard_core::server::Fields;
 
+use crate::api;
 use crate::hostinfo::FOLDERS_STALE;
 use crate::state::Shared;
 
@@ -102,6 +104,7 @@ fn client(stream: UnixStream, shared: &Shared, asks: &Asks) -> io::Result<()> {
                 shared.update(|s| s.set_alert(&text, Instant::now()));
                 writeln!(out, "{}", json!({ "ok": true }))?;
             }
+            Some("usage") => writeln!(out, "{}", api::usage(&req))?,
             Some("snapshot") => {
                 let snap = shared.lock().snapshot(Instant::now());
                 writeln!(out, "{snap}")?;
@@ -109,7 +112,9 @@ fn client(stream: UnixStream, shared: &Shared, asks: &Asks) -> io::Result<()> {
             Some("subscribe") => {
                 let (tx, rx) = mpsc::channel();
                 let deltas = req["deltas"].as_bool() == Some(true);
-                let snap = shared.lock().subscribe(tx, deltas, false, Instant::now());
+                let snap = shared
+                    .lock()
+                    .subscribe(tx, deltas, Fields::All, Instant::now());
                 writeln!(out, "{snap}")?;
                 // Ends when the client hangs up: the next write fails, and
                 // the state drops this sender at the next change after.

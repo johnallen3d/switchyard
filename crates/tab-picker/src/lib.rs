@@ -1424,6 +1424,8 @@ struct App {
     changes: Option<changes::Changes>,
     /// The tab a standalone picker last asked its feed for changes of.
     asked_changes: Option<preview::Pane>,
+    /// Whether the feed knows Usage is shown.
+    asked_usage: bool,
     /// The first line of the changes shown, from the top, the tab and
     /// lens that is for, and the width in columns it was last drawn at.
     changes_top: (usize, Option<(preview::Pane, changes::Lens)>, u16),
@@ -1535,6 +1537,7 @@ impl App {
             lens: changes::Lens::Transcript,
             changes: None,
             asked_changes: None,
+            asked_usage: false,
             changes_top: (0, None, 0),
             scroll: (0, None, 0),
             scrollback: None,
@@ -7292,6 +7295,17 @@ impl App {
         }
     }
 
+    /// Tell the feed when Usage is shown, to keep it current only then.
+    fn ask_usage(&mut self) {
+        let shown = self.view == View::Usage;
+        if let Some(feed) = &self.feed
+            && shown != self.asked_usage
+        {
+            feed.usage(shown);
+            self.asked_usage = shown;
+        }
+    }
+
     /// Whether `(session, window)` is hidden by a running or settling archive
     /// or suspend (see `gone`).
     fn is_gone_key(&self, session: &str, window: &str) -> bool {
@@ -8421,6 +8435,7 @@ fn run(term: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
         app.take_work();
         app.search.poll();
         app.ask_preview();
+        app.ask_usage();
         app.sync_commands();
         app.expire_note();
         app.expire_gone();
@@ -8587,11 +8602,7 @@ pub fn usage_json(local: bool) -> io::Result<()> {
             now(),
         ))
     } else {
-        serde_json::to_string(
-            &collector
-                .collect(|| server::snapshot(Fields::Lean))
-                .summary(),
-        )
+        serde_json::to_string(&collector.collect(|| server::snapshot(Fields::Lean)))
     };
     println!("{}", json.map_err(io::Error::other)?);
     Ok(())

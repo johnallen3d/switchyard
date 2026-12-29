@@ -20,13 +20,15 @@
 //! Over HTTP, often a slow link, the client also asks for compression
 //! (`Accept-Encoding: deflate`; see `deflate`) and, for the pickers, for
 //! snapshots without the task fields they don't read (`lean=1`; see
-//! `deltas::make_lean`). Both are likewise ignored by a server that doesn't
-//! know them.
+//! `deltas::make_lean`). The cmd+k float asks for only the open tasks as well
+//! (`open=1`; see `deltas::open_only`). All are likewise ignored by a server
+//! that doesn't know them.
 //!
 //! `pastes` turns a snapshot into the tab picker's data pastes (see the
 //! tab-picker's standalone.rs), rewriting `"local"` / `"-"` host markers when
 //! viewing snapshots from a remote control plane.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -42,6 +44,7 @@ use crate::deflate::Inflate;
 use crate::deltas;
 use crate::links::Unlinked;
 use crate::rex::{local_label, now, runtime_dir};
+use crate::usage;
 
 /// Set by `switchyard-server` itself so it never forwards RPCs back out to a
 /// remote `control_plane.url`, even if misconfigured.
@@ -89,6 +92,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const FAST_HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Long remote timeout for actions that may SSH, clone, bundle, or sync Atuin.
 const ACTION_HTTP_TIMEOUT: Duration = Duration::from_secs(180);
+/// The server may have to ask every host first, each for up to 30 s.
+const USAGE_TIMEOUT: Duration = Duration::from_secs(40);
 /// Idle read timeout on a remote `/api/subscribe` stream (server sends a
 /// keepalive blank line every 30 s, so 90 s means the connection went dead,
 /// e.g. across laptop sleep).
@@ -106,6 +111,9 @@ pub enum Fields {
     All,
     /// All but the long ones the pickers don't read.
     Lean,
+    /// The lean ones, of only the open tasks. An older server sends the ended
+    /// ones too.
+    Open,
 }
 
 fn send(cmd: &str) -> Result<BufReader<UnixStream>, String> {
@@ -351,6 +359,7 @@ pub fn snapshot_at(url: &str, fields: Fields) -> Result<Value, String> {
     let path = match fields {
         Fields::All => "/api/snapshot",
         Fields::Lean => "/api/snapshot?lean=1",
+        Fields::Open => "/api/snapshot?lean=1&open=1",
     };
     let reply = http_json(url, "GET", path, None, FAST_HTTP_TIMEOUT)?;
     if let Some(e) = reply["error"].as_str() {
@@ -370,6 +379,7 @@ pub fn subscribe_at(url: &str, fields: Fields) -> Result<Subscription, String> {
     let lean = match fields {
         Fields::All => "",
         Fields::Lean => "&lean=1",
+        Fields::Open => "&lean=1&open=1",
     };
     let head = format!(
         "GET {base_path}/api/subscribe?deltas=1{lean} HTTP/1.1\r\nHost: {host_header}\r\nAccept-Encoding: deflate\r\nConnection: close\r\n\r\n"
@@ -492,6 +502,27 @@ pub fn default_harnesses() -> Result<std::collections::HashMap<String, String>, 
     .map_err(|e| format!("switchyard-server: {e}"))?;
     serde_json::from_value(reply["harnesses"].clone())
         .map_err(|e| format!("switchyard-server: harnesses: {e}"))
+}
+
+/// The usage of every host but `viewer`, which adds its own (see `usage`).
+/// `sessions` are the ones `viewer` has logs of.
+///
+/// # Errors
+///
+/// Fails when no server answers, or an older one doesn't know the request.
+pub fn usage(viewer: &str, sessions: &BTreeSet<&str>) -> Result<usage::Snapshot, String> {
+    let req = json!({ "cmd": "usage", "host": viewer, "sessions": sessions });
+    let reply = if let Some(url) = remote_url() {
+        rpc_at(&url, &req, USAGE_TIMEOUT)?
+    } else {
+        let mut reader = request(&req)?;
+        reader
+            .get_ref()
+            .set_read_timeout(Some(USAGE_TIMEOUT))
+            .map_err(|e| e.to_string())?;
+        read_reply(&mut reader)?
+    };
+    serde_json::from_value(reply).map_err(|e| format!("usage reply: {e}"))
 }
 
 /// Ask the server to check the task registry now, after an action changed

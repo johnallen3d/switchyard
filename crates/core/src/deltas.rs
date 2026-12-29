@@ -175,6 +175,25 @@ pub fn make_lean(msg: &mut Value) {
     }
 }
 
+/// `snap` with only the open tasks: all the cmd+k float lists. Ended ones are
+/// nearly the whole registry.
+#[must_use]
+pub fn open_only(snap: &Value) -> Value {
+    let open = |tasks: &Value| match tasks.as_array() {
+        Some(tasks) => tasks
+            .iter()
+            .filter(|t| t["ended_at"].is_null())
+            .cloned()
+            .collect(),
+        None => tasks.clone(),
+    };
+    snap.as_object()
+        .into_iter()
+        .flatten()
+        .map(|(k, v)| (k.clone(), if k == "tasks" { open(v) } else { v.clone() }))
+        .collect()
+}
+
 fn index(v: &Value) -> Option<usize> {
     usize::try_from(v.as_u64()?).ok()
 }

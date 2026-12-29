@@ -34,6 +34,7 @@ use std::time::Instant;
 use serde_json::{Value, json};
 use switchyard_core::deltas;
 use switchyard_core::hosts::Metrics;
+use switchyard_core::server::Fields;
 use switchyard_core::tasks::{TabStatus, apply_live, parse_window_status};
 
 use crate::notices;
@@ -204,9 +205,9 @@ pub struct State {
     alert: Option<Alert>,
     seq: u64,
     subscribers: Vec<Sender<String>>,
-    /// The subscribers that take deltas, and whether lean ones, and the
-    /// snapshot they all have (a lean one's lacks some fields).
-    delta_subscribers: Vec<(Sender<String>, bool)>,
+    /// The subscribers that take deltas, and what of the tasks they get, and
+    /// the snapshot they all have (or have a part of).
+    delta_subscribers: Vec<(Sender<String>, Fields)>,
     base: Option<Value>,
 }
 
@@ -526,13 +527,13 @@ impl State {
     }
 
     /// Send `tx` every change from now on, as deltas if it takes them; the
-    /// snapshot they follow, which it needs first. `lean` leaves out what the
-    /// pickers don't read, from deltas and their snapshot.
+    /// snapshot they follow, which it needs first. Deltas and their snapshot
+    /// have only `fields` of the tasks.
     pub fn subscribe(
         &mut self,
         tx: Sender<String>,
         deltas: bool,
-        lean: bool,
+        fields: Fields,
         now: Instant,
     ) -> Value {
         let mut snap = self.snapshot(now);
@@ -541,9 +542,12 @@ impl State {
             // say), so this can differ from what the others have. One base
             // serves them all: bring them up to it.
             self.send_deltas(&snap, false);
-            self.delta_subscribers.push((tx, lean));
+            self.delta_subscribers.push((tx, fields));
             self.base = Some(snap.clone());
-            if lean {
+            if fields == Fields::Open {
+                snap = deltas::open_only(&snap);
+            }
+            if fields != Fields::All {
                 deltas::make_lean(&mut snap);
             }
         } else {
@@ -578,18 +582,24 @@ impl State {
         };
         let mut delta = deltas::diff(base, snap);
         if counted || deltas::changes_lists(&delta) {
+            let wanted = |fields| self.delta_subscribers.iter().any(|(_, f)| *f == fields);
             let full = delta.to_string();
-            let trimmed = self
-                .delta_subscribers
-                .iter()
-                .any(|(_, lean)| *lean)
-                .then(|| {
-                    deltas::make_lean(&mut delta);
-                    delta.to_string()
-                });
-            self.delta_subscribers.retain(|(tx, lean)| {
-                let line = trimmed.as_ref().filter(|_| *lean).unwrap_or(&full);
-                tx.send(line.clone()).is_ok()
+            let lean = wanted(Fields::Lean).then(|| {
+                deltas::make_lean(&mut delta);
+                delta.to_string()
+            });
+            let open = wanted(Fields::Open).then(|| {
+                let mut delta = deltas::diff(&deltas::open_only(base), &deltas::open_only(snap));
+                deltas::make_lean(&mut delta);
+                delta.to_string()
+            });
+            self.delta_subscribers.retain(|(tx, fields)| {
+                let line = match fields {
+                    Fields::All => None,
+                    Fields::Lean => lean.as_ref(),
+                    Fields::Open => open.as_ref(),
+                };
+                tx.send(line.unwrap_or(&full).clone()).is_ok()
             });
         }
     }
@@ -1067,8 +1077,8 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let (gone, gone_rx) = mpsc::channel();
         drop(gone_rx);
-        s.subscribe(tx, false, false, Instant::now());
-        s.subscribe(gone, false, false, Instant::now());
+        s.subscribe(tx, false, Fields::All, Instant::now());
+        s.subscribe(gone, false, Fields::All, Instant::now());
         s.publish(Instant::now());
         let got: Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
         assert_eq!(got["seq"], 1);
@@ -1090,14 +1100,14 @@ mod tests {
 
         let ((old_tx, old), (a_tx, a), (b_tx, b)) =
             (mpsc::channel(), mpsc::channel(), mpsc::channel());
-        s.subscribe(old_tx, false, false, t0);
-        let mut a_snap = s.subscribe(a_tx, true, false, t0);
+        s.subscribe(old_tx, false, Fields::All, t0);
+        let mut a_snap = s.subscribe(a_tx, true, Fields::All, t0);
         assert_eq!(a_snap["tasks"][0]["brief"], long.as_str());
 
         // Rows set but not yet published when another subscribes: the first
         // is brought up to the same snapshot.
         s.set_rows("miller", split_rows("S\tx\n"), t0);
-        let mut b_snap = s.subscribe(b_tx, true, false, t0);
+        let mut b_snap = s.subscribe(b_tx, true, Fields::All, t0);
         apply(&mut a_snap, &next(&a));
         assert_eq!(a_snap, b_snap);
         assert!(b.try_recv().is_err());

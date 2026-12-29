@@ -3,7 +3,7 @@
 //! account snapshot (never summed); session events are deduplicated across
 //! copied logs/hosts. Prices are optional runtime settings, not billing claims.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -14,12 +14,17 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{config, rex};
+use crate::{config, rex, server};
 
 pub const PERIOD: u64 = 7 * 86400;
 pub const STALE: u64 = 300;
 pub const STALE_WORKTREE: u64 = 48 * 3600;
 pub const REFRESH: Duration = Duration::from_secs(60);
+/// How long, in seconds, a host's answer serves every picker: less than
+/// REFRESH, so one that asks each REFRESH always gets a new one.
+const RECENT: u64 = 45;
+/// How long, in seconds, before asking a host that failed again.
+const RETRY: u64 = 300;
 
 fn default_stale_worktree_secs() -> u64 {
     STALE_WORKTREE
@@ -128,6 +133,13 @@ pub struct Sample {
     pub hosts: Vec<String>,
 }
 
+impl Sample {
+    /// The session it is from, which its ID starts with.
+    fn session(&self) -> &str {
+        self.id.split(':').next().unwrap_or_default()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Window {
     pub label: String,
@@ -195,6 +207,9 @@ pub struct StaleWorktree {
 pub struct Snapshot {
     pub fetched: u64,
     pub samples: Vec<Sample>,
+    /// Of requests not in `samples`, already deduplicated.
+    #[serde(default)]
+    pub totals: Vec<Total>,
     pub quotas: Vec<Quota>,
     #[serde(default)]
     pub autonomy: Vec<Autonomy>,
@@ -310,10 +325,58 @@ struct ParsedLog {
     bad: usize,
 }
 
-/// Cache parsed files between refreshes. No cache or source file is written.
+/// What a host (or the control plane, for them all) last answered.
+#[derive(Default)]
+struct Held {
+    asked: u64,
+    snap: Snapshot,
+    /// Why it didn't answer the last time.
+    error: Option<String>,
+}
+
+impl Held {
+    fn take(&mut self, answer: Result<Snapshot, String>, now: u64) {
+        self.asked = now;
+        self.error = None;
+        match answer {
+            Ok(snap) => self.snap = snap,
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    /// Whether to ask again: a host that failed, which can hold every picker
+    /// up until it times out, less often.
+    fn due(&self, now: u64) -> bool {
+        let wait = if self.error.is_some() { RETRY } else { RECENT };
+        now.saturating_sub(self.asked) >= wait
+    }
+
+    /// Add its figures to `snap`, the last ones when it didn't answer.
+    fn add_to(&self, snap: &mut Snapshot, host: &str, now: u64) {
+        let last = &self.snap;
+        if let Some(e) = &self.error {
+            let minutes = now.saturating_sub(last.fetched) / 60;
+            snap.warnings.push(if last.fetched == 0 {
+                format!("{host}: {e}; not counted")
+            } else {
+                format!("{host}: {e}; figures from {minutes}m ago")
+            });
+        }
+        snap.totals.extend_from_slice(&last.totals);
+        snap.samples.extend_from_slice(&last.samples);
+        snap.quotas.extend_from_slice(&last.quotas);
+        snap.warnings.extend_from_slice(&last.warnings);
+    }
+}
+
+/// Cache parsed files and other hosts' answers between refreshes. No cache or
+/// source file is written.
 #[derive(Default)]
 pub struct Collector {
     files: HashMap<PathBuf, ParsedLog>,
+    hosts: HashMap<String, Held>,
+    /// The control plane's answer, for all of them.
+    control: Held,
 }
 
 impl Collector {
@@ -452,72 +515,99 @@ impl Collector {
         }
     }
 
-    /// Hosts are runtime settings, never a compiled-in pool. Missing binaries,
-    /// old protocols and unreachable hosts remain visible as partial coverage.
+    /// This host's usage with every other's. Those come from the control
+    /// plane, so a picker on a slow link neither asks them itself nor
+    /// downloads their samples; without one (or an older one), from the hosts
+    /// directly.
     ///
     /// `tasks` gets the server's snapshot, for the tasks in it.
-    pub fn collect(&mut self, tasks: impl FnOnce() -> Result<Value, String>) -> Snapshot {
+    pub fn collect(&mut self, tasks: impl FnOnce() -> Result<Value, String>) -> Summary {
         let now = rex::now();
         let host = rex::local_label();
         let config = config::read();
-        let stale_after = config
-            .as_ref()
-            .map_or(STALE_WORKTREE, |c| c.usage.stale_worktree_secs());
-        let mut snap = self.local(
-            &config.as_ref().map(|c| c.usage.clone()).unwrap_or_default(),
-            &host,
-            now,
-        );
-        match config {
-            Ok(config) => {
-                let mut hosts = config.hosts;
-                hosts.sort();
-                hosts.dedup();
-                let remote = thread::scope(|scope| {
-                    let jobs: Vec<_> = hosts
-                        .iter()
-                        .filter(|h| *h != &host && h.as_str() != "config")
-                        .map(|h| (h, scope.spawn(move || remote(h))))
-                        .collect();
-                    jobs.into_iter()
-                        .map(|(h, j)| {
-                            (
-                                h.clone(),
-                                j.join().unwrap_or_else(|_| Err("collector failed".into())),
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                });
-                for (host, result) in remote {
-                    match result {
-                        Ok(other) => {
-                            snap.samples.extend(other.samples);
-                            snap.quotas.extend(other.quotas);
-                            snap.warnings.extend(other.warnings);
-                        }
-                        Err(e) => snap.warnings.push(format!("{host}: {e}")),
-                    }
-                }
-                for sample in &mut snap.samples {
-                    if sample.cost.is_none() {
-                        sample.cost = estimate(
-                            &sample.tokens,
-                            &sample.model,
-                            &sample.provider,
-                            &config.usage.rates,
-                        );
-                    }
-                }
+        let settings = config.map(|c| c.usage);
+        let mut snap = self.local(&settings.clone().unwrap_or_default(), &host, now);
+        if let Err(e) = settings {
+            snap.warnings.push(e);
+        }
+        let sessions: BTreeSet<_> = snap.samples.iter().map(Sample::session).collect();
+        let answer = match server::usage(&host, &sessions) {
+            Err(e) if server::remote_url().is_none() || e.contains("unknown rpc command") => {
+                Ok(self.others(&host, &sessions))
             }
-            Err(e) => snap.warnings.push(e),
-        }
-        snap.stale_after_secs = stale_after;
+            answer => answer,
+        };
+        self.control.take(answer, now);
+        self.control.add_to(&mut snap, "control plane", now);
         if let Some((tasks, checked)) = collect_tasks(tasks(), &mut snap.warnings) {
-            let (autonomy, stale_worktrees) = summarize_tasks(&tasks, checked, now, stale_after);
-            snap.autonomy = autonomy;
-            snap.stale_worktrees = stale_worktrees;
+            (snap.autonomy, snap.stale_worktrees) =
+                summarize_tasks(&tasks, checked, now, snap.stale_after_secs);
         }
-        snap.dedup();
+        snap.summary()
+    }
+
+    /// The usage of every configured host but `viewer`, which adds its own.
+    /// `sessions` are the ones `viewer` has logs of: a session moved between
+    /// hosts has its log on both, so its samples come whole, for `viewer` to
+    /// deduplicate, and all others as totals.
+    ///
+    /// Hosts are runtime settings, never a compiled-in pool. Missing binaries,
+    /// old protocols and unreachable hosts remain visible as partial coverage,
+    /// and a host that answered before keeps what it said then. Each is asked
+    /// only when its last answer isn't recent, so pickers share them.
+    pub fn others(&mut self, viewer: &str, sessions: &BTreeSet<&str>) -> Snapshot {
+        let now = rex::now();
+        let mut snap = Snapshot {
+            fetched: now,
+            ..Snapshot::default()
+        };
+        let config = match config::read() {
+            Ok(config) => config,
+            Err(e) => {
+                snap.warnings.push(e);
+                return snap;
+            }
+        };
+        let me = rex::local_label();
+        let mut names: BTreeSet<String> = config.hosts.into_iter().collect();
+        names.insert(me.clone());
+        names.retain(|h| h != "config" && h != viewer);
+        let due = |h: &&String| self.hosts.get(*h).is_none_or(|held| held.due(now));
+        let answers: Vec<_> = thread::scope(|scope| {
+            let jobs: Vec<_> = names
+                .iter()
+                .filter(due)
+                .map(|h| (h, (*h != me).then(|| scope.spawn(move || remote(h)))))
+                .collect();
+            jobs.into_iter()
+                .map(|(h, job)| (h, job.map(thread::ScopedJoinHandle::join)))
+                .collect()
+        });
+        for (host, answer) in answers {
+            let answer = match answer {
+                None => Ok(self.local(&config.usage, &me, now)),
+                Some(answer) => answer.unwrap_or_else(|_| Err("collector failed".into())),
+            };
+            self.hosts
+                .entry(host.clone())
+                .or_default()
+                .take(answer, now);
+        }
+        for host in &names {
+            self.hosts[host].add_to(&mut snap, host, now);
+        }
+        snap.samples.retain(|s| s.at >= now.saturating_sub(PERIOD));
+        for sample in &mut snap.samples {
+            if sample.cost.is_none() {
+                sample.cost = estimate(
+                    &sample.tokens,
+                    &sample.model,
+                    &sample.provider,
+                    &config.usage.rates,
+                );
+            }
+        }
+        snap.total_but(sessions);
         snap
     }
 }
@@ -1164,24 +1254,27 @@ impl Snapshot {
 
     #[must_use]
     pub fn totals(&self) -> Vec<Total> {
-        let mut totals: BTreeMap<(String, String, String, String, String), Total> = BTreeMap::new();
+        let key = |t: &Total| {
+            (
+                t.profile.clone(),
+                t.account.clone(),
+                t.harness.clone(),
+                t.provider.clone(),
+                t.model.clone(),
+            )
+        };
+        let mut totals: BTreeMap<_, Total> =
+            self.totals.iter().map(|t| (key(t), t.clone())).collect();
         for s in &self.samples {
-            let t = totals
-                .entry((
-                    s.profile.clone(),
-                    s.account.clone(),
-                    s.harness.clone(),
-                    s.provider.clone(),
-                    s.model.clone(),
-                ))
-                .or_insert_with(|| Total {
-                    profile: s.profile.clone(),
-                    account: s.account.clone(),
-                    harness: s.harness.clone(),
-                    provider: s.provider.clone(),
-                    model: s.model.clone(),
-                    ..Total::default()
-                });
+            let new = Total {
+                profile: s.profile.clone(),
+                account: s.account.clone(),
+                harness: s.harness.clone(),
+                provider: s.provider.clone(),
+                model: s.model.clone(),
+                ..Total::default()
+            };
+            let t = totals.entry(key(&new)).or_insert(new);
             t.tokens.add(&s.tokens);
             t.requests += 1;
             union(&mut t.hosts, &s.hosts);
@@ -1192,6 +1285,17 @@ impl Snapshot {
             }
         }
         totals.into_values().collect()
+    }
+
+    /// Turn the samples into totals, but for those of `sessions`.
+    fn total_but(&mut self, sessions: &BTreeSet<&str>) {
+        self.dedup();
+        let shared;
+        (shared, self.samples) = std::mem::take(&mut self.samples)
+            .into_iter()
+            .partition(|s| sessions.contains(s.session()));
+        self.totals = self.totals();
+        self.samples = shared;
     }
 
     /// Aggregate after deduplication; samples from every host must be present.
@@ -1380,6 +1484,91 @@ mod tests {
         assert_eq!(summary.totals[0].tokens.total(), 1000);
         assert_eq!(summary.totals[0].hosts, ["linux", "mac"]);
         assert!(serde_json::to_string(&summary).unwrap().len() * 100 < raw);
+    }
+
+    #[test]
+    fn totals_from_the_server_give_the_same_figures_as_every_sample() {
+        let sample = |host: &str, id: &str, output: u64| Sample {
+            id: id.into(),
+            harness: "claude".into(),
+            account: "a".into(),
+            profile: "personal".into(),
+            model: "opus".into(),
+            provider: "anthropic".into(),
+            at: 1,
+            tokens: Tokens {
+                output,
+                ..Tokens::default()
+            },
+            cost: None,
+            hosts: vec![host.into()],
+        };
+        // `moved` has a log on both hosts, longer where it went on.
+        let own = vec![sample("mac", "s:1", 5), sample("mac", "moved:1", 7)];
+        let mut work = sample("linux", "w:1", 50);
+        work.profile = "work".into();
+        let theirs = vec![
+            sample("linux", "moved:1", 7),
+            sample("linux", "moved:2", 11),
+            sample("linux", "t:1", 100),
+            work,
+        ];
+        let snap = |samples: &[Sample]| Snapshot {
+            samples: samples.to_vec(),
+            ..Snapshot::default()
+        };
+        let sessions = own.iter().map(Sample::session).collect();
+        let mut others = snap(&theirs);
+        others.total_but(&sessions);
+        assert_eq!(others.samples.len(), 2);
+        let mut merged = snap(&own);
+        let held = Held {
+            snap: others,
+            ..Held::default()
+        };
+        held.add_to(&mut merged, "server", 1);
+        let merged = merged.summary();
+        let all = snap(&[own, theirs].concat()).summary();
+        assert_eq!(merged.totals.len(), 2);
+        assert_eq!(json!(merged.totals), json!(all.totals));
+    }
+
+    #[test]
+    fn a_host_that_stops_answering_keeps_its_figures_and_says_so() {
+        let answer = Snapshot {
+            fetched: 2800,
+            quotas: vec![Quota {
+                account: "a".into(),
+                profile: "personal".into(),
+                provider: "claude-code".into(),
+                plan: String::new(),
+                status: "ok".into(),
+                fetched: 1,
+                windows: Vec::new(),
+                credits: None,
+                hosts: vec!["mac".into()],
+            }],
+            ..Snapshot::default()
+        };
+        let mut held = Held::default();
+        let shown = |held: &Held| {
+            let mut snap = Snapshot::default();
+            held.add_to(&mut snap, "mac", 10_000);
+            (snap.quotas.len(), snap.warnings)
+        };
+        held.take(Err("unreachable".into()), 1000);
+        assert_eq!(
+            shown(&held),
+            (0, vec!["mac: unreachable; not counted".into()])
+        );
+        held.take(Ok(answer), 2800);
+        assert_eq!(shown(&held), (1, vec![]));
+        held.take(Err("unreachable".into()), 9000);
+        assert!(!held.due(9000 + RECENT) && held.due(9000 + RETRY));
+        assert_eq!(
+            shown(&held),
+            (1, vec!["mac: unreachable; figures from 120m ago".into()])
+        );
     }
 
     #[test]

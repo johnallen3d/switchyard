@@ -91,11 +91,14 @@ fn run(bridge: &mut Child, session: &str, block: &str) -> io::Result<()> {
         }
     });
 
+    let mut sent_last = Sent::default();
     let result = loop {
         let sent = match rx.recv_timeout(PING) {
             Ok(Msg::Paste(text)) => match protocol::data(&text) {
-                Some((kind, body)) => frame(&mut stdin, kind, body),
-                None => Ok(()),
+                Some((kind, body)) if sent_last.is_news(kind, &text) => {
+                    frame(&mut stdin, kind, body)
+                }
+                _ => Ok(()),
             },
             Ok(Msg::Pick(pick)) => {
                 let (kind, body) = match act(&pick) {
@@ -115,6 +118,31 @@ fn run(bridge: &mut Child, session: &str, block: &str) -> io::Result<()> {
     let _ = events.kill();
     let _ = events.wait();
     result
+}
+
+/// The last rows and tasks pastes sent, to leave out the ones that change
+/// nothing: each snapshot has both, and what changed is mostly in one.
+#[derive(Default)]
+struct Sent {
+    rows: String,
+    tasks: String,
+}
+
+impl Sent {
+    /// Whether the float needs `text`, a paste of `kind`, noting it as sent.
+    fn is_news(&mut self, kind: &str, text: &str) -> bool {
+        let last = match kind {
+            "rows" | "error" => &mut self.rows,
+            "live" | "tasks" | "tasks-error" => &mut self.tasks,
+            // An alert, which the float doesn't show.
+            _ => return false,
+        };
+        if last == text {
+            return false;
+        }
+        *last = text.to_string();
+        true
+    }
 }
 
 /// One frame for `feed_float.lua`: "KIND LENGTH", then the body.
@@ -212,5 +240,15 @@ mod tests {
             pick_in(&line("b", "title_changed", "switchyard-quick:"), "b"),
             None
         );
+    }
+
+    #[test]
+    fn a_paste_that_changes_nothing_is_not_sent_again() {
+        let mut sent = Sent::default();
+        assert!(sent.is_news("rows", "a") && sent.is_news("tasks", "t"));
+        assert!(!sent.is_news("rows", "a") && !sent.is_news("tasks", "t"));
+        assert!(sent.is_news("rows", "b") && !sent.is_news("tasks", "t"));
+        // Tasks that come back as they were, after a failure, are news.
+        assert!(sent.is_news("tasks-error", "e") && sent.is_news("tasks", "t"));
     }
 }
