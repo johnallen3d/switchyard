@@ -326,20 +326,7 @@ pub(crate) fn output_within(
 /// only that one; what it ran on the host carries on until it next writes.
 #[must_use]
 pub fn ssh(host: &str) -> Command {
-    ssh_with(host, false)
-}
-
-/// `ssh`, with a terminal on `host` for an interactive program (`-t`).
-#[must_use]
-pub fn ssh_tty(host: &str) -> Command {
-    ssh_with(host, true)
-}
-
-fn ssh_with(host: &str, tty: bool) -> Command {
     let mut cmd = Command::new("ssh");
-    if tty {
-        cmd.arg("-t");
-    }
     cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=3"]);
     cmd.args([
         "-o",
