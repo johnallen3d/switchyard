@@ -108,11 +108,8 @@ fn client(stream: UnixStream, shared: &Shared, asks: &Asks) -> io::Result<()> {
             }
             Some("subscribe") => {
                 let (tx, rx) = mpsc::channel();
-                let snap = {
-                    let mut state = shared.lock();
-                    state.subscribe(tx);
-                    state.snapshot(Instant::now())
-                };
+                let deltas = req["deltas"].as_bool() == Some(true);
+                let snap = shared.lock().subscribe(tx, deltas, Instant::now());
                 writeln!(out, "{snap}")?;
                 // Ends when the client hangs up: the next write fails, and
                 // the state drops this sender at the next change after.

@@ -12,6 +12,7 @@ pub mod changes;
 pub mod checkpoint;
 pub mod commands;
 pub mod config;
+pub mod deltas;
 pub mod deploy_layers;
 pub mod folders;
 pub mod hosts;

@@ -234,6 +234,8 @@ pub(crate) fn accept_once(listener: &TcpListener, endpoint: &Endpoint) -> bool {
 pub struct Request {
     pub method: String,
     pub path: String,
+    /// What follows the target's `?`, or empty.
+    query: String,
     pub origin: Option<String>,
     caller: Caller,
     close: bool,
@@ -269,9 +271,11 @@ fn read_request(reader: &mut impl BufRead) -> io::Result<Option<Result<Request, 
     let (Some(method), Some(target), Some(version)) = (method, target, version) else {
         return Ok(Some(Err(400)));
     };
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let mut req = Request {
         method: method.to_string(),
-        path: target.split('?').next().unwrap_or("").to_string(),
+        path: path.to_string(),
+        query: query.to_string(),
         close: version == "HTTP/1.0",
         ..Request::default()
     };
@@ -384,7 +388,7 @@ fn connection(stream: TcpStream, endpoint: &Endpoint) -> io::Result<()> {
             if req.method != "GET" {
                 return respond(&mut out, 405, None, true);
             }
-            return api::subscribe(&mut out, &endpoint.shared);
+            return api::subscribe(&mut out, &endpoint.shared, &req.query);
         }
         let (status, body) = route(&req, endpoint);
         respond(&mut out, status, body.as_ref(), req.close)?;

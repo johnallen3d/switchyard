@@ -10,6 +10,13 @@
 //! `GET /api/subscribe`, and `POST /api/rpc`), keeping the single task registry
 //! and control plane on one always-on host.
 //!
+//! A subscription starts with a full snapshot. This client asks for only what
+//! changed after that (`"deltas": true` in the request, `?deltas=1` over
+//! HTTP; see `deltas`) and rebuilds each snapshot itself. Hosts update
+//! separately, so either side may be older: a server that doesn't know the
+//! option ignores it and sends full snapshots, which are used as they come,
+//! and a client that doesn't ask gets full ones.
+//!
 //! `pastes` turns a snapshot into the tab picker's data pastes (see the
 //! tab-picker's standalone.rs), rewriting `"local"` / `"-"` host markers when
 //! viewing snapshots from a remote control plane.
@@ -25,6 +32,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::deltas;
 use crate::links::Unlinked;
 use crate::rex::{local_label, runtime_dir};
 
@@ -312,7 +320,7 @@ pub fn snapshot_at(url: &str) -> Result<Value, String> {
 pub fn subscribe_at(url: &str) -> Result<Subscription, String> {
     let (mut stream, host_header, base_path) = connect_http(url, FAST_HTTP_TIMEOUT)?;
     let head = format!(
-        "GET {base_path}/api/subscribe HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n"
+        "GET {base_path}/api/subscribe?deltas=1 HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n"
     );
     stream
         .write_all(head.as_bytes())
@@ -327,10 +335,7 @@ pub fn subscribe_at(url: &str) -> Result<Subscription, String> {
     let _ = reader
         .get_ref()
         .set_read_timeout(Some(SUBSCRIBE_HTTP_TIMEOUT));
-    Ok(Subscription {
-        first: Some(first),
-        reader: Some(SubReader::Http(reader)),
-    })
+    Ok(Subscription::new(first, SubReader::Http(reader)))
 }
 
 fn read_http_stream_line(reader: &mut BufReader<TcpStream>) -> Result<Value, String> {
@@ -460,8 +465,9 @@ pub fn alert(text: &str) {
     }
 }
 
-/// Snapshots as they change, starting with the current one. Iteration ends
-/// at the first error, such as the server stopping.
+/// Snapshots as they change, starting with the current one, each whole
+/// however it was sent. Iteration ends at the first error, such as the server
+/// stopping or a missed update; subscribing again starts from a full one.
 ///
 /// # Errors
 ///
@@ -470,7 +476,7 @@ pub fn subscribe() -> Result<Subscription, String> {
     if let Some(url) = remote_url() {
         return subscribe_at(&url);
     }
-    let mut reader = send("subscribe")?;
+    let mut reader = request(&json!({ "cmd": "subscribe", "deltas": true }))?;
     // The first reply comes at once, so it gets the usual timeout ...
     let first = read_reply(&mut reader)?;
     // ... but updates come only on changes, and a quiet minute is normal.
@@ -478,10 +484,7 @@ pub fn subscribe() -> Result<Subscription, String> {
         .get_ref()
         .set_read_timeout(None)
         .map_err(|e| e.to_string())?;
-    Ok(Subscription {
-        first: Some(first),
-        reader: Some(SubReader::Unix(reader)),
-    })
+    Ok(Subscription::new(first, SubReader::Unix(reader)))
 }
 
 enum SubReader {
@@ -490,25 +493,49 @@ enum SubReader {
 }
 
 pub struct Subscription {
-    first: Option<Value>,
+    /// The last snapshot, which the next delta applies to.
+    snap: Value,
+    /// `snap` is the first one, not yet returned.
+    first: bool,
     reader: Option<SubReader>,
+}
+
+impl Subscription {
+    fn new(first: Value, reader: SubReader) -> Self {
+        Subscription {
+            snap: first,
+            first: true,
+            reader: Some(reader),
+        }
+    }
+
+    /// Bring `snap` up to date with the server's next message.
+    fn advance(&mut self, mut reply: Value) -> Result<(), String> {
+        if let Some(delta) = reply.get_mut("delta") {
+            return deltas::apply(&mut self.snap, delta.take())
+                .map_err(|e| format!("switchyard-server: {e}"));
+        }
+        self.snap = reply;
+        Ok(())
+    }
 }
 
 impl Iterator for Subscription {
     type Item = Result<Value, String>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if let Some(first) = self.first.take() {
-            return Some(Ok(first));
+        if std::mem::take(&mut self.first) {
+            return Some(Ok(self.snap.clone()));
         }
         let reply = match self.reader.as_mut()? {
             SubReader::Unix(r) => read_reply(r),
             SubReader::Http(r) => read_http_stream_line(r),
         };
-        if reply.is_err() {
+        let next = reply.and_then(|reply| self.advance(reply));
+        if next.is_err() {
             self.reader = None;
         }
-        Some(reply)
+        Some(next.map(|()| self.snap.clone()))
     }
 }
 

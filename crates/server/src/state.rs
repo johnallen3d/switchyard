@@ -19,6 +19,9 @@
 //!   false its `live` one.
 //! - `tasks_age_ms`, `tasks_error`: as for a host.
 //!
+//! Subscribers get one at once and another per change, or, when they ask for
+//! deltas, only what changed since the last (see core's `deltas`).
+//!
 //! The state also keeps what the spawn picker and `auto` ask for apart from
 //! snapshots (see `hostinfo`): each host's zoxide folders and each dev
 //! host's load and memory. Those change no snapshot and are never pushed.
@@ -29,6 +32,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use serde_json::{Value, json};
+use switchyard_core::deltas;
 use switchyard_core::hosts::Metrics;
 use switchyard_core::tasks::{TabStatus, apply_live, parse_window_status};
 
@@ -200,6 +204,9 @@ pub struct State {
     alert: Option<Alert>,
     seq: u64,
     subscribers: Vec<Sender<String>>,
+    /// The subscribers that take deltas, and the snapshot they all have.
+    delta_subscribers: Vec<Sender<String>>,
+    base: Option<Value>,
 }
 
 impl State {
@@ -517,19 +524,53 @@ impl State {
         json!({ "probes": probes })
     }
 
-    pub fn subscribe(&mut self, tx: Sender<String>) {
-        self.subscribers.push(tx);
+    /// Send `tx` every change from now on, as deltas if it takes them; the
+    /// snapshot they follow, which it needs first.
+    pub fn subscribe(&mut self, tx: Sender<String>, deltas: bool, now: Instant) -> Value {
+        let snap = self.snapshot(now);
+        if deltas {
+            // Not every change to the state is published (an expired alert,
+            // say), so this can differ from what the others have. One base
+            // serves them all: bring them up to it.
+            self.send_deltas(&snap, false);
+            self.delta_subscribers.push(tx);
+            self.base = Some(snap.clone());
+        } else {
+            self.subscribers.push(tx);
+        }
+        snap
     }
 
-    /// Count a change and send the new snapshot to every subscriber,
-    /// dropping the ones that have gone.
+    /// Count a change and send it to every subscriber, dropping the ones
+    /// that have gone.
     pub fn publish(&mut self, now: Instant) {
         self.seq += 1;
-        if self.subscribers.is_empty() {
+        if self.subscribers.is_empty() && self.delta_subscribers.is_empty() {
             return;
         }
-        let line = self.snapshot(now).to_string();
-        self.subscribers.retain(|tx| tx.send(line.clone()).is_ok());
+        let snap = self.snapshot(now);
+        if !self.subscribers.is_empty() {
+            let line = snap.to_string();
+            self.subscribers.retain(|tx| tx.send(line.clone()).is_ok());
+        }
+        self.send_deltas(&snap, true);
+        // Nobody's base: don't keep a copy of the registry for it.
+        self.base = (!self.delta_subscribers.is_empty()).then_some(snap);
+    }
+
+    /// Send what makes `snap` of the base to those that have it. Unless it's
+    /// a `counted` change, only if a host or task differs. The caller
+    /// replaces the base.
+    fn send_deltas(&mut self, snap: &Value, counted: bool) {
+        let Some(base) = self.base.as_ref() else {
+            return;
+        };
+        let delta = deltas::diff(base, snap);
+        if counted || deltas::changes_lists(&delta) {
+            let line = delta.to_string();
+            self.delta_subscribers
+                .retain(|tx| tx.send(line.clone()).is_ok());
+        }
     }
 }
 
@@ -1005,12 +1046,57 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let (gone, gone_rx) = mpsc::channel();
         drop(gone_rx);
-        s.subscribe(tx);
-        s.subscribe(gone);
+        s.subscribe(tx, false, Instant::now());
+        s.subscribe(gone, false, Instant::now());
         s.publish(Instant::now());
         let got: Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
         assert_eq!(got["seq"], 1);
         assert_eq!(s.subscribers.len(), 1);
+    }
+
+    #[test]
+    fn delta_subscribers_share_a_base_and_others_get_full_snapshots() {
+        let mut s = state();
+        let t0 = Instant::now();
+        let long = "x".repeat(10_000);
+        let tasks = json!([{"window_id": "window:a", "brief": long}]);
+        s.set_tasks(Ok(tasks.as_array().unwrap().clone()), true, t0);
+        let next = |rx: &mpsc::Receiver<String>| rx.try_recv().unwrap();
+        let apply = |snap: &mut Value, line: &str| {
+            let mut msg: Value = serde_json::from_str(line).unwrap();
+            deltas::apply(snap, msg["delta"].take()).unwrap();
+        };
+
+        let ((old_tx, old), (a_tx, a), (b_tx, b)) =
+            (mpsc::channel(), mpsc::channel(), mpsc::channel());
+        s.subscribe(old_tx, false, t0);
+        let mut a_snap = s.subscribe(a_tx, true, t0);
+        assert_eq!(a_snap["tasks"][0]["brief"], long.as_str());
+
+        // Rows set but not yet published when another subscribes: the first
+        // is brought up to the same snapshot.
+        s.set_rows("miller", split_rows("S\tx\n"), t0);
+        let mut b_snap = s.subscribe(b_tx, true, t0);
+        apply(&mut a_snap, &next(&a));
+        assert_eq!(a_snap, b_snap);
+        assert!(b.try_recv().is_err());
+
+        let t1 = t0 + std::time::Duration::from_secs(3);
+        s.set_rows("local", split_rows("S\ty\n"), t1);
+        s.publish(t1);
+        let line = next(&a);
+        assert!(line.len() < 1000, "{line}");
+        apply(&mut a_snap, &line);
+        apply(&mut b_snap, &next(&b));
+        assert_eq!(a_snap, s.snapshot(t1));
+        assert_eq!(b_snap, a_snap);
+        // One that didn't ask gets the lot.
+        assert_eq!(serde_json::from_str::<Value>(&next(&old)).unwrap(), a_snap);
+
+        // The last one gone, the base goes too.
+        drop((a, b));
+        s.publish(t1);
+        assert!(s.delta_subscribers.is_empty() && s.base.is_none());
     }
 
     #[test]

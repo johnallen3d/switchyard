@@ -240,7 +240,7 @@ fn lock_at(path: &Path) -> Result<File, String> {
 
 /// What identifies a task: its host, window and start, as JSON so that
 /// values of different types can't collide.
-fn task_key(task: &serde_json::Value) -> String {
+pub(crate) fn task_key(task: &serde_json::Value) -> String {
     format!(
         "{}\t{}\t{}",
         task["host"], task["window_id"], task["created_at"]

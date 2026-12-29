@@ -32,13 +32,11 @@ pub fn route_snapshot(req: &Request, endpoint: &Endpoint) -> (u16, Option<Value>
 
 /// `GET /api/subscribe`: stream the initial snapshot and each subsequent
 /// change as newline-delimited JSON, with periodic blank keepalive lines.
-pub fn subscribe(out: &mut impl Write, shared: &Arc<Shared>) -> io::Result<()> {
+/// With `?deltas=1`, each change is a delta (see core's `deltas`).
+pub fn subscribe(out: &mut impl Write, shared: &Arc<Shared>, query: &str) -> io::Result<()> {
+    let deltas = query.split('&').any(|q| q == "deltas=1");
     let (tx, rx) = mpsc::channel();
-    let first = {
-        let mut state = shared.lock();
-        state.subscribe(tx);
-        state.snapshot(Instant::now())
-    };
+    let first = shared.lock().subscribe(tx, deltas, Instant::now());
     out.write_all(
         b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
     )?;
@@ -359,13 +357,14 @@ fn rpc_unlink(body: &Value, endpoint: &Endpoint) -> Result<Value, String> {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{Ipv4Addr, TcpListener};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
     use std::sync::Arc;
     use std::sync::mpsc;
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use serde_json::json;
+    use serde_json::{Value, json};
     use switchyard_core::server;
 
     use crate::mcp::{Endpoint, accept_once};
@@ -512,6 +511,62 @@ mod tests {
                 .unwrap()
                 .contains("\tidle\t")
         );
+    }
+
+    /// The JSON lines of a raw subscription to `target`, as they're sent.
+    fn raw_lines(url: &str, target: &str) -> impl Iterator<Item = Value> {
+        let mut stream = TcpStream::connect(url.trim_start_matches("http://")).unwrap();
+        write!(stream, "GET {target} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        BufReader::new(stream)
+            .lines()
+            .map_while(Result::ok)
+            .filter_map(|line| serde_json::from_str(&line).ok())
+    }
+
+    #[test]
+    fn http_subscribe_sends_deltas_only_when_asked() {
+        let (url, shared, _, _) = test_server();
+        let mut old = raw_lines(&url, "/api/subscribe");
+        let mut new = raw_lines(&url, "/api/subscribe?deltas=1");
+        assert_eq!(old.next().unwrap()["seq"], 0);
+        assert_eq!(new.next().unwrap()["seq"], 0);
+        shared.update(|s| s.set_error("local", "gone".into()));
+        let full = old.next().unwrap();
+        assert_eq!((&full["seq"], full["tasks"].is_array()), (&json!(1), true));
+        let delta = new.next().unwrap();
+        assert_eq!(delta["delta"]["from"], 0);
+        assert!(delta["delta"].get("tasks").is_none());
+    }
+
+    #[test]
+    fn client_takes_full_snapshots_and_recovers_from_a_missed_update() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let full = |seq: u64| json!({ "seq": seq, "hosts": [], "tasks": [] });
+        // An older server's full snapshots, then a gap in the deltas.
+        let gap = json!({ "delta": { "from": 7, "fields": { "seq": 8 }, "host_ages": [] } });
+        let sent = [vec![full(1), full(2), gap], vec![full(8)]];
+        thread::spawn(move || {
+            for lines in sent {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut head = String::new();
+                while !head.ends_with("\r\n\r\n") {
+                    reader.read_line(&mut head).unwrap();
+                }
+                write!(stream, "HTTP/1.1 200 OK\r\n\r\n").unwrap();
+                for line in lines {
+                    writeln!(stream, "{line}").unwrap();
+                }
+            }
+        });
+        let mut sub = server::subscribe_at(&url).unwrap();
+        assert_eq!(sub.next().unwrap().unwrap(), full(1));
+        assert_eq!(sub.next().unwrap().unwrap(), full(2));
+        assert!(sub.next().unwrap().is_err());
+        assert!(sub.next().is_none());
+        let mut again = server::subscribe_at(&url).unwrap();
+        assert_eq!(again.next().unwrap().unwrap(), full(8));
     }
 
     #[test]
