@@ -412,13 +412,22 @@ pub fn host_home(host: &str) -> Result<String, String> {
     })
 }
 
-/// Show a tab in its host's Rex app, as the config's jumps do; with no
-/// window, the session's own.
+/// Show a tab in its host's Rex app, as the config's jumps do, or a task's
+/// pane (see `panes`), focused in the tab it is in; with no window, the
+/// session's own.
 ///
 /// # Errors
 ///
-/// Fails when rex can't run or exits unsuccessfully.
+/// Fails when the pane is gone, or rex can't run or exits unsuccessfully.
 pub fn select(host: &str, session: &str, window: &str) -> Result<(), String> {
+    let tab;
+    let (session, window) = if crate::panes::is_pane(window) {
+        tab = crate::panes::tab_of(host, window)?;
+        rex(host, &["focus", "-s", &tab.0, window])?;
+        (tab.0.as_str(), tab.1.as_str())
+    } else {
+        (session, window)
+    };
     let mut cmd = rex_command();
     if host != local_label() {
         cmd.args(["-S", host]);

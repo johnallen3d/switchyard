@@ -34,6 +34,7 @@ use std::time::Instant;
 use serde_json::{Value, json};
 use switchyard_core::deltas;
 use switchyard_core::hosts::Metrics;
+use switchyard_core::panes::{self, Pane, parse_pane};
 use switchyard_core::server::Fields;
 use switchyard_core::tasks::{TabStatus, apply_live, parse_window_status};
 
@@ -57,8 +58,7 @@ fn millis(d: std::time::Duration) -> u64 {
 pub struct Rows {
     pub text: String,
     pub live: HashMap<String, TabStatus>,
-    /// Each pane's session and window, by block ID.
-    pub blocks: HashMap<String, (String, String)>,
+    pub panes: Vec<Pane>,
     /// Panes with an agent working or blocked.
     pub busy: u32,
 }
@@ -70,10 +70,9 @@ pub fn split_rows(output: &str) -> Rows {
             let (window, status) = parse_window_status(status);
             rows.live.insert(window, status);
         } else if let Some(pane) = line.strip_prefix("P\t") {
-            let mut f = pane.split('\t');
-            if let (Some(session), Some(window), Some(block)) = (f.next(), f.next(), f.next()) {
-                rows.blocks
-                    .insert(block.to_string(), (session.to_string(), window.to_string()));
+            if let Some(pane) = parse_pane(pane) {
+                rows.live.insert(pane.block.clone(), pane.status.clone());
+                rows.panes.push(pane);
             }
         } else if let Some(busy) = line.strip_prefix("B\t") {
             rows.busy = busy.trim().parse().unwrap_or(0);
@@ -313,12 +312,12 @@ impl State {
     /// the hosts' last rows.
     pub fn block_tab(&self, block: &str) -> Option<(String, String, String)> {
         self.hosts.iter().find_map(|h| {
-            let (session, window) = h.rows.blocks.get(block)?;
-            Some((h.name.clone(), session.clone(), window.clone()))
+            let pane = h.rows.panes.iter().find(|p| p.block == block)?;
+            Some((h.name.clone(), pane.session.clone(), pane.window.clone()))
         })
     }
 
-    /// Every host's live status, by window.
+    /// Every host's live status, by place (see core's `panes`).
     fn live(&self) -> HashMap<String, TabStatus> {
         let mut live = HashMap::new();
         for host in &self.hosts {
@@ -428,13 +427,14 @@ impl State {
     /// The snapshot as clients get it.
     pub fn snapshot(&self, now: Instant) -> Value {
         let age = |at: Option<Instant>| at.map(|at| millis(now.saturating_duration_since(at)));
+        let tasks = self.tasks.list.as_deref().unwrap_or_default();
         let hosts: Vec<Value> = self
             .hosts
             .iter()
             .map(|h| {
                 json!({
                     "host": h.name,
-                    "rows": h.rows.text,
+                    "rows": panes::split_rows(&h.rows.text, &h.rows.panes, tasks),
                     "age_ms": age(h.read_at),
                     "error": h.error,
                     "watching": h.watching,
@@ -1011,7 +1011,7 @@ mod tests {
         let mut s = State::default();
         s.set_hosts(&["local".into(), "miller".into()]);
         let rows = split_rows(
-            "S\tmiller\tmiller\tsession:x\tproj\nT\twindow:a\tidle\tname\t~\nP\tsession:x\twindow:a\tblock:1\n",
+            "S\tmiller\tmiller\tsession:x\tproj\nT\twindow:a\tidle\tname\t~\nP\tsession:x\twindow:a\ttiled\tblock:1\t\t\t\n",
         );
         assert!(!rows.text.contains("P\t"));
         s.set_rows("miller", rows, Instant::now());

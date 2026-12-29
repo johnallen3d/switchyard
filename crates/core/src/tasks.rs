@@ -21,6 +21,7 @@ use crate::links::{
     github_repo, parse_ref, pr_key, set_agent_links, set_derived_items, set_derived_pr,
     tracker_or_fizzy, unlink,
 };
+use crate::panes::{is_pane, parse_pane};
 use crate::rex::{home, host_bash, local_label, log, now, rex_command};
 use crate::sessions::newest_session;
 
@@ -219,19 +220,28 @@ fn update_at<T>(
     Ok(out)
 }
 
+/// An exclusive lock on placing a child task (see `launch`), held until the
+/// file is dropped, so siblings spawned at once see each other's panes.
+pub(crate) fn lock_placement() -> Result<File, String> {
+    lock_file(&tasks_path().with_file_name("child-panes.lock"))
+}
+
 /// An exclusive lock on the registry at `path`, held until the file is
 /// dropped. It is an flock on a sibling file, so the CLI and the picker,
 /// which are other processes, wait on it too.
 fn lock_at(path: &Path) -> Result<File, String> {
-    let lock = path.with_extension("json.lock");
-    if let Some(dir) = path.parent() {
+    lock_file(&path.with_extension("json.lock"))
+}
+
+fn lock_file(lock: &Path) -> Result<File, String> {
+    if let Some(dir) = lock.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     let file = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
-        .open(&lock)
+        .open(lock)
         .map_err(|e| format!("{}: {e}", lock.display()))?;
     file.lock()
         .map_err(|e| format!("{}: {e}", lock.display()))?;
@@ -407,8 +417,8 @@ fn record_settled_at(path: &Path, task: &serde_json::Value, stamp: u64) -> Resul
     })
 }
 
-/// Whether `task` was spawned in `window`. Matched on the window alone:
-/// Rex window IDs are unique across servers, but a host's label
+/// Whether `task`'s place (see `panes`) is `window`, a tab's ID or a pane's.
+/// Matched on that alone: Rex IDs are unique across servers, but a host's label
 /// (`hostname -s`) can change under a task when macOS takes its name from
 /// the network, which would leave the task unreachable by host.
 #[must_use]
@@ -544,7 +554,8 @@ fn unlink_at(
 /// Every window on a host's Rex server with its most urgent agent status, as
 /// `WINDOW_ID<TAB>STATE<TAB>UPDATED_AT<TAB>MSG` lines (the last three empty
 /// for a tab with no status), after an `S<TAB>SESSION_ID` line for each
-/// session whose windows were read. A tab shows its most urgent pane, as in
+/// session whose windows were read, and a P line for each of its panes (see
+/// `panes::parse_pane`). A tab shows its most urgent pane, as in
 /// the tab picker (cmd+i, cmd+k).
 const WINDOWS_SCRIPT: &str = r#"
 local T = "com.superlogical.terminal"
@@ -560,15 +571,21 @@ for _, s in ipairs((list and list.sessions) or {}) do
   if view and view.windows then lines[#lines + 1] = "S\t" .. s.session_id end
   for _, w in ipairs((view and view.windows) or {}) do
     local best
+    local function urgent(a, b)
+      return a == nil or (urgency[b.state] or 0) > (urgency[a.state] or 0)
+    end
     for _, l in ipairs(w.layers or {}) do
-      if l.kind == "tiled" then
-        for _, b in ipairs(l.blocks or {}) do
-          local st = rex.block.call(T, "program_status", { session_id = s.session_id, block_id = b.block_id })
-          for _, raw in ipairs((st and st.records) or {}) do
-            local r = normalize_status(raw)
-            if best == nil or (urgency[r.state] or 0) > (urgency[best.state] or 0) then best = r end
-          end
+      for _, b in ipairs(l.blocks or {}) do
+        local st = rex.block.call(T, "program_status", { session_id = s.session_id, block_id = b.block_id })
+        local own
+        for _, raw in ipairs((st and st.records) or {}) do
+          local r = normalize_status(raw)
+          if urgent(own, r) then own = r end
         end
+        if own and l.kind == "tiled" and urgent(best, own) then best = own end
+        own = own or {}
+        lines[#lines + 1] = table.concat({ "P", s.session_id, w.window_id, l.kind, b.block_id,
+          clean(own.state), clean(own.updated_at), clean(own.msg) }, "\t")
       end
     end
     best = best or {}
@@ -599,9 +616,9 @@ pub fn parse_window_status(line: &str) -> (String, TabStatus) {
     (id, TabStatus { state, at, msg })
 }
 
-/// Give each open task its tab's live agent status (`status`, `status_at`,
-/// `status_msg`) from `live`, by window ID; a task whose tab isn't there
-/// keeps what it had.
+/// Give each open task its live agent status (`status`, `status_at`,
+/// `status_msg`) from `live`, by place (see `panes`); a task whose place
+/// isn't there keeps what it had.
 pub fn apply_live<S: BuildHasher>(
     tasks: &mut [serde_json::Value],
     live: &HashMap<String, TabStatus, S>,
@@ -646,7 +663,8 @@ pub fn rfc3339_secs(s: &str) -> Option<u64> {
 }
 
 /// What a host's Rex server listed: every session it has, the sessions
-/// whose windows it read, and those windows' live status by window ID.
+/// whose windows it read, and those windows' and their panes' live status
+/// by ID.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HostWindows {
     pub all_sessions: std::collections::HashSet<String>,
@@ -664,6 +682,10 @@ impl HostWindows {
                 listed.all_sessions.insert(session.to_string());
             } else if let Some(session) = line.strip_prefix("S\t") {
                 listed.sessions.insert(session.to_string());
+            } else if let Some(pane) = line.strip_prefix("P\t") {
+                listed
+                    .tabs
+                    .extend(parse_pane(pane).map(|p| (p.block, p.status)));
             } else {
                 let (id, status) = parse_window_status(line);
                 listed.tabs.insert(id, status);
@@ -672,8 +694,8 @@ impl HostWindows {
         listed
     }
 
-    /// Whether this listing shows the task's tab closed: only when it read
-    /// the task's own session and that session has no such window. A
+    /// Whether this listing shows the task's tab or pane closed: only when it
+    /// read the task's own session and that session has no such place. A
     /// session it didn't list (another or a fresh server, as a temporary
     /// `XDG_RUNTIME_DIR` reaches, or a failed view) proves nothing.
     #[must_use]
@@ -1558,6 +1580,11 @@ fn commit_checked_at(
             }
             keep_unlinked(task, newer);
         }
+        // A pane task the registry no longer has was replaced during the
+        // check: a resume, harness switch or move gives it another pane.
+        merged.retain(|t| {
+            !is_pane(t["window_id"].as_str().unwrap_or("")) || newer.contains_key(&task_key(t))
+        });
         let checked: HashSet<String> = merged.iter().map(task_key).collect();
         let launched: Vec<serde_json::Value> = fresh
             .iter()
@@ -1762,6 +1789,32 @@ mod tests {
         assert!(!listed.tab_gone("session:b", "window:2"));
         assert!(!listed.tab_gone("", "window:2"));
         assert!(!listed.tab_gone("session:a", ""));
+    }
+
+    #[test]
+    fn a_pane_task_replaced_during_a_check_stays_replaced() {
+        let path = registry("replaced");
+        save_at(&path, &[task("block:a", 1), task("w", 1)], true).unwrap();
+        let checked = load_at(&path).unwrap();
+        update_at(&path, |tasks| {
+            tasks[0]["window_id"] = "block:b".into();
+            Ok(())
+        })
+        .unwrap();
+        let merged = commit_checked_at(&path, checked, 100).unwrap();
+        let places: Vec<_> = merged.iter().map(|t| field(t, "window_id")).collect();
+        assert_eq!(places, ["w", "block:b"]);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_closed_pane_ends_its_task_alone() {
+        let listed = HostWindows::parse(
+            "S\ts\nP\ts\twindow:1\ttiled\tblock:a\tidle\t\tready\nwindow:1\tidle\t\tready\n",
+        );
+        assert_eq!(listed.tabs["block:a"].msg, "ready");
+        assert!(!listed.tab_gone("s", "block:a"));
+        assert!(listed.tab_gone("s", "block:b"));
     }
 
     #[test]

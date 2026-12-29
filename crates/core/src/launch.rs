@@ -8,10 +8,11 @@ use crate::links::{FIZZY_BOARD_SH, Tracker, parse_ref, refs_in_text, tracker_or_
 use crate::naming::{
     HARNESSES, branch_and_slug, models, name_problem, next_default_harness, split_harness,
 };
+use crate::panes;
 use crate::prompts::{PROMPT_DIR, discard_prompt, fetch_prompt, parse_prompt_ref};
 use crate::rex::{host_bash, host_home, local_label, log, now, rex, rex_json, sh_quote};
 use crate::sessions::new_session_id;
-use crate::tasks::record_task;
+use crate::tasks::{load_tasks, lock_placement, record_task};
 
 /// Resolve an existing folder on its own host, including a subdirectory or
 /// linked worktree, to the primary checkout. Never clone or move an arbitrary
@@ -507,10 +508,16 @@ fn launch_with(
         &prompt,
         placement.checkpoint,
     );
-    let (session, window_id) = open_tab(host, existing, &project.name, &slug, &cwd, &run)?;
-    if placement.parent.is_some() {
-        mute_tab(host, &window_id);
-    }
+    // Locked until the task is recorded, for the next sibling to find its pane.
+    let (session, place, _lock) = open_place(
+        host,
+        existing,
+        &project.name,
+        &slug,
+        &cwd,
+        &run,
+        placement.parent,
+    )?;
     // The tab holds the prompt now.
     if let Some(r) = prompt_ref {
         discard_prompt(r);
@@ -520,7 +527,7 @@ fn launch_with(
         &project,
         host,
         &session,
-        &window_id,
+        &place,
         &cwd,
         name,
         &branch,
@@ -531,16 +538,23 @@ fn launch_with(
         &links,
         placement,
     );
-    // The tab is already open: a registry failure only costs the inbox entry.
+    save_launched(task, resume.is_some());
+    Ok((host.to_string(), session, place))
+}
+
+/// Record a just launched `task`.
+fn save_launched(task: serde_json::Value, resumed: bool) {
+    let label = crate::actions::label_of(&task);
+    // Its agent is already running: a registry failure only costs the inbox
+    // entry.
     if let Err(e) = record_task(task) {
-        log(&format!("could not record {}/{name}: {e}", project.name));
+        log(&format!("could not record {label}: {e}"));
     }
     // List the new task now rather than at the server's next registry poll;
     // a resume does it once it has updated the registry (see `actions`).
-    if resume.is_none() {
+    if !resumed {
         crate::server::refresh();
     }
-    Ok((host.to_string(), session, window_id))
 }
 
 fn task_run_args<'a>(
@@ -855,10 +869,6 @@ fn checkout_board(host: &str, cwd: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Open tab `slug` running `run` in `cwd` on `host`, in the project's
-/// session `existing` or a new session `project_name`, and return the
-/// session and window IDs. A new session gets the work as its first tab,
-/// not beside a default shell tab.
 /// Mute `window`'s tab in every Rex app connected to `host`. Rex apps play
 /// a sound and post a notification when a tab's program reports blocked or
 /// done (Claude reports through OSC 7501); only top-level tasks should.
@@ -887,6 +897,54 @@ fn app_clients(list: &serde_json::Value) -> Vec<&str> {
         .collect()
 }
 
+/// Start a task's agent (as `open_tab` does) and return its session and place
+/// (see `panes`). A top-level task gets its own tab. One an agent spawned gets
+/// a pane in the muted tab it shares with its relatives in the project's
+/// session, or opens that tab when there is none with room, or Rex refuses
+/// the split. `panes::slots` says where. A pane comes with the placement lock.
+fn open_place(
+    host: &str,
+    existing: Option<String>,
+    project_name: &str,
+    slug: &str,
+    cwd: &str,
+    run: &[&str],
+    parent: Option<Parent>,
+) -> Result<(String, String, Option<std::fs::File>), String> {
+    let spawner = match parent {
+        Some(Parent::Rex { window, .. }) if !window.is_empty() => Some(window),
+        _ => None,
+    };
+    let lock = spawner.map(|_| lock_placement()).transpose()?;
+    if let (Some(spawner), Some(session)) = (spawner, &existing) {
+        let label = format!("{project_name}/{slug}");
+        let slots = rex_json(host, &["window", "ls", "-s", session, "--json"])
+            .and_then(|list| Ok(panes::slots(&load_tasks()?, spawner, &list)))
+            .unwrap_or_else(|e| {
+                log(&format!("{label}: can't look for its siblings' tab: {e}"));
+                Vec::new()
+            });
+        for slot in slots {
+            match panes::split(host, session, &slot, &label, cwd, run) {
+                Ok(block) => return Ok((session.clone(), block, lock)),
+                // It may have opened: another would be a second agent.
+                Err(e) if e.contains("timed out") || e.contains("deadline") => return Err(e),
+                Err(e) => log(&format!("{label}: no pane beside its siblings: {e}")),
+            }
+        }
+    }
+    let (session, window, block) = open_tab(host, existing, project_name, slug, cwd, run)?;
+    if parent.is_some() {
+        mute_tab(host, &window);
+    }
+    let place = block.filter(|_| spawner.is_some()).unwrap_or(window);
+    Ok((session, place, lock))
+}
+
+/// Open tab `slug` running `run` in `cwd` on `host`, in the project's
+/// session `existing` or a new session `project_name`, and return the
+/// session and window IDs, and the ID of the tab's pane if Rex says. A new
+/// session gets the work as its first tab, not beside a default shell tab.
 fn open_tab(
     host: &str,
     existing: Option<String>,
@@ -894,7 +952,8 @@ fn open_tab(
     slug: &str,
     cwd: &str,
     run: &[&str],
-) -> Result<(String, String), String> {
+) -> Result<(String, String, Option<String>), String> {
+    let block = |made: &serde_json::Value| made["block_ids"][0].as_str().map(String::from);
     if let Some(session) = existing {
         // Leave the host's active window alone: the picker decides what
         // John sees next (see lua/switchyard/new.lua).
@@ -915,7 +974,7 @@ fn open_tab(
         let window_id = window["window_id"]
             .as_str()
             .ok_or("rex window new returned no window_id")?;
-        return Ok((session, window_id.to_string()));
+        return Ok((session, window_id.to_string(), block(&window)));
     }
     let mut args = vec![
         "new",
@@ -932,10 +991,11 @@ fn open_tab(
     let session = created["session_id"]
         .as_str()
         .ok_or("rex new returned no session_id")?;
-    let window_id = created["initial_windows"][0]["window_id"]
+    let window = &created["initial_windows"][0];
+    let window_id = window["window_id"]
         .as_str()
         .ok_or("rex new returned no initial window")?;
-    Ok((session.to_string(), window_id.to_string()))
+    Ok((session.to_string(), window_id.to_string(), block(window)))
 }
 
 #[cfg(test)]

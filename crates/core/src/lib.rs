@@ -26,6 +26,7 @@ pub mod links;
 pub mod move_host;
 pub mod naming;
 pub mod orphans;
+pub mod panes;
 pub mod prompts;
 pub mod review;
 pub mod rex;

@@ -80,6 +80,7 @@ use crate::hosts::catalog;
 use crate::images::carry_from;
 use crate::launch::relaunch;
 use crate::naming::{HARNESSES, branch_and_slug, harness_spec, models, split_harness};
+use crate::panes::{is_pane, tab_of};
 use crate::prompts::{discard_prompt, fetch_prompt, parse_prompt_ref};
 use crate::rex::{host_bash, host_home, local_label, now, rex, rex_json, sh_quote};
 use crate::sessions::newest_session;
@@ -88,9 +89,14 @@ use crate::tasks::{
     repoint_children, save_record, update_tasks,
 };
 
-/// The tab's agent pane: the first pane of its tiled layer, which is where
-/// `--run` started the agent.
+/// The task's agent pane, if still there: its own (see `panes`), or the first
+/// pane of its tab's tiled layer, which is where `--run` started the agent.
 pub(crate) fn agent_block(host: &str, session: &str, window: &str) -> Result<String, String> {
+    if is_pane(window) {
+        return tab_of(host, window)
+            .map(|_| window.to_string())
+            .map_err(|_| "the task's pane is gone".to_string());
+    }
     let list = rex_json(host, &["window", "ls", "-s", session, "--json"])?;
     list["windows"]
         .as_array()
@@ -501,7 +507,8 @@ fn switch_live(
     )?;
     // Launch the new harness in a sibling split of the same tab first, then
     // close the old agent block so the Rex window (and any other splits) stay
-    // intact with the same window_id and label.
+    // intact with the same window_id and label. A pane task moves to the new
+    // pane, recorded before the old one closes so no check ends it between.
     let mut run = vec!["switchyard", "task", "run"];
     if is_in_place(task) {
         run.push("--in-place");
@@ -524,18 +531,31 @@ fn switch_live(
         "--",
     ];
     args.extend(run);
-    rex_json(host, &args)?;
-    let _ = rex(host, &["block", "close", "-s", session, &old_block]);
-    update_tasks(|tasks| {
+    let made = rex_json(host, &args)?;
+    let place = match made["block_ids"][0].as_str() {
+        Some(block) if is_pane(window) => block,
+        _ => window,
+    };
+    let saved = update_tasks(|tasks| {
         if let Some(record) = tasks
             .iter_mut()
             .find(|t| t["ended_at"].is_null() && in_window(t, window))
         {
             apply_switched_harness(record, target_harness, target_model, &new_session);
+            record["window_id"] = place.into();
         }
+        repoint_children(tasks, window, host, session, place);
         Ok(())
-    })?;
-    Ok(format!("{host}\t{session}\t{window}"))
+    });
+    // A pane task still recorded in its old pane keeps that one.
+    let stale = if saved.is_err() && is_pane(window) {
+        place
+    } else {
+        &old_block
+    };
+    let _ = rex(host, &["block", "close", "-s", session, stale]);
+    saved?;
+    Ok(format!("{host}\t{session}\t{place}"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1530,7 +1550,7 @@ fn suspend_local(
         now(),
         newest_session,
         || {
-            let _ = rex(host, &["window", "close", "-s", session, window]);
+            crate::panes::close(host, session, window);
         },
         || kill_if_empty(host, session),
         save_record,
@@ -1706,7 +1726,7 @@ fn run_action(action: &str, host: &str, session: &str, window: &str) -> Result<S
     let i = match action_task(&mut tasks, archiving, host, session, window)? {
         Target::Task(i) => i,
         Target::Folder(cwd) => {
-            let _ = rex(host, &["window", "close", "-s", session, window]);
+            crate::panes::close(host, session, window);
             kill_if_empty(host, session);
             return Ok(format!("closed the tab; {cwd} isn't a Git checkout"));
         }
@@ -1746,7 +1766,7 @@ fn run_action(action: &str, host: &str, session: &str, window: &str) -> Result<S
     // A primary checkout is never removed: close the tab and end the task.
     if !worktree.is_empty() && worktree.trim_end_matches('/') == repo.trim_end_matches('/') {
         if !ended {
-            let _ = rex(host, &["window", "close", "-s", session, window]);
+            crate::panes::close(host, session, window);
         }
         kill_if_empty(host, session);
         tasks[i]["ended_at"] = now().into();
@@ -1788,7 +1808,7 @@ fn end_keeping_worktree(
         task,
         newest_session,
         || {
-            let _ = rex(host, &["window", "close", "-s", session, window]);
+            crate::panes::close(host, session, window);
         },
         || kill_if_empty(host, session),
         save_record,
@@ -1891,7 +1911,7 @@ fn archive_worktree(
     // Close the tab first so the agent isn't left in a deleted
     // directory; a tab that is already gone is fine.
     if !ended {
-        let _ = rex(host, &["window", "close", "-s", session, window]);
+        crate::panes::close(host, session, window);
     }
     let (note, failed) = if exists {
         // A detached HEAD has no branch to name it by: Worktrunk takes
@@ -2278,6 +2298,9 @@ pub fn split_tab(
 }
 
 fn split_block(host: &str, session: &str, window: &str) -> Result<String, String> {
+    if is_pane(window) {
+        return Ok(window.to_string());
+    }
     let list = rex_json(host, &["window", "ls", "-s", session, "--json"])?;
     let win = list["windows"]
         .as_array()

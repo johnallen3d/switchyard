@@ -40,7 +40,7 @@ use crate::folders::home_relative;
 use crate::hosts::{AUTO, Project, catalog, choose_other_host, other_compatible, resolve};
 use crate::launch::relaunch;
 use crate::naming::{branch_and_slug, harness_spec};
-use crate::rex::{host_bash, local_label, log, rex, sh_quote};
+use crate::rex::{host_bash, local_label, log, sh_quote};
 use crate::sessions::newest_session;
 use crate::tasks::{
     copy_parent_fields, copy_telemetry_fields, in_window, is_in_place, load_tasks,
@@ -1162,15 +1162,10 @@ fn migrate_registry(
 /// and recorded in the registry.
 fn cleanup_source(plan: &MovePlan, source: &SourceGit) {
     if !plan.ended {
-        let _ = rex(
+        crate::panes::close(
             &plan.source_host,
-            &[
-                "window",
-                "close",
-                "-s",
-                &plan.source_session_id,
-                &plan.source_window,
-            ],
+            &plan.source_session_id,
+            &plan.source_window,
         );
         kill_if_empty(&plan.source_host, &plan.source_session_id);
     }

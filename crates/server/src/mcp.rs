@@ -57,6 +57,7 @@ use switchyard_core::naming::{
     HARNESSES, default_harness, default_harness_rotating, harness_spec, models, name_char,
     next_default_harness, split_harness,
 };
+use switchyard_core::panes::place_of;
 use switchyard_core::rex::{local_label, now};
 use switchyard_core::tasks::{
     in_window, live_tasks, load_tasks, recent_projects, record_nudge, set_checkpoint, set_handoff,
@@ -92,13 +93,13 @@ const SEARCH_MAX: usize = 100;
 const THREAD_DEFAULT: usize = atuin::DEFAULT_THREAD_ENTRIES;
 const THREAD_MAX: usize = atuin::MAX_THREAD_ENTRIES;
 
-const INSTRUCTIONS: &str = "Switchyard runs agent tasks: each is an agent (claude or pi; some existing tasks run agy, the Antigravity CLI) in a Rex tab, \
+const INSTRUCTIONS: &str = "Switchyard runs agent tasks: each is an agent (claude or pi; some existing tasks run agy, the Antigravity CLI) in a Rex tab, or a pane of one shared with its siblings when another agent spawned it, \
 working in a Git worktree of a catalog project on one of John's hosts. Tasks are named PROJECT/NAME. \
 list_tasks shows the open ones with live status (working, idle, blocked on a prompt, scheduled to resume itself by a timer or background job, at wake_at when known, and watchdog retry info when active; pass include_suspended: true to also list explicitly suspended tasks). \
 list_projects shows the catalog projects you can spawn into (grouped by profile, with defaults and recent projects); list_work_items lists a project's open cards or issues; \
 spawn_task starts a task with a first prompt; read_task shows fast status_tags (e.g. ready-to-wrap, blocked-on-auth, stuck-in-clippy, needs-decision, suspended) and what its agent has been saying (pass entries: 0 for compact triage without raw transcript entries); \
 message_task types text into its tab; list_commands lists the slash commands a task's agent (or a project's next session) offers; stop_task archives it and its open clean child tasks (refused while it has uncommitted changes, an active system-config deployment layer, or open linked Fizzy cards unless allow_open_cards is true; accepts an optional handoff summary); \
-suspend_task parks an open task (closing its Rex tab while preserving its worktree, uncommitted files, and agent session for later resume_task); \
+suspend_task parks an open task (closing its Rex tab or pane while preserving its worktree, uncommitted files, and agent session for later resume_task); \
 resume_task reopens an archived or suspended task (by PROJECT/NAME or by session_id + store). \
 search_threads searches past agent transcripts in Atuin Threads (keeping personal and work stores separate) and maps hits back to Switchyard tasks; \
 read_thread reads a specific Atuin thread's normalized transcript (requiring an explicit store). \
@@ -1512,9 +1513,11 @@ fn message_parent(args: &Value, caller: &Caller, endpoint: &Endpoint) -> Result<
     let block = pick("block", &caller.block).ok_or("block is required: pass your REX_BLOCK")?;
     let tab = caller_tab(endpoint, session.as_deref(), Some(&block))
         .ok_or_else(|| format!("no Rex server has block {block}"))?;
-    let task = load_tasks()?
+    let tasks = load_tasks()?;
+    let place = place_of(&tasks, &block, &tab.window).to_string();
+    let task = tasks
         .into_iter()
-        .find(|t| t["ended_at"].is_null() && in_window(t, &tab.window))
+        .find(|t| t["ended_at"].is_null() && in_window(t, &place))
         .ok_or("your tab isn't an open Switchyard task")?;
     message_parent_with(
         &task,
@@ -2290,8 +2293,10 @@ fn spawn(args: &Value, caller: &Caller, endpoint: &Endpoint) -> Result<Value, St
     let parent = match spawn_parent {
         SpawnParent::None => None,
         SpawnParent::Rex { session, block } => {
-            parent_tab = caller_tab(endpoint, session, Some(block))
+            let mut tab = caller_tab(endpoint, session, Some(block))
                 .ok_or_else(|| format!("no Rex server has parent block {block}"))?;
+            tab.window = place_of(&load_tasks()?, block, &tab.window).to_string();
+            parent_tab = tab;
             Some(Parent::Rex {
                 host: &parent_tab.host,
                 session: &parent_tab.session,
@@ -3057,12 +3062,12 @@ mod tests {
             let now = std::time::Instant::now();
             s.set_rows(
                 "local",
-                crate::state::split_rows("P\tsession:l\twindow:l\tblock:l\n"),
+                crate::state::split_rows("P\tsession:l\twindow:l\ttiled\tblock:l\t\t\t\n"),
                 now,
             );
             s.set_rows(
                 "miller",
-                crate::state::split_rows("P\tsession:m\twindow:m\tblock:m\n"),
+                crate::state::split_rows("P\tsession:m\twindow:m\ttiled\tblock:m\t\t\t\n"),
                 now,
             )
         });

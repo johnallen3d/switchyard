@@ -174,7 +174,9 @@ the new task's parent when it knows how to reach it:
 - **Rex callers**: from `parent_session` and `parent_block` arguments, else
   from the `X-Rex-Session` and `X-Rex-Block` request headers. The registry
   records `parent_window`, `parent_host`, and `parent_session`, and the tab
-  picker's Inbox nests the task under the agent's row. When `parent_window`
+  picker's Inbox nests the task under the agent's row. In Rex the task is a
+  pane rather than a tab: the open tasks from one top-level task share a
+  muted tab per project session, four to a tab. When `parent_window`
   matches another open task, `list_tasks` and `read_task` summaries include
   `parent_task` as that parent's `PROJECT/NAME` (omitted when the parent is
   missing, ended, or not an open task). A client config sends the headers from

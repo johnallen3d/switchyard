@@ -82,7 +82,8 @@ const BYTES: usize = 256 * 1024;
 /// sequences (`screen`), for `suggestion`, and a blocked pane (unless it is
 /// waiting on a credential) gives the end of its plain screen (`screen`), for
 /// answering `agy`'s `ask_question` prompt or the menu of another agent's
-/// prompt (see `screen_menu`).
+/// prompt (see `screen_menu`). `window` may be a task's own pane (see
+/// `panes`), which is then the only one looked at.
 const PANE_SCRIPT: &str = r#"
 local T = "com.superlogical.terminal"
 local urgency = { idle = 1, done = 2, working = 3, error = 4, blocked = 5 }
@@ -91,13 +92,21 @@ local SCREEN_TAIL = 16384
 local _, err = rex.session.attach{ session_id = sid }
 if err ~= nil then error(tostring(err), 0) end
 local view = rex.session.view{ session_id = sid }
+local pane = wid:match("^block:") ~= nil
+local function holds(w)
+  for _, l in ipairs(pane and w.layers or {}) do
+    for _, b in ipairs(l.blocks or {}) do
+      if b.block_id == wid then return true end
+    end
+  end
+end
 for _, w in ipairs((view and view.windows) or {}) do
-  if w.window_id == wid then
+  if w.window_id == wid or holds(w) then
     local best, rank
     for _, l in ipairs(w.layers or {}) do
-      if l.kind == "tiled" then
+      if pane or l.kind == "tiled" then
         for _, b in ipairs(l.blocks or {}) do
-          local st = rex.block.call(T, "program_status", { session_id = sid, block_id = b.block_id })
+          local st = (not pane or b.block_id == wid) and rex.block.call(T, "program_status", { session_id = sid, block_id = b.block_id })
           for _, raw in ipairs((st and st.records) or {}) do
             local r = normalize_status(raw)
             local u = urgency[r.state] or 0.5
