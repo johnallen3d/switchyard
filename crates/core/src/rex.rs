@@ -5,10 +5,14 @@
 //! about 100 ms to a dev host, more than most of the scripts sent over it.
 
 use std::ffi::{OsStr, OsString};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use crate::reach;
 
 /// Where Rex keeps its current server/CLI binary on macOS, relative to
 /// `$HOME` — stable across app bundle renames and updates.
@@ -177,13 +181,43 @@ local function normalize_status(r)
 end
 "#;
 
+/// How long `host_bash` gives a script: reads with little output. Long enough
+/// for `ssh` to notice a dead shared connection (up to about 40 s) and try a
+/// new one, and for Git to look at many worktrees on a cold disk.
+pub const READ_LIMIT: Duration = Duration::from_mins(1);
+
+/// For reads that may send hundreds of kilobytes over a slow link, such as a
+/// transcript or a diff: as long as a remote client waits for one.
+pub const OUTPUT_LIMIT: Duration = Duration::from_mins(3);
+
+/// For scripts that change something: far longer than any should take, so
+/// that it only ends one that hangs.
+pub const CHANGE_LIMIT: Duration = Duration::from_mins(10);
+
+/// For clones and the steps of a move, which send whole branches and
+/// untracked files, perhaps over a slow link.
+pub const TRANSFER_LIMIT: Duration = Duration::from_hours(1);
+
+/// `host_bash_within` for a small read (`READ_LIMIT`). A script that changes
+/// something, or may take longer, needs `host_bash_within`.
+#[must_use]
+pub fn host_bash(host: &str, script: &str) -> Option<Output> {
+    host_bash_within(host, script, READ_LIMIT).ok()
+}
+
 /// Run a Bash script on `host` from stdin: over SSH by Rex label (as `probe`
 /// reaches hosts; their login shell is Fish), or locally for the config
-/// host. None when it can't be started or the host can't be reached;
-/// otherwise the output whatever the script's exit status.
-#[must_use]
-pub fn host_bash(host: &str, script: &str) -> Option<std::process::Output> {
-    let mut cmd = if host == local_label() {
+/// host. Gives the output whatever the script's exit status. Each remote call
+/// tells `reach` whether the host answered; one that runs out of time says
+/// neither, as a slow script doesn't mean the host is away.
+///
+/// # Errors
+///
+/// Fails, naming `host`, when the script can't be started, the host can't be
+/// reached, or it takes longer than `limit`.
+pub fn host_bash_within(host: &str, script: &str, limit: Duration) -> Result<Output, String> {
+    let local = host == local_label();
+    let mut cmd = if local {
         let mut c = Command::new("bash");
         c.arg("-s");
         c
@@ -192,19 +226,88 @@ pub fn host_bash(host: &str, script: &str) -> Option<std::process::Output> {
         c.arg("bash -s");
         c
     };
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    child.stdin.take()?.write_all(script.as_bytes()).ok()?;
-    let out = child.wait_with_output().ok()?;
-    // ssh exits 255 when it can't connect.
-    if host != local_label() && out.status.code() == Some(255) {
-        return None;
+    let started = Instant::now();
+    let out = output_within(cmd.stderr(Stdio::null()), Some(script.as_bytes()), limit)
+        .map_err(|e| format!("{host}: {e}"))?
+        .ok_or_else(|| {
+            format!(
+                "{host}: timed out after {} min",
+                limit.as_secs().div_ceil(60)
+            )
+        })?;
+    if local {
+        return Ok(out);
     }
-    Some(out)
+    // ssh exits 255 when it can't connect, or its connection dies.
+    if out.status.code() == Some(255) {
+        reach::ssh_failed(host, started);
+        return Err(format!("{host} can't be reached"));
+    }
+    reach::ssh_answered(host);
+    Ok(out)
+}
+
+/// Run `cmd` with `input` (or nothing) on stdin and give its output, with
+/// stderr's when the caller pipes it, or None when it takes longer than
+/// `limit` and is killed. Killing an ssh client this way leaves the shared
+/// connection, and the other calls on it, alone (see `ssh`).
+///
+/// # Errors
+///
+/// Fails when `cmd` can't be started or waited for.
+pub(crate) fn output_within(
+    cmd: &mut Command,
+    input: Option<&[u8]>,
+    limit: Duration,
+) -> std::io::Result<Option<Output>> {
+    fn read(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            let _ = tx.send(bytes);
+        });
+        rx
+    }
+    let deadline = Instant::now() + limit;
+    let left = || deadline.saturating_duration_since(Instant::now());
+    let mut child = cmd
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .spawn()?;
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        let input = input.to_vec();
+        // Written from a thread, so a child that never reads can't hold us
+        // past the limit; dropping stdin closes it.
+        std::thread::spawn(move || stdin.write_all(&input));
+    }
+    let (stdout, stderr) = (read(child.stdout.take()), read(child.stderr.take()));
+    // The pipes close as the child exits, so waiting for them first costs no
+    // polling; then its status is there at once, or nearly.
+    if let (Ok(stdout), Ok(stderr)) = (stdout.recv_timeout(left()), stderr.recv_timeout(left())) {
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(Some(Output {
+                    status,
+                    stdout,
+                    stderr,
+                }));
+            }
+            if left().is_zero() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Ok(None)
 }
 
 /// An ssh command to `host` (a Rex label, as the dev hosts are named in
@@ -214,6 +317,13 @@ pub fn host_bash(host: &str, script: &str) -> Option<std::process::Output> {
 /// The control sockets live in `runtime_dir`, whose short path keeps them
 /// under macOS's 104-byte socket path limit; without it, each call connects
 /// on its own. Like any ssh, it exits 255 when it can't connect.
+///
+/// The shared connection is a background process with the options of the call
+/// that opened it. It checks every 10 s that the host still answers and closes
+/// after three misses (a mobile connection can stall for a while and
+/// recover), which ends every call on it with 255. It isn't the
+/// first call's own process, so killing a call (see `output_within`) ends
+/// only that one; what it ran on the host carries on until it next writes.
 #[must_use]
 pub fn ssh(host: &str) -> Command {
     ssh_with(host, false)
@@ -231,11 +341,19 @@ fn ssh_with(host: &str, tty: bool) -> Command {
         cmd.arg("-t");
     }
     cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=3"]);
+    cmd.args([
+        "-o",
+        "ServerAliveInterval=10",
+        "-o",
+        "ServerAliveCountMax=3",
+    ]);
     if let Some(dir) = runtime_dir() {
-        // %C is a hash of the connection's host, port and user.
+        // %C is a hash of the connection's host, port and user. The 2 keeps
+        // calls off a connection an older Switchyard opened, without the
+        // checks above; the server's calls would keep it open for good.
         cmd.args(["-o", "ControlMaster=auto", "-o", "ControlPersist=180"])
             .arg("-o")
-            .arg(format!("ControlPath={}/ssh-%C", dir.display()));
+            .arg(format!("ControlPath={}/ssh2-%C", dir.display()));
     }
     cmd.arg(host);
     cmd
@@ -595,6 +713,32 @@ mod tests {
         assert_eq!(prepend_path(a, Some(&already)), None);
 
         assert_eq!(prepend_path(a, None), Some(a.as_os_str().to_os_string()));
+    }
+
+    #[test]
+    fn output_within_gives_everything_or_gives_up_at_the_limit() {
+        let input = vec![b'x'; 1 << 20];
+        let mut cmd = Command::new("bash");
+        cmd.args(["-c", "cat; echo no >&2; exit 3"]);
+        let out = output_within(
+            cmd.stderr(Stdio::piped()),
+            Some(&input),
+            Duration::from_secs(20),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(out.stdout.len(), input.len());
+        assert_eq!(
+            (out.status.code(), &out.stderr[..]),
+            (Some(3), &b"no\n"[..])
+        );
+
+        // It never reads its input, and what it started keeps its output open.
+        let started = Instant::now();
+        let mut cmd = Command::new("bash");
+        cmd.args(["-c", "sleep 5 & sleep 5"]);
+        let out = output_within(&mut cmd, Some(&input), Duration::from_millis(200)).unwrap();
+        assert!(out.is_none() && started.elapsed() < Duration::from_secs(4));
     }
 
     #[test]

@@ -163,7 +163,7 @@ fn dispatch(cmd: &str, body: &Value, endpoint: &Endpoint) -> Result<Value, Strin
             } else {
                 tasks::reconcile_tasks()?
             };
-            Ok(json!({ "tasks": list }))
+            Ok(tasks_reply(&endpoint.shared, list))
         }
         "transcript" => {
             let (host, session, window) = tab_fields(body)?;
@@ -205,6 +205,13 @@ pub fn usage(body: &Value) -> Value {
         .unwrap_or_else(PoisonError::into_inner)
         .others(body["host"].as_str().unwrap_or(""), &sessions);
     serde_json::to_value(others).unwrap_or_else(|e| json!({ "error": e.to_string() }))
+}
+
+/// The reply to `tasks`: `list` as just read, with what is last known of the
+/// tasks whose host didn't answer.
+fn tasks_reply(shared: &Shared, mut list: Vec<Value>) -> Value {
+    shared.lock().keep_last_known(&mut list);
+    json!({ "tasks": list })
 }
 
 fn rpc_folders(body: &Value, endpoint: &Endpoint) -> Value {
@@ -416,6 +423,7 @@ fn rpc_unlink(body: &Value, endpoint: &Endpoint) -> Result<Value, String> {
 
 #[cfg(test)]
 mod tests {
+    use super::tasks_reply;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
     use std::sync::Arc;
@@ -480,6 +488,20 @@ mod tests {
             refresh_rx,
             folders_rx,
         )
+    }
+
+    #[test]
+    fn tasks_on_a_host_that_is_away_dont_look_clean() {
+        let shared = Shared::new();
+        let task = json!({"host": "mac", "window_id": "w", "created_at": 1, "ended_at": null});
+        let mut before = task.clone();
+        before["dirty_count"] = 2.into();
+        shared.update(|s| s.set_tasks(Ok(vec![before]), true, Instant::now()));
+        // The check couldn't read the first; it read the second as clean.
+        let mut read = task.clone();
+        read["dirty_count"] = 0.into();
+        let reply = |t: Value| tasks_reply(&shared, vec![t])["tasks"][0]["dirty_count"].clone();
+        assert_eq!((reply(task), reply(read)), (json!(2), json!(0)));
     }
 
     #[test]

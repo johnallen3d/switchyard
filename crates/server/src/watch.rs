@@ -8,7 +8,9 @@
 //! reconcile and the host list.
 //!
 //! The supervisor here restarts a watcher that exits or goes quiet, backing
-//! off while its host stays unreachable, and records why in the state.
+//! off while its host stays unreachable, and records why in the state. It
+//! also tells core's `reach` when the host goes away and comes back, which
+//! logs that and paces the other checks.
 
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, Stdio};
@@ -17,6 +19,8 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use switchyard_core::reach;
 
 use crate::state::{Shared, split_rows};
 
@@ -165,7 +169,7 @@ pub fn backoff(last: Duration, ran: Duration) -> Duration {
 /// Where a watcher's events go besides the state.
 #[derive(Clone)]
 pub struct Events {
-    /// Closes, for the reconcile.
+    /// Closes, and hosts that are back, for the reconcile.
     pub closed: Sender<&'static str>,
     /// Host list changes.
     pub hosts: Sender<()>,
@@ -183,7 +187,7 @@ pub fn supervise(shared: &Arc<Shared>, host: &str, events: &Events, stop: &Atomi
         match run(shared, host, &script, events, stop) {
             Ok(()) => break,
             Err(e) => {
-                crate::log(&format!("{host}: {e}"));
+                reach::rex_failed(host, &e);
                 shared.update(|s| s.set_watching(host, false) | s.set_error(host, e));
             }
         }
@@ -193,6 +197,7 @@ pub fn supervise(shared: &Arc<Shared>, host: &str, events: &Events, stop: &Atomi
             thread::sleep(Duration::from_millis(200));
         }
     }
+    reach::forget(host);
     shared.update(|s| s.set_watching(host, false));
 }
 
@@ -302,6 +307,10 @@ fn read_lines(
         match parse_line(&line) {
             Line::Rows(rows) => {
                 shared.update(|s| s.set_rows(host, split_rows(&rows), Instant::now()));
+                // Back from being away: check its tasks now.
+                if reach::rex_answered(host) {
+                    let _ = events.closed.send("host back");
+                }
                 shared.check_wakes();
                 let _ = events.watchdog.send(());
             }

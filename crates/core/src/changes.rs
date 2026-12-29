@@ -29,7 +29,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::item_actions::run_bounded;
-use crate::rex::{home, host_bash, local_label, sh_quote};
+use crate::rex::{OUTPUT_LIMIT, home, host_bash_within, local_label, sh_quote};
 use crate::sessions::work_env;
 use crate::tasks::{in_window, load_tasks, rfc3339_secs};
 use crate::transcript::{agent_pane, unhex};
@@ -68,8 +68,11 @@ fn fetch_inner(host: &str, session: &str, window: &str) -> Result<Value, String>
     if host == local_label() {
         return Ok(local(&dir));
     }
-    let out = host_bash(host, &format!("switchyard diff --local {}", sh_quote(&dir)))
-        .ok_or_else(|| format!("can't reach {host}"))?;
+    let out = host_bash_within(
+        host,
+        &format!("switchyard diff --local {}", sh_quote(&dir)),
+        OUTPUT_LIMIT,
+    )?;
     if !out.status.success() {
         return Err(format!(
             "no diff reader on {host} (install matching Switchyard there)"

@@ -8,10 +8,12 @@
 //!
 //! Load is measured every `PROBE_EVERY`, which also keeps the SSH connection
 //! to those hosts open; folders every `FOLDERS_EVERY`, or sooner once a
-//! client is served a listing older than `FOLDERS_STALE`. A host whose last
-//! call is still running is skipped, so an unreachable or hung host holds
-//! up nothing else. The host lists come from the config, read again each
-//! round, so an activation that changes them needs no restart.
+//! client is served a listing older than `FOLDERS_STALE`. A host that keeps
+//! failing is asked less often (core's `reach`), unless a client is waiting
+//! for the answer. A host whose last call is still running is skipped, so an
+//! unreachable or hung host holds up nothing else. The host lists come from
+//! the config, read again each round, so an activation that changes them
+//! needs no restart.
 
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -21,9 +23,10 @@ use std::time::{Duration, Instant};
 use switchyard_core::config::{self, Config};
 use switchyard_core::folders::{zoxide_here, zoxide_on};
 use switchyard_core::hosts::{CONFIG, metrics, pool_in};
+use switchyard_core::reach;
 use switchyard_core::rex::local_label;
 
-use crate::state::Shared;
+use crate::state::{Listing, Shared};
 
 pub const PROBE_EVERY: Duration = Duration::from_secs(30);
 pub const FOLDERS_EVERY: Duration = Duration::from_secs(120);
@@ -93,6 +96,12 @@ pub fn run(shared: &Arc<Shared>, wake: &Receiver<()>) {
     }
 }
 
+/// Whether to list `host` again now: not while it rests after failures, unless
+/// a client asked.
+fn due<T>(host: &str, l: &Listing<T>, now: Instant, every: Duration) -> bool {
+    l.due(now, every) && (l.wanted || !reach::resting(host))
+}
+
 /// Start a thread for each listing that is due, marking it running.
 fn start_due(shared: &Arc<Shared>, local: &str) {
     let now = Instant::now();
@@ -103,7 +112,7 @@ fn start_due(shared: &Arc<Shared>, local: &str) {
             .info
             .folders
             .iter_mut()
-            .filter(|(_, l)| l.due(now, FOLDERS_EVERY))
+            .filter(|(host, l)| due(host, l, now, FOLDERS_EVERY))
         {
             l.running = true;
             l.wanted = false;
@@ -114,7 +123,7 @@ fn start_due(shared: &Arc<Shared>, local: &str) {
             .info
             .metrics
             .iter_mut()
-            .filter(|(_, l)| l.due(now, PROBE_EVERY))
+            .filter(|(host, l)| due(host, l, now, PROBE_EVERY))
         {
             l.running = true;
             l.wanted = false;
@@ -130,7 +139,8 @@ fn start_due(shared: &Arc<Shared>, local: &str) {
             } else {
                 zoxide_on(&host)
             };
-            if let Err(e) = &got {
+            // Another host only fails by not answering, which `reach` logs.
+            if let (Err(e), true) = (&got, here) {
                 crate::log(&format!("folders on {host}: {e}"));
             }
             if let Some(l) = shared.lock().info.folders.get_mut(&host) {

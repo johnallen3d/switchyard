@@ -33,14 +33,13 @@
 //! time; `live_tasks` never calls GitHub, only `reconcile_tasks`.
 
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::rex::{home, now};
+use crate::rex::{home, now, output_within};
 use crate::sessions::work_env;
 
 /// How long a PR lookup stays fresh.
@@ -216,65 +215,25 @@ pub(crate) enum BoundedRun {
 /// Run `cmd` with `input` (or nothing) on stdin, capturing stdout and stderr,
 /// giving up after `timeout`.
 pub(crate) fn bounded_run(cmd: &mut Command, input: Option<&str>, timeout: Duration) -> BoundedRun {
-    cmd.stdin(if input.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    })
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
+    let out = output_within(
+        cmd.stderr(Stdio::piped()),
+        input.map(str::as_bytes),
+        timeout,
+    );
+    let out = match out {
+        Ok(Some(out)) => out,
+        Ok(None) => return BoundedRun::TimedOut,
         Err(e) => return BoundedRun::SpawnError(e),
     };
-    if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
-        let text = text.to_string();
-        // Write from a thread so a child that never reads can't block us
-        // past the timeout; dropping stdin closes it.
-        std::thread::spawn(move || {
-            use std::io::Write;
-            let _ = stdin.write_all(text.as_bytes());
-        });
-    }
-    let stdout_reader = child.stdout.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut s = String::new();
-            let _ = pipe.read_to_string(&mut s);
-            s
-        })
-    });
-    let stderr_reader = child.stderr.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut s = String::new();
-            let _ = pipe.read_to_string(&mut s);
-            s
-        })
-    });
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(50)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return BoundedRun::TimedOut;
-            }
-        }
-    };
-    let stdout = stdout_reader
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr = stderr_reader
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    if status.success() {
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let stdout = text(&out.stdout);
+    if out.status.success() {
         BoundedRun::Ok(stdout)
     } else {
         BoundedRun::Failed {
-            code: status.code(),
+            code: out.status.code(),
             stdout,
-            stderr,
+            stderr: text(&out.stderr),
         }
     }
 }

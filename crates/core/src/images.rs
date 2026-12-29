@@ -8,11 +8,12 @@
 //! each pasted image to the agent's host and puts the copy's path in its
 //! place.
 
-use std::io::Write;
 use std::ops::Range;
 use std::process::{Command, Stdio};
 
-use crate::rex::{diagnose, host_bash, local_label, now, sh_quote, ssh};
+use crate::rex::{
+    CHANGE_LIMIT, diagnose, host_bash_within, local_label, now, output_within, sh_quote, ssh,
+};
 
 /// The directory Rex keeps uploads in, wherever its state lives (on macOS,
 /// `~/Library/Application Support/rex/uploads`).
@@ -302,7 +303,7 @@ fn read_file(host: &str, path: &str) -> ReadOutcome {
         }
         return std::fs::read(path).map_or(ReadOutcome::Missing, ReadOutcome::Found);
     }
-    let Some(out) = host_bash(host, &remote_read_script(path)) else {
+    let Ok(out) = host_bash_within(host, &remote_read_script(path), CHANGE_LIMIT) else {
         return ReadOutcome::Unreachable;
     };
     if !out.status.success() {
@@ -331,18 +332,9 @@ fn write(host: &str, file: &str, bytes: &[u8]) -> Result<String, String> {
         c
     };
     let failed = |why: String| format!("couldn't copy pasted file {file} to {host}: {why}");
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| failed(e.to_string()))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(bytes).map_err(|e| failed(e.to_string()))?;
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| failed(e.to_string()))?;
+    let out = output_within(cmd.stderr(Stdio::piped()), Some(bytes), CHANGE_LIMIT)
+        .map_err(|e| failed(e.to_string()))?
+        .ok_or_else(|| failed("it took too long".into()))?;
     let path = String::from_utf8_lossy(&out.stdout).into_owned();
     if !out.status.success() || !path.starts_with('/') {
         return Err(failed(
@@ -355,6 +347,7 @@ fn write(host: &str, file: &str, bytes: &[u8]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write as _;
 
     const MAC: &str = "/Users/j/Library/Application Support/rex/uploads/p1/b2/Screenshot 1.png";
     const VORSSAINT: &str = "/Users/john.allen/Library/Caches/com.vorssaint.utils/Copied Screenshots/Screenshot 2026-11-26 at 19.50.35.png";

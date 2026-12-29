@@ -5,7 +5,9 @@
 //! close, when the registry file changes (a launch, an archive), and every
 //! minute for what no event shows, such as a worktree removed by hand. A
 //! client that has just archived, resumed or launched asks for one at once
-//! (`refresh`), rather than waiting for the registry poll.
+//! (`refresh`), rather than waiting for the registry poll. So does a watcher
+//! that hears from a host again; until then a host that keeps failing is
+//! asked less often (core's `reach`), and its tasks keep what was last read.
 //! Between checks the tasks get live status from the watchers' rows.
 //! After each check, tasks whose work has landed upstream and whose agent
 //! has gone quiet are archived (core's `auto_archive`), and so are clean,
@@ -55,11 +57,15 @@ pub fn run(shared: &Arc<Shared>, triggers: &Receiver<&'static str>) {
     let mut scanned: Option<Instant> = None;
     loop {
         let started = Instant::now();
-        let got = reconcile_tasks();
+        let mut got = reconcile_tasks();
         if let Err(e) = &got {
             crate::log(&format!("tasks ({why}): {e}"));
         }
+        // What this check read itself, which is all an archive may go by.
         let checked = got.as_ref().ok().cloned().unwrap_or_default();
+        if let Ok(tasks) = &mut got {
+            shared.lock().keep_last_known(tasks);
+        }
         shared.update(|s| s.set_tasks(got, true, Instant::now()));
         // An archive rewrites the registry, which prompts the next check.
         for outcome in auto_archive(&checked) {
@@ -68,15 +74,9 @@ pub fn run(shared: &Arc<Shared>, triggers: &Receiver<&'static str>) {
         if scanned.is_none_or(|at| at.elapsed() >= Duration::from_secs(SCAN_SECS)) {
             scanned = Some(Instant::now());
             match record_orphans() {
-                Ok((new, unreachable)) => {
+                Ok(new) => {
                     for orphan in new {
                         crate::log(&format!("orphan worktree: {orphan}"));
-                    }
-                    if !unreachable.is_empty() {
-                        crate::log(&format!(
-                            "orphan scan: can't reach {}",
-                            unreachable.join(", ")
-                        ));
                     }
                 }
                 Err(e) => crate::log(&format!("orphan scan: {e}")),

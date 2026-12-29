@@ -61,7 +61,7 @@ pub struct PromptQuestion {
     pub multi_select: bool,
 }
 
-use crate::rex::{host_bash, local_label, rex_json, sh_quote};
+use crate::rex::{OUTPUT_LIMIT, host_bash_within, local_label, rex_json, sh_quote};
 use crate::sessions::{agy_conversation_for_pid, newest_session_here, session_dir};
 use crate::tasks::{in_window, load_tasks, rfc3339_secs};
 
@@ -483,7 +483,7 @@ fn remote(
         sh_quote(dir),
         sh_quote(agent_session),
     );
-    let out = host_bash(host, &script).ok_or_else(|| format!("can't reach {host}"))?;
+    let out = host_bash_within(host, &script, OUTPUT_LIMIT)?;
     if !out.status.success() {
         return Err(format!(
             "no transcript reader on {host} (install matching Switchyard there)"

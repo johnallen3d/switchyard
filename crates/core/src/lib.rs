@@ -28,6 +28,7 @@ pub mod naming;
 pub mod orphans;
 pub mod panes;
 pub mod prompts;
+pub mod reach;
 pub mod review;
 pub mod rex;
 pub mod server;

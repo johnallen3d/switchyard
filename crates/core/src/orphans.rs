@@ -104,40 +104,32 @@ fn scan_host(host: &str, repos: &[String]) -> Option<Vec<Found>> {
 }
 
 /// Every linked worktree of a catalog project past the grace period, on
-/// each host that could be reached, and the hosts that couldn't. Reads
-/// only.
+/// each host that could be reached. Reads only. It runs too seldom to need
+/// `reach`'s slower retries.
 ///
 /// # Errors
 ///
 /// Fails when the catalog can't be read.
-pub fn scan() -> Result<(Vec<Found>, Vec<String>), String> {
+pub fn scan() -> Result<Vec<Found>, String> {
     let repos: Vec<String> = catalog()?
         .into_iter()
         .filter(|p| p.worktree)
         .map(|p| p.path)
         .collect();
-    let results: Vec<(String, Option<Vec<Found>>)> = std::thread::scope(|s| {
+    Ok(std::thread::scope(|s| {
         let handles: Vec<_> = hosts()
             .into_iter()
             .map(|host| {
                 let repos = &repos;
-                s.spawn(move || {
-                    let found = scan_host(&host, repos);
-                    (host, found)
-                })
+                s.spawn(move || scan_host(&host, repos))
             })
             .collect();
-        handles.into_iter().filter_map(|h| h.join().ok()).collect()
-    });
-    let mut found = Vec::new();
-    let mut unreachable = Vec::new();
-    for (host, f) in results {
-        match f {
-            Some(f) => found.extend(f),
-            None => unreachable.push(host),
-        }
-    }
-    Ok((found, unreachable))
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok().flatten())
+            .flatten()
+            .collect()
+    }))
 }
 
 /// A worktree path for comparing: without a trailing slash.
@@ -185,17 +177,16 @@ fn record(f: &Found, projects: &[crate::hosts::Project], stamp: u64) -> serde_js
 }
 
 /// Scan for orphans and record each new one in the registry (see the
-/// module doc). Returns each new orphan as `HOST:PATH`, and the hosts that
-/// couldn't be reached.
+/// module doc). Returns each new orphan as `HOST:PATH`.
 ///
 /// # Errors
 ///
 /// Fails when the catalog or registry can't be read or saved.
-pub fn record_orphans() -> Result<(Vec<String>, Vec<String>), String> {
-    let (found, unreachable) = scan()?;
+pub fn record_orphans() -> Result<Vec<String>, String> {
+    let found = scan()?;
     let projects = catalog()?;
     let stamp = now();
-    let new = update_tasks(|tasks| {
+    update_tasks(|tasks| {
         let fresh: Vec<serde_json::Value> = unowned(tasks, &found)
             .into_iter()
             .map(|f| record(f, &projects, stamp))
@@ -212,8 +203,7 @@ pub fn record_orphans() -> Result<(Vec<String>, Vec<String>), String> {
             .collect();
         tasks.extend(fresh);
         Ok(labels)
-    })?;
-    Ok((new, unreachable))
+    })
 }
 
 /// Whether reconciled task `t` is an orphan due to be removed on its own:

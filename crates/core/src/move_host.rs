@@ -40,7 +40,7 @@ use crate::folders::home_relative;
 use crate::hosts::{AUTO, Project, catalog, choose_other_host, other_compatible, resolve};
 use crate::launch::relaunch;
 use crate::naming::{branch_and_slug, harness_spec};
-use crate::rex::{host_bash, local_label, log, sh_quote};
+use crate::rex::{TRANSFER_LIMIT, host_bash_within, local_label, log, sh_quote};
 use crate::sessions::newest_session;
 use crate::tasks::{
     copy_parent_fields, copy_telemetry_fields, in_window, is_in_place, load_tasks,
@@ -409,7 +409,7 @@ fn inspect_source_git(
         sh_quote(worktree),
         sh_quote(branch),
     );
-    let out = host_bash(host, &script).ok_or_else(|| format!("{host} can't be reached"))?;
+    let out = host_bash_within(host, &script, TRANSFER_LIMIT)?;
     let text = String::from_utf8_lossy(&out.stdout);
     parse_source_git(&text, host, label)
 }
@@ -535,7 +535,7 @@ fn prepare_target_repo(
         sh_quote(branch),
         sh_quote(source_head),
     );
-    let out = host_bash(host, &script).ok_or_else(|| format!("{host} can't be reached"))?;
+    let out = host_bash_within(host, &script, TRANSFER_LIMIT)?;
     let text = String::from_utf8_lossy(&out.stdout);
     if !out.status.success() {
         let msg = last_non_empty(&text).unwrap_or("could not prepare repository");
@@ -624,7 +624,7 @@ fn create_branch_bundle(
          git -C \"$repo\" bundle create \"$tmp\" \"refs/heads/$branch\" \"${excludes[@]}\" >/dev/null 2>&1 || exit 1\n\
          cat \"$tmp\"\n",
     );
-    let out = host_bash(host, &script).ok_or_else(|| format!("{host} can't be reached"))?;
+    let out = host_bash_within(host, &script, TRANSFER_LIMIT)?;
     if !out.status.success() || out.stdout.is_empty() {
         return Err(format!("{host}: failed to bundle branch {branch}"));
     }
@@ -644,7 +644,7 @@ fn fetch_branch_bundle(host: &str, repo: &str, branch: &str, bundle: &[u8]) -> R
         sh_quote(repo),
         sh_quote(branch),
     );
-    let out = host_bash(host, &script).ok_or_else(|| format!("{host} can't be reached"))?;
+    let out = host_bash_within(host, &script, TRANSFER_LIMIT)?;
     if !out.status.success() {
         let text = String::from_utf8_lossy(&out.stdout);
         let msg = last_non_empty(&text).unwrap_or("failed to fetch branch bundle");
@@ -690,7 +690,7 @@ fn update_target_branch(
         sh_quote(target_head),
         sh_quote(source_head),
     );
-    let out = host_bash(host, &script).ok_or_else(|| format!("{host} can't be reached"))?;
+    let out = host_bash_within(host, &script, TRANSFER_LIMIT)?;
     if out.status.code() == Some(2) {
         let short_t: String = target_head.chars().take(8).collect();
         let short_s: String = source_head.chars().take(8).collect();
@@ -748,7 +748,7 @@ fn ensure_target_worktree(
         sh_quote(branch),
         sh_quote(&template),
     );
-    let out = host_bash(host, &script).ok_or_else(|| format!("{host} can't be reached"))?;
+    let out = host_bash_within(host, &script, TRANSFER_LIMIT)?;
     let text = String::from_utf8_lossy(&out.stdout);
     if !out.status.success() {
         let msg = last_non_empty(&text).unwrap_or("could not create worktree");
@@ -784,7 +784,7 @@ fn copy_branch_links(host: &str, repo: &str, branch: &str, links: &[String]) {
             q = sh_quote(link),
         );
     }
-    let _ = host_bash(host, &script);
+    let _ = host_bash_within(host, &script, TRANSFER_LIMIT);
 }
 
 /// Carry staged, unstaged, and untracked changes from the source worktree to
@@ -822,7 +822,7 @@ fn read_git_diff(host: &str, worktree: &str, cached: bool) -> Result<Vec<u8>, St
         "git -C {} -c diff.noprefix=false -c diff.mnemonicprefix=false diff {flag}--no-ext-diff --no-color --binary\n",
         sh_quote(worktree)
     );
-    let out = host_bash(host, &script).ok_or_else(|| format!("{host} can't be reached"))?;
+    let out = host_bash_within(host, &script, TRANSFER_LIMIT)?;
     if !out.status.success() {
         return Err(format!("{host}: failed to read uncommitted diff"));
     }
@@ -839,7 +839,7 @@ fn apply_git_patch(host: &str, worktree: &str, patch: &[u8], index: bool) -> Res
         "base64 -d <<'SW_PAYLOAD' | git -C {} apply {flag}--binary 2>&1\n{payload}SW_PAYLOAD\n",
         sh_quote(worktree),
     );
-    let out = host_bash(host, &script).ok_or_else(|| format!("{host} can't be reached"))?;
+    let out = host_bash_within(host, &script, TRANSFER_LIMIT)?;
     if !out.status.success() {
         let text = String::from_utf8_lossy(&out.stdout);
         let msg = last_non_empty(&text).unwrap_or("git apply failed");
@@ -856,7 +856,7 @@ fn read_untracked_tar(host: &str, worktree: &str) -> Result<Vec<u8>, String> {
          git ls-files --others --exclude-standard -z | COPYFILE_DISABLE=1 tar --null -T - -cf -\n",
         sh_quote(worktree),
     );
-    let out = host_bash(host, &script).ok_or_else(|| format!("{host} can't be reached"))?;
+    let out = host_bash_within(host, &script, TRANSFER_LIMIT)?;
     if !out.status.success() {
         return Err(format!("{host}: failed to archive untracked files"));
     }
@@ -878,7 +878,7 @@ fn extract_untracked_tar(host: &str, worktree: &str, archive: &[u8]) -> Result<(
         "base64 -d <<'SW_PAYLOAD' | tar -C {} -xf - 2>&1\n{payload}SW_PAYLOAD\n",
         sh_quote(worktree),
     );
-    let out = host_bash(host, &script).ok_or_else(|| format!("{host} can't be reached"))?;
+    let out = host_bash_within(host, &script, TRANSFER_LIMIT)?;
     if !out.status.success() {
         let text = String::from_utf8_lossy(&out.stdout);
         let msg = last_non_empty(&text).unwrap_or("tar extract failed");
@@ -889,7 +889,7 @@ fn extract_untracked_tar(host: &str, worktree: &str, archive: &[u8]) -> Result<(
 
 fn read_porcelain_status(host: &str, worktree: &str) -> Result<Vec<String>, String> {
     let script = format!("git -C {} status --porcelain\n", sh_quote(worktree));
-    let out = host_bash(host, &script).ok_or_else(|| format!("{host} can't be reached"))?;
+    let out = host_bash_within(host, &script, TRANSFER_LIMIT)?;
     if !out.status.success() {
         return Err(format!("{host}: failed to verify target worktree status"));
     }
@@ -928,7 +928,7 @@ fn sync_source_atuin(host: &str, profile: &str, program: &str) -> Result<Option<
          \"$prog\" info 2>/dev/null || true\n",
         sh_quote(program),
     );
-    let out = host_bash(host, &script).ok_or_else(|| format!("{host} can't be reached"))?;
+    let out = host_bash_within(host, &script, TRANSFER_LIMIT)?;
     let text = String::from_utf8_lossy(&out.stdout);
     if !out.status.success() {
         let msg = first_non_empty(&text).unwrap_or("atuin sync failed");
@@ -964,7 +964,7 @@ fn sync_and_restore_on_target(
         &plan.agent_session,
         source_host_id,
     );
-    let out = host_bash(host, &script).ok_or_else(|| format!("{host} can't be reached"))?;
+    let out = host_bash_within(host, &script, TRANSFER_LIMIT)?;
     let text = String::from_utf8_lossy(&out.stdout);
     if out.status.success() {
         if plan.harness == "agy" {

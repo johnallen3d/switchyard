@@ -22,6 +22,7 @@ use crate::links::{
     tracker_or_fizzy, unlink,
 };
 use crate::panes::{is_pane, parse_pane};
+use crate::reach;
 use crate::rex::{home, host_bash, local_label, log, now, rex_command};
 use crate::sessions::newest_session;
 
@@ -1027,6 +1028,7 @@ pub fn live_tasks() -> Result<Vec<serde_json::Value>, String> {
 /// status, and a tab ends its task only when the host lists the task's
 /// session without it. A new task's missing worktree ends it only after
 /// `LAUNCH_GRACE_SECS`, since `task run` may still be creating it.
+/// A host that keeps failing isn't asked every time (see `reach`).
 ///
 /// # Errors
 ///
@@ -1098,7 +1100,8 @@ type HostCheck = (
     Option<ActiveLayers>,
 );
 
-/// Start checking each host of the checked tasks, in parallel.
+/// Start checking each host of the checked tasks, in parallel, but for the
+/// ones resting after failures (see `reach`), as if they didn't answer.
 fn check_hosts(tasks: &[serde_json::Value]) -> Vec<std::thread::JoinHandle<HostCheck>> {
     let mut hosts: Vec<String> = tasks
         .iter()
@@ -1109,6 +1112,7 @@ fn check_hosts(tasks: &[serde_json::Value]) -> Vec<std::thread::JoinHandle<HostC
     hosts.dedup();
     hosts
         .into_iter()
+        .filter(|host| !reach::resting(host))
         .map(|host| {
             let mut has_worktree = Vec::new();
             let mut pairs: Vec<(String, String, String)> = Vec::new();
@@ -1133,7 +1137,12 @@ fn check_hosts(tasks: &[serde_json::Value]) -> Vec<std::thread::JoinHandle<HostC
             // them. In-place tasks skip Git worktree checks completely.
             std::thread::spawn(move || {
                 let (windows, worktrees, layers) = std::thread::scope(|s| {
-                    let windows = s.spawn(|| host_windows(&host));
+                    // A watcher that lost the Rex server is trying it already.
+                    let windows = s.spawn(|| {
+                        (!reach::rex_down(&host))
+                            .then(|| host_windows(&host))
+                            .flatten()
+                    });
                     let layers =
                         has_system_config.then(|| s.spawn(|| deploy_layers::read_on_host(&host)));
                     let worktrees = if pairs.is_empty() {
@@ -1179,7 +1188,8 @@ fn apply_checks(
         let Ok((host, windows, worktrees, host_layers)) = handle.join() else {
             continue;
         };
-        if let Some(ActiveLayers::Unreadable(why)) = &host_layers {
+        // Without worktrees the host didn't answer, which `reach` logs.
+        if let (Some(ActiveLayers::Unreadable(why)), Some(_)) = (&host_layers, &worktrees) {
             crate::rex::diagnose(&format!("active.json on {host}: {why}"));
         }
         let peers: std::collections::HashSet<String> = tasks
@@ -1484,6 +1494,35 @@ fn add_unsaved(
         add_live(task, repo, pr);
     }
     crate::cards::add_live(task, cards);
+}
+
+/// What `add_unsaved` reads from a task's host.
+const HOST_KEYS: [&str; 6] = [
+    "dirty_count",
+    "dirty_files",
+    "branch_head",
+    "branch_merged",
+    "worktree_left",
+    "active_layer",
+];
+
+/// Give each checked task whose worktree this check couldn't read what
+/// `before`, the check before it, showed for it, so a host that is away
+/// doesn't blank its tasks. Only for showing: actions need a fresh check.
+pub fn keep_last_known(tasks: &mut [serde_json::Value], before: &[serde_json::Value]) {
+    for task in tasks {
+        if !checked(task) || is_in_place(task) || !task["dirty_count"].is_null() {
+            continue;
+        }
+        let Some(old) = before.iter().find(|b| same_task(b, task)) else {
+            continue;
+        };
+        for key in HOST_KEYS {
+            if let Some(value) = old.get(key) {
+                task[key] = value.clone();
+            }
+        }
+    }
 }
 
 /// The inbox state John sets on a task (see actions' pin and snooze).

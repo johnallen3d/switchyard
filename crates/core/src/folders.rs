@@ -5,7 +5,7 @@
 use std::process::{Command, Stdio};
 
 use crate::hosts::{AUTO, catalog, choose_host};
-use crate::rex::{host_home, log, rex_json, ssh};
+use crate::rex::{host_bash, host_home, log, rex_json};
 
 pub struct Folder {
     pub path: String,
@@ -54,18 +54,10 @@ pub fn zoxide_here() -> Result<String, String> {
 ///
 /// # Errors
 ///
-/// Fails when ssh can't be run or can't connect to `host`.
+/// Fails when `host` can't be reached.
 pub fn zoxide_on(host: &str) -> Result<String, String> {
-    let out = ssh(host)
-        .arg("zoxide query -l")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|e| format!("ssh: {e}"))?;
-    // ssh exits 255 when it can't connect.
-    if out.status.code() == Some(255) {
-        return Err(format!("Couldn't reach {host}"));
-    }
+    let out =
+        host_bash(host, "zoxide query -l\n").ok_or_else(|| format!("Couldn't reach {host}"))?;
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 

@@ -82,7 +82,10 @@ use crate::launch::relaunch;
 use crate::naming::{HARNESSES, branch_and_slug, harness_spec, models, split_harness};
 use crate::panes::{is_pane, tab_of};
 use crate::prompts::{discard_prompt, fetch_prompt, parse_prompt_ref};
-use crate::rex::{host_bash, host_home, local_label, now, rex, rex_json, sh_quote};
+use crate::rex::{
+    CHANGE_LIMIT, READ_LIMIT, TRANSFER_LIMIT, host_bash, host_bash_within, host_home, local_label,
+    now, rex, rex_json, sh_quote,
+};
 use crate::sessions::newest_session;
 use crate::tasks::{
     MERGED_SH, copy_parent_fields, copy_telemetry_fields, in_window, is_in_place, load_tasks,
@@ -665,7 +668,7 @@ fn convert_on_host(
         sh_quote(worktree),
         sh_quote(source_session),
     );
-    let out = host_bash(host, &script).ok_or_else(|| format!("{host} can't be reached"))?;
+    let out = host_bash_within(host, &script, CHANGE_LIMIT)?;
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if out.status.success() && !text.is_empty() {
         return Ok(text);
@@ -695,7 +698,7 @@ fn ensure_worktree(
     let slug = branch_and_slug(name).1;
     let template = format!("worktree-path = \"{{{{ repo_path }}}}/.worktrees/{slug}\"");
     let script = ensure_worktree_script(path, branch, recorded_wt, clone_url, &template);
-    let out = host_bash(host, &script).ok_or_else(|| format!("{host} can't be reached"))?;
+    let out = host_bash_within(host, &script, TRANSFER_LIMIT)?;
     let text = String::from_utf8_lossy(&out.stdout);
     if !out.status.success() {
         let msg = text
@@ -1859,8 +1862,7 @@ fn archive_worktree(
     // Exit 3: the worktree is already gone. Any status line:
     // uncommitted changes. The last line, `@STATE`, says whether the
     // branch is merged (see MERGED_SH).
-    let out = host_bash(host, &archive_check(&worktree, &branch))
-        .ok_or_else(|| format!("{host} can't be reached"))?;
+    let out = host_bash_within(host, &archive_check(&worktree, &branch), READ_LIMIT)?;
     let exists = out.status.code() != Some(3);
     if exists && !force && !out.status.success() {
         return Err(format!(
@@ -2237,7 +2239,7 @@ pub(crate) fn remove_worktree(
         if force { "--force " } else { "" },
         sh_quote(target)
     );
-    let out = host_bash(host, &remove).ok_or_else(|| format!("{host} can't be reached"))?;
+    let out = host_bash_within(host, &remove, CHANGE_LIMIT)?;
     let text = String::from_utf8_lossy(&out.stdout);
     if !out.status.success() {
         let last = text

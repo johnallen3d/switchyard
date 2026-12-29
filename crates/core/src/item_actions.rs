@@ -18,12 +18,12 @@
 //! mise env). Neither switches profiles nor touches credentials. A failure
 //! is the CLI's own message, for the picker's footer.
 
-use std::io::Read;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::links::{BoundedRun, bounded_run};
 use crate::rex::home;
 use crate::sessions::work_env;
 
@@ -321,57 +321,18 @@ pub(crate) fn run_bounded(
     program: &str,
     timeout: Duration,
 ) -> Result<String, String> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => format!("{program}: not found on PATH"),
-        _ => format!("{program}: {e}"),
-    })?;
-    let read = |pipe: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut s = String::new();
-            if let Some(mut p) = pipe {
-                let _ = p.read_to_string(&mut s);
-            }
-            s
-        })
-    };
-    let out = read(
-        child
-            .stdout
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-    );
-    let err = read(
-        child
-            .stderr
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-    );
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(50)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "{program} took longer than {}s; gave up",
-                    timeout.as_secs()
-                ));
-            }
+    match bounded_run(cmd, None, timeout) {
+        BoundedRun::Ok(out) => Ok(out),
+        BoundedRun::Failed { stdout, stderr, .. } => Err(failure(program, &stdout, &stderr)),
+        BoundedRun::TimedOut => Err(format!(
+            "{program} took longer than {}s; gave up",
+            timeout.as_secs()
+        )),
+        BoundedRun::SpawnError(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(format!("{program}: not found on PATH"))
         }
-    };
-    let (out, err) = (
-        out.join().unwrap_or_default(),
-        err.join().unwrap_or_default(),
-    );
-    if status.success() {
-        return Ok(out);
+        BoundedRun::SpawnError(e) => Err(format!("{program}: {e}")),
     }
-    Err(failure(program, &out, &err))
 }
 
 /// Why a CLI call failed, in a line.

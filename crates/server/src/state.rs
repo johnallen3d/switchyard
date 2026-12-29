@@ -36,7 +36,7 @@ use switchyard_core::deltas;
 use switchyard_core::hosts::Metrics;
 use switchyard_core::panes::{self, Pane, parse_pane};
 use switchyard_core::server::Fields;
-use switchyard_core::tasks::{TabStatus, apply_live, parse_window_status};
+use switchyard_core::tasks::{TabStatus, apply_live, keep_last_known, parse_window_status};
 
 use crate::notices;
 use crate::wakes::{self, Wake};
@@ -292,6 +292,13 @@ impl State {
                 changed
             }
         }
+    }
+
+    /// Fill in what a check of `tasks` couldn't read from a host that is away
+    /// with what was last read, for clients to show: without it a task with
+    /// uncommitted work would look clean. Never for deciding a removal.
+    pub fn keep_last_known(&self, tasks: &mut [Value]) {
+        keep_last_known(tasks, self.tasks.list.as_deref().unwrap_or_default());
     }
 
     /// The watched Rex servers, the one whose rows list session `session`
